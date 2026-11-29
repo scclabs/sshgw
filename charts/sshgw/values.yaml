@@ -115,9 +115,9 @@ manager:
 ##
 gateway:
   ## Namespace the SSHGateways are served in. It also holds the SSH identity
-  ## Secret the operator creates.
+  ## Secret the operator creates. Empty defaults to the Helm release namespace.
   ##
-  namespace: sshgw-system
+  namespace: ""
 
   ## The sshpiper image that serves each SSHGateway.
   ##

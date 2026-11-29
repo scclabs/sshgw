@@ -95,7 +95,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           KO_DOCKER_REPO: ghcr.io/scclabs/sshgw
-        run: ko build --bare --sbom=none --platform=linux/amd64,linux/arm64 --tags "$VERSION" ./cmd
+        run: ko build --bare --sbom=none --platform=linux/amd64,linux/arm64 --tags "$VERSION" --image-label "org.opencontainers.image.source=https://github.com/scclabs/sshgw" ./cmd
 
   chart:
     name: Publish the Helm chart

@@ -84,7 +84,7 @@ spec:
         - --metrics-bind-address=0
         {{- end }}
         - --health-probe-bind-address=:{{ .Values.manager.healthProbe.port }}
-        - --gateway-namespace={{ .Values.gateway.namespace }}
+        - --gateway-namespace={{ .Values.gateway.namespace | default .Release.Namespace }}
         - --gateway-image={{ .Values.gateway.image }}
         {{- range .Values.manager.args }}
         - {{ tpl . $ }}
