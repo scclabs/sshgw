@@ -1,13 +1,13 @@
-apiVersion: sshgateway.wutz.dev/v1alpha1
+apiVersion: sshgw.scclabs.dev/v1alpha1
 kind: SSHGateway
 metadata:
   labels:
-    app.kubernetes.io/name: sshgateway
+    app.kubernetes.io/name: sshgw
     app.kubernetes.io/managed-by: kustomize
   # Gateways are served in the gateway namespace only, and it is served by one
   # gateway: a second one there is rejected as Invalid.
   name: main
-  namespace: sshgateway-system
+  namespace: sshgw-system
 spec:
   gatewayClassName: sshgateway
   listeners:

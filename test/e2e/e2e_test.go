@@ -30,20 +30,20 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/wutz/sshgateway/test/utils"
+	"github.com/scclabs/sshgw/test/utils"
 )
 
 // namespace where the project is deployed in
-const namespace = "sshgateway-system"
+const namespace = "sshgw-system"
 
 // serviceAccountName created for the project
-const serviceAccountName = "sshgateway-controller-manager"
+const serviceAccountName = "sshgw-controller-manager"
 
 // metricsServiceName is the name of the metrics service of the project
-const metricsServiceName = "sshgateway-controller-manager-metrics-service"
+const metricsServiceName = "sshgw-controller-manager-metrics-service"
 
 // metricsRoleBindingName is the name of the RBAC that will be created to allow get the metrics data
-const metricsRoleBindingName = "sshgateway-metrics-binding"
+const metricsRoleBindingName = "sshgw-metrics-binding"
 
 var _ = Describe("Manager", Ordered, func() {
 	var controllerPodName string

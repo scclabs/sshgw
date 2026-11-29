@@ -7,13 +7,13 @@ username with the listed public keys and forwards the session to a backend
 Service. The operator runs sshpiper's yaml plugin, so sshpiper needs no CRD.
 
 The API is modelled on the Gateway API: `SSHGatewayClass`, `SSHGateway` and
-`SSHRoute`. The API group is `sshgateway.wutz.dev/v1alpha1`.
+`SSHRoute`. The API group is `sshgw.scclabs.dev/v1alpha1`.
 
 ## How it works
 
 - **Gateway.** Each `SSHGateway` gets a Deployment, Service and ConfigMap named
-  `sshgateway-<name>`. The sshpiper host key is generated once and kept in the
-  Secret `sshgateway-<name>-hostkey`; clients pin it.
+  `sshgw-<name>`. The sshpiper host key is generated once and kept in the
+  Secret `sshgw-<name>-hostkey`; clients pin it.
 - **Routes.** Every rule of an `SSHRoute` becomes a pipe in the gateway's
   ConfigMap, under the key `sshpiperd.yaml`. The pipe accepts the keys in
   `authorizedKeys` for the listed usernames and forwards to the backend. sshpiper
@@ -25,11 +25,11 @@ The API is modelled on the Gateway API: `SSHGatewayClass`, `SSHGateway` and
   `<service>-hostkey` (key `ssh_host_ed25519_key`), and the gateway pins it.
 - **Login to backends.** The gateway logs in to a backend as the account named
   by `backendRefs[].username`, with the identity key. The Secret
-  `sshgateway-identity` in the gateway namespace holds the key pair
+  `sshgw-identity` in the gateway namespace holds the key pair
   (`ssh-privatekey`, `ssh-publickey`). The operator creates it when it is
   missing; the backend must accept `ssh-publickey` for that account.
 - **Gateway namespace.** Gateways are served in one namespace, set by
-  `--gateway-namespace` (default `sshgateway-system`). Only one `SSHGateway` may
+  `--gateway-namespace` (default `sshgw-system`). Only one `SSHGateway` may
   serve it; a second one is rejected.
 
 Forwarding is restricted: sshpiper runs with `--disable-local-forwarding` and
@@ -49,18 +49,18 @@ key authentication is accepted; there are no passwords.
 The chart is published as an OCI artifact:
 
 ```bash
-helm install sshgateway oci://ghcr.io/wutz/charts/sshgateway \
+helm install sshgw oci://ghcr.io/scclabs/charts/sshgw \
   --version 0.2.0 \
-  --namespace sshgateway-system --create-namespace \
-  --set gateway.namespace=sshgateway-system
+  --namespace sshgw-system --create-namespace \
+  --set gateway.namespace=sshgw-system
 ```
 
 Values:
 
 | Value | Default | Meaning |
 |---|---|---|
-| `manager.image.repository` | `ghcr.io/wutz/sshgateway` | Operator image |
-| `gateway.namespace` | `sshgateway-system` | Namespace the gateways are served in |
+| `manager.image.repository` | `ghcr.io/scclabs/sshgw` | Operator image |
+| `gateway.namespace` | `sshgw-system` | Namespace the gateways are served in |
 | `gateway.image` | `ghcr.io/tg123/sshpiperd:full-v1.6.1` | sshpiper image of each gateway. The `full` image ships the yaml plugin the gateway runs. |
 | `crd.keep` | `true` | Keep the CRDs on uninstall |
 
@@ -71,18 +71,18 @@ Secrets in the gateway's namespace.
 ## Usage
 
 ```yaml
-apiVersion: sshgateway.wutz.dev/v1alpha1
+apiVersion: sshgw.scclabs.dev/v1alpha1
 kind: SSHGatewayClass
 metadata:
   name: sshgateway
 spec:
-  controllerName: sshgateway.wutz.dev/ssh-gateway
+  controllerName: sshgw.scclabs.dev/ssh-gateway
 ---
-apiVersion: sshgateway.wutz.dev/v1alpha1
+apiVersion: sshgw.scclabs.dev/v1alpha1
 kind: SSHGateway
 metadata:
   name: main
-  namespace: sshgateway-system
+  namespace: sshgw-system
 spec:
   gatewayClassName: sshgateway
   listeners:
@@ -93,7 +93,7 @@ spec:
           from: All
   serviceType: ClusterIP
 ---
-apiVersion: sshgateway.wutz.dev/v1alpha1
+apiVersion: sshgw.scclabs.dev/v1alpha1
 kind: SSHRoute
 metadata:
   name: agent-login
@@ -117,11 +117,11 @@ Samples are in [`config/samples`](config/samples).
 
 Version 0.4 serves gateways from a ConfigMap instead of sshpiper `Pipe` objects.
 The upgrade does not delete the objects of 0.2.x. Once the gateway serves from
-its ConfigMap, remove them in the gateway namespace (`sshgateway-system` by
+its ConfigMap, remove them in the gateway namespace (`sshgw-system` by
 default):
 
 ```bash
-kubectl delete pipes.sshpiper.com,role,rolebinding,serviceaccount -n sshgateway-system -l app.kubernetes.io/managed-by=sshgateway
+kubectl delete pipes.sshpiper.com,role,rolebinding,serviceaccount -n sshgw-system -l app.kubernetes.io/managed-by=sshgw
 ```
 
 The selector matches only the objects the operator wrote. The `Pipe` CRD is
@@ -139,9 +139,9 @@ not removed; delete it separately only if nothing else in the cluster uses it.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--gateway-namespace` | `sshgateway-system` | Namespace the gateways are served in and that holds the `sshgateway-identity` identity Secret |
+| `--gateway-namespace` | `sshgw-system` | Namespace the gateways are served in and that holds the `sshgw-identity` identity Secret |
 | `--gateway-image` | `ghcr.io/tg123/sshpiperd:full-v1.6.1` | sshpiper image of each gateway |
-| `--leader-elect` | `false` | Leader election (lease `sshgateway.wutz.dev`) |
+| `--leader-elect` | `false` | Leader election (lease `sshgw.scclabs.dev`) |
 | `--metrics-bind-address` | `0` | Metrics endpoint; `:8443` for HTTPS |
 | `--health-probe-bind-address` | `:8081` | Health and readiness probes |
 
@@ -153,8 +153,8 @@ make manifests generate    # regenerate CRDs, RBAC and deepcopy after editing *_
 make test                  # unit and controller tests (envtest: real API server and etcd)
 make lint                  # golangci-lint
 make run                   # run the operator against the current kubeconfig
-make docker-build IMG=ghcr.io/wutz/sshgateway:dev
-make deploy IMG=ghcr.io/wutz/sshgateway:dev   # Kustomize install
+make docker-build IMG=ghcr.io/scclabs/sshgw:dev
+make deploy IMG=ghcr.io/scclabs/sshgw:dev   # Kustomize install
 make helm-lint             # lint and render the chart
 make helm-package CHART_VERSION=0.2.0         # package into dist/
 ```
@@ -167,8 +167,8 @@ make helm-package CHART_VERSION=0.2.0         # package into dist/
 Pushing a `v<major>.<minor>.<patch>` tag runs
 [`.github/workflows/release.yml`](.github/workflows/release.yml), which publishes:
 
-- `ghcr.io/wutz/sshgateway:<version>` (linux/amd64 and linux/arm64)
-- `oci://ghcr.io/wutz/charts/sshgateway:<version>`
+- `ghcr.io/scclabs/sshgw:<version>` (linux/amd64 and linux/arm64)
+- `oci://ghcr.io/scclabs/charts/sshgw:<version>`
 
 ## License
 

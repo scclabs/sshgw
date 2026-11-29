@@ -37,14 +37,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	v1 "github.com/wutz/sshgateway/api/v1alpha1"
+	v1 "github.com/scclabs/sshgw/api/v1alpha1"
 )
 
 // These tests use Ginkgo (BDD-style Go testing framework). Refer to
 // http://onsi.github.io/ginkgo/ to learn more about Ginkgo.
 
 // configNamespace is the gateway namespace the gateway is served in.
-const configNamespace = "sshgateway-system"
+const configNamespace = "sshgw-system"
 
 const (
 	timeout  = 30 * time.Second

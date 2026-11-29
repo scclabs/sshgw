@@ -35,9 +35,9 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	"github.com/wutz/sshgateway/api/v1alpha1"
-	"github.com/wutz/sshgateway/internal/controller"
-	"github.com/wutz/sshgateway/pkg/sshgateway"
+	"github.com/scclabs/sshgw/api/v1alpha1"
+	"github.com/scclabs/sshgw/internal/controller"
+	"github.com/scclabs/sshgw/pkg/sshgateway"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -84,7 +84,7 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
-	flag.StringVar(&gatewayNamespace, "gateway-namespace", "sshgateway-system",
+	flag.StringVar(&gatewayNamespace, "gateway-namespace", "sshgw-system",
 		"The namespace SSHGateways are served in. It holds the SSH identity Secret.")
 	flag.StringVar(&gatewayImage, "gateway-image", sshgateway.DefaultGatewayImage,
 		"The sshpiper image that serves an SSHGateway.")
@@ -170,7 +170,7 @@ func main() {
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "sshgateway.wutz.dev",
+		LeaderElectionID:       "sshgw.scclabs.dev",
 		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
 		// when the Manager ends. This requires the binary to immediately end when the
 		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly

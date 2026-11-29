@@ -1,8 +1,8 @@
-apiVersion: sshgateway.wutz.dev/v1alpha1
+apiVersion: sshgw.scclabs.dev/v1alpha1
 kind: SSHRoute
 metadata:
   labels:
-    app.kubernetes.io/name: sshgateway
+    app.kubernetes.io/name: sshgw
     app.kubernetes.io/managed-by: kustomize
   name: agent-login
   # The namespace of the backend Service this route reaches.

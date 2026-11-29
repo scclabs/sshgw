@@ -1,9 +1,9 @@
 name: Release
 
-# Publishes the sshgateway image and its Helm chart for a
+# Publishes the sshgw image and its Helm chart for a
 # v<major>.<minor>.<patch> tag:
-#   ghcr.io/wutz/sshgateway:<version>
-#   oci://ghcr.io/wutz/charts/sshgateway:<version>
+#   ghcr.io/scclabs/sshgw:<version>
+#   oci://ghcr.io/scclabs/charts/sshgw:<version>
 # The chart's default image is the one above.
 #
 # A manual run (workflow_dispatch) publishes the version typed in, from main,
@@ -90,11 +90,11 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: printf '%s' "$GITHUB_TOKEN" | ko login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
-      # --bare pushes to KO_DOCKER_REPO itself, so the image is ghcr.io/wutz/sshgateway.
+      # --bare pushes to KO_DOCKER_REPO itself, so the image is ghcr.io/scclabs/sshgw.
       - name: Build and push the image
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          KO_DOCKER_REPO: ghcr.io/wutz/sshgateway
+          KO_DOCKER_REPO: ghcr.io/scclabs/sshgw
         run: ko build --bare --sbom=none --platform=linux/amd64,linux/arm64 --tags "$VERSION" ./cmd
 
   chart:

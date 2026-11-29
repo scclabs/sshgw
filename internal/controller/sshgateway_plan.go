@@ -36,9 +36,9 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	v1 "github.com/wutz/sshgateway/api/v1alpha1"
-	"github.com/wutz/sshgateway/internal/naming"
-	"github.com/wutz/sshgateway/pkg/sshgateway"
+	v1 "github.com/scclabs/sshgw/api/v1alpha1"
+	"github.com/scclabs/sshgw/internal/naming"
+	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
 
 // Gateways and routes are planned together. The configuration of a gateway is

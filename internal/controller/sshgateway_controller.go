@@ -36,9 +36,9 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	v1alpha1 "github.com/wutz/sshgateway/api/v1alpha1"
-	"github.com/wutz/sshgateway/internal/naming"
-	"github.com/wutz/sshgateway/pkg/sshgateway"
+	v1alpha1 "github.com/scclabs/sshgw/api/v1alpha1"
+	"github.com/scclabs/sshgw/internal/naming"
+	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
 
 // sshPortName names the SSH port of sshd and of the sshpiper Service.
@@ -85,11 +85,11 @@ type SSHGatewayReconciler struct {
 	GatewayImage string
 }
 
-// +kubebuilder:rbac:groups=sshgateway.wutz.dev,resources=sshgateways,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=sshgateway.wutz.dev,resources=sshgateways/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sshgateway.wutz.dev,resources=sshgateways/finalizers,verbs=update
-// +kubebuilder:rbac:groups=sshgateway.wutz.dev,resources=sshgatewayclasses,verbs=get;list;watch
-// +kubebuilder:rbac:groups=sshgateway.wutz.dev,resources=sshroutes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgateways,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgateways/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgateways/finalizers,verbs=update
+// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgatewayclasses,verbs=get;list;watch
+// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshroutes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services;secrets;configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch

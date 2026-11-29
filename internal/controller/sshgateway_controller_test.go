@@ -27,9 +27,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
-	v1 "github.com/wutz/sshgateway/api/v1alpha1"
-	"github.com/wutz/sshgateway/internal/naming"
-	"github.com/wutz/sshgateway/pkg/sshgateway"
+	v1 "github.com/scclabs/sshgw/api/v1alpha1"
+	"github.com/scclabs/sshgw/internal/naming"
+	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
 
 const (
