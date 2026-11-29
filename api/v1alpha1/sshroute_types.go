@@ -123,7 +123,7 @@ type SSHRouteStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:shortName=sroute,categories=sshgateway
+// +kubebuilder:resource:shortName=sroute,categories=sshgw
 
 // SSHRoute attaches SSH connections to a backend Service in its namespace,
 // modelled on the Gateway API routes. It lets an SSH client with one of the

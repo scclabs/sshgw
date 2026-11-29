@@ -1,5 +1,5 @@
 # Image URL to use all building/pushing image targets
-IMG ?= ghcr.io/wutz/sshgateway:latest
+IMG ?= ghcr.io/scclabs/sshgw:latest
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 
@@ -69,7 +69,7 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 # - KUBECTL_KUBERC=true
 # CertManager is installed by default; skip with:
 # - CERT_MANAGER_INSTALL_SKIP=true
-KIND_CLUSTER ?= sshgateway-test-e2e
+KIND_CLUSTER ?= sshgw-test-e2e
 
 .PHONY: setup-test-e2e
 setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
@@ -140,10 +140,10 @@ PLATFORMS ?= linux/arm64,linux/amd64,linux/s390x,linux/ppc64le
 docker-buildx: ## Build and push docker image for the manager for cross-platform support
 	# copy existing Dockerfile and insert --platform=${BUILDPLATFORM} into Dockerfile.cross, and preserve the original Dockerfile
 	sed -e '1 s/\(^FROM\)/FROM --platform=\$$\{BUILDPLATFORM\}/; t' -e ' 1,// s//FROM --platform=\$$\{BUILDPLATFORM\}/' Dockerfile > Dockerfile.cross
-	- $(CONTAINER_TOOL) buildx create --name sshgateway-builder
-	$(CONTAINER_TOOL) buildx use sshgateway-builder
+	- $(CONTAINER_TOOL) buildx create --name sshgw-builder
+	$(CONTAINER_TOOL) buildx use sshgw-builder
 	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} -f Dockerfile.cross .
-	- $(CONTAINER_TOOL) buildx rm sshgateway-builder
+	- $(CONTAINER_TOOL) buildx rm sshgw-builder
 	rm Dockerfile.cross
 
 .PHONY: build-installer
@@ -264,11 +264,11 @@ endef
 ## Helm binary to use for deploying the chart
 HELM ?= helm
 ## Namespace to deploy the Helm release
-HELM_NAMESPACE ?= sshgateway-system
+HELM_NAMESPACE ?= sshgw-system
 ## Name of the Helm release
-HELM_RELEASE ?= sshgateway
+HELM_RELEASE ?= sshgw
 ## Path to the Helm chart directory
-HELM_CHART_DIR ?= charts/chart
+HELM_CHART_DIR ?= charts/sshgw
 ## Additional arguments to pass to helm commands
 HELM_EXTRA_ARGS ?=
 
@@ -307,15 +307,15 @@ helm-rollback: ## Rollback to previous Helm release.
 	$(HELM) rollback $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)
 
 ## OCI registry the chart is published to; the chart lands at <HELM_OCI_REPO>/<chart name>.
-HELM_OCI_REPO ?= oci://ghcr.io/wutz/charts
+HELM_OCI_REPO ?= oci://ghcr.io/scclabs/charts
 ## Chart and app version of the package, set by the release workflow from the tag (e.g. 0.1.0).
 CHART_VERSION ?=
 
 .PHONY: helm-lint
 helm-lint: install-helm ## Lint the Helm chart and render it with the default values and a custom gateway namespace.
 	$(HELM) lint $(HELM_CHART_DIR)
-	$(HELM) template sshgateway $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) >/dev/null
-	$(HELM) template sshgateway $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set gateway.namespace=gateway-other >/dev/null
+	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) >/dev/null
+	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set gateway.namespace=gateway-other >/dev/null
 
 .PHONY: helm-package
 helm-package: install-helm ## Package the Helm chart into dist/. CHART_VERSION sets the chart and app version.
@@ -326,4 +326,4 @@ helm-package: install-helm ## Package the Helm chart into dist/. CHART_VERSION s
 .PHONY: helm-push
 helm-push: install-helm ## Push dist/sshgateway-CHART_VERSION.tgz to HELM_OCI_REPO. Log in to the registry first.
 	@test -n "$(CHART_VERSION)" || { echo "CHART_VERSION is required"; exit 1; }
-	$(HELM) push dist/sshgateway-$(CHART_VERSION).tgz $(HELM_OCI_REPO)
+	$(HELM) push dist/sshgw-$(CHART_VERSION).tgz $(HELM_OCI_REPO)

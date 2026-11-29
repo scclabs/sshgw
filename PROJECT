@@ -3,40 +3,40 @@
 # and allow the plugins properly work.
 # More info: https://book.kubebuilder.io/reference/project-config.html
 cliVersion: 4.16.0
-domain: wutz.dev
+domain: scclabs.dev
 layout:
 - go.kubebuilder.io/v4
 plugins:
   helm.kubebuilder.io/v2-alpha:
     manifests: dist/install.yaml
     output: charts
-projectName: sshgateway
-repo: github.com/wutz/sshgateway
+projectName: sshgw
+repo: github.com/scclabs/sshgw
 resources:
 - api:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: wutz.dev
-  group: sshgateway
+  domain: scclabs.dev
+  group: sshgw
   kind: SSHGateway
-  path: github.com/wutz/sshgateway/api/v1alpha1
+  path: github.com/scclabs/sshgw/api/v1alpha1
   version: v1alpha1
 - api:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: wutz.dev
-  group: sshgateway
+  domain: scclabs.dev
+  group: sshgw
   kind: SSHRoute
-  path: github.com/wutz/sshgateway/api/v1alpha1
+  path: github.com/scclabs/sshgw/api/v1alpha1
   version: v1alpha1
 - api:
     crdVersion: v1
     namespaced: true
-  domain: wutz.dev
-  group: sshgateway
+  domain: scclabs.dev
+  group: sshgw
   kind: SSHGatewayClass
-  path: github.com/wutz/sshgateway/api/v1alpha1
+  path: github.com/scclabs/sshgw/api/v1alpha1
   version: v1alpha1
 version: "3"

@@ -11,10 +11,10 @@ const (
 	// ManagedBy is the value of LabelManagedBy on the objects this operator
 	// writes. The gateway Deployment selects its pods by it, so a change needs
 	// the gateway Deployments to be recreated.
-	ManagedBy = "sshgateway"
+	ManagedBy = "sshgw"
 
 	// LabelSSHGateway is set on the objects of an SSHGateway (value = SSHGateway name).
-	LabelSSHGateway = "sshgateway.wutz.dev/ssh-gateway"
+	LabelSSHGateway = "sshgw.scclabs.dev/ssh-gateway"
 
 	ComponentSSHGateway = "ssh-gateway"
 )
@@ -24,7 +24,7 @@ const LiteralTrue = "true"
 
 // SSHIdentitySecretName is the Secret in the gateway namespace that holds the
 // key the gateway uses to log in to backends. The operator creates it on first use.
-const SSHIdentitySecretName = "sshgateway-identity"
+const SSHIdentitySecretName = "sshgw-identity"
 
 // SSHHostKeySecret is the Secret of an SSH Service that holds the host key of
 // the sshd behind it. The gateway pins that key from it.
@@ -32,4 +32,4 @@ func SSHHostKeySecret(service string) string { return service + "-hostkey" }
 
 // SSHGatewayName is the name of the sshpiper Deployment, Service and
 // ConfigMap of an SSHGateway.
-func SSHGatewayName(gateway string) string { return "sshgateway-" + gateway }
+func SSHGatewayName(gateway string) string { return "sshgw-" + gateway }

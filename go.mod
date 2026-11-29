@@ -1,4 +1,4 @@
-module github.com/wutz/sshgateway
+module github.com/scclabs/sshgw
 
 go 1.26.0
 

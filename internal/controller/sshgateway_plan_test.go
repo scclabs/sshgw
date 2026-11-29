@@ -4,11 +4,11 @@ import (
 	"context"
 	"testing"
 
-	v1 "github.com/wutz/sshgateway/api/v1alpha1"
+	v1 "github.com/scclabs/sshgw/api/v1alpha1"
 )
 
 func TestAdmits(t *testing.T) {
-	const gwNS = "sshgateway-system"
+	const gwNS = "sshgw-system"
 	all := v1.SSHListener{
 		Name:          sshPortName,
 		AllowedRoutes: &v1.AllowedRoutes{Namespaces: &v1.RouteNamespaces{From: v1.RouteNamespacesAll}},

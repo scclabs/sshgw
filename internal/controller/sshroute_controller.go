@@ -28,8 +28,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	v1alpha1 "github.com/wutz/sshgateway/api/v1alpha1"
-	"github.com/wutz/sshgateway/pkg/sshgateway"
+	v1alpha1 "github.com/scclabs/sshgw/api/v1alpha1"
+	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
 
 // SSHRouteReconciler reports, for each parent gateway of an SSHRoute, whether the
@@ -42,9 +42,9 @@ type SSHRouteReconciler struct {
 	GatewayNamespace string
 }
 
-// +kubebuilder:rbac:groups=sshgateway.wutz.dev,resources=sshroutes,verbs=get;list;watch
-// +kubebuilder:rbac:groups=sshgateway.wutz.dev,resources=sshroutes/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sshgateway.wutz.dev,resources=sshroutes/finalizers,verbs=update
+// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshroutes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshroutes/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshroutes/finalizers,verbs=update
 
 // Reconcile writes the status of the route on each parent gateway of this
 // controller. Statuses of other controllers are kept.
