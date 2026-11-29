@@ -45,6 +45,7 @@ const (
 	SSHReasonNoMatchingParent      = "NoMatchingParent"
 	SSHReasonNotAllowedByListeners = "NotAllowedByListeners"
 	SSHReasonInvalidAuthorizedKeys = "InvalidAuthorizedKeys"
+	SSHReasonInvalidCIDR           = "InvalidCIDR"
 	SSHReasonUsernameConflict      = "UsernameConflict"
 	SSHReasonBackendNotFound       = "BackendNotFound"
 	SSHReasonHostKeyNotFound       = "HostKeyNotFound"
@@ -128,6 +129,20 @@ type SSHGatewaySpec struct {
 	// +kubebuilder:default=LoadBalancer
 	// +optional
 	ServiceType corev1.ServiceType `json:"serviceType,omitempty"`
+	// externalTrafficPolicy controls source-IP preservation on LoadBalancer/NodePort
+	// Services (defaults to Local when omitted).
+	// +kubebuilder:validation:Enum=Local;Cluster
+	// +optional
+	ExternalTrafficPolicy corev1.ServiceExternalTrafficPolicy `json:"externalTrafficPolicy,omitempty"`
+	// loadBalancerSourceRanges restricts client IP CIDRs permitted to reach a
+	// LoadBalancer Service.
+	// +optional
+	// +kubebuilder:validation:MaxItems=64
+	LoadBalancerSourceRanges []string `json:"loadBalancerSourceRanges,omitempty"`
+	// serviceAnnotations sets extra annotations on the materialized gateway Service
+	// (e.g. cloud load-balancer parameters).
+	// +optional
+	ServiceAnnotations map[string]string `json:"serviceAnnotations,omitempty"`
 }
 
 // SSHListenerStatus is the observed state of a listener.

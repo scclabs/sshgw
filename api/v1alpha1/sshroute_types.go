@@ -73,6 +73,16 @@ type SSHRouteRule struct {
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=64
 	AuthorizedKeys []string `json:"authorizedKeys"`
+	// allowedCIDRs restricts incoming client source IPs/CIDRs via OpenSSH
+	// authorized_keys `from=` patterns. Empty allows all sources not in deniedCIDRs.
+	// +optional
+	// +kubebuilder:validation:MaxItems=64
+	AllowedCIDRs []string `json:"allowedCIDRs,omitempty"`
+	// deniedCIDRs blocks incoming client source IPs/CIDRs via negated OpenSSH
+	// authorized_keys `from=` patterns (takes precedence over allowedCIDRs).
+	// +optional
+	// +kubebuilder:validation:MaxItems=64
+	DeniedCIDRs []string `json:"deniedCIDRs,omitempty"`
 	// backendRefs is the backend. Exactly one is supported.
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=1

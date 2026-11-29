@@ -18,6 +18,8 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"maps"
 	"net"
 	"strconv"
 
@@ -143,6 +145,11 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1alpha1.SSHGate
 		return nil
 	}
 	listener := gw.Spec.Listeners[0]
+	sourceRanges, err := sshgateway.ParseCIDRList(gw.Spec.LoadBalancerSourceRanges)
+	if err != nil {
+		r.reject(gw, v1alpha1.SSHReasonInvalidCIDR, fmt.Sprintf("invalid loadBalancerSourceRanges: %s", err))
+		return nil
+	}
 
 	plan, attached, err := planSSHGateway(ctx, r.Client, r.GatewayNamespace, gw)
 	if err != nil {
@@ -163,7 +170,7 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1alpha1.SSHGate
 	}
 
 	objs := []client.Object{
-		sshpiperService(gw, name, listener.Port),
+		sshpiperService(gw, name, listener.Port, sourceRanges),
 		sshpiperConfigMap(gw, name, config),
 		sshpiperDeployment(gw, name, r.GatewayImage, listener.Port, hostKey.Name),
 	}
@@ -307,19 +314,38 @@ func sshpiperLabels(gw *v1alpha1.SSHGateway) map[string]string {
 	}
 }
 
-func sshpiperService(gw *v1alpha1.SSHGateway, name string, port int32) *corev1.Service {
+func sshpiperService(gw *v1alpha1.SSHGateway, name string, port int32, sourceRanges []string) *corev1.Service {
+	meta := sshpiperMeta(gw, name)
+	if len(gw.Spec.ServiceAnnotations) > 0 {
+		meta.Annotations = maps.Clone(gw.Spec.ServiceAnnotations)
+	}
+	svcType := gw.Spec.ServiceType
+	if svcType == "" {
+		svcType = corev1.ServiceTypeLoadBalancer
+	}
+	spec := corev1.ServiceSpec{
+		Type:     svcType,
+		Selector: sshpiperLabels(gw),
+		Ports: []corev1.ServicePort{{
+			Name:       sshPortName,
+			Port:       port,
+			TargetPort: intstr.FromInt32(port),
+			Protocol:   corev1.ProtocolTCP,
+		}},
+	}
+	if svcType == corev1.ServiceTypeLoadBalancer || svcType == corev1.ServiceTypeNodePort {
+		policy := gw.Spec.ExternalTrafficPolicy
+		if policy == "" {
+			policy = corev1.ServiceExternalTrafficPolicyLocal
+		}
+		spec.ExternalTrafficPolicy = policy
+	}
+	if svcType == corev1.ServiceTypeLoadBalancer && len(sourceRanges) > 0 {
+		spec.LoadBalancerSourceRanges = sourceRanges
+	}
 	return &corev1.Service{
-		ObjectMeta: sshpiperMeta(gw, name),
-		Spec: corev1.ServiceSpec{
-			Type:     gw.Spec.ServiceType,
-			Selector: sshpiperLabels(gw),
-			Ports: []corev1.ServicePort{{
-				Name:       sshPortName,
-				Port:       port,
-				TargetPort: intstr.FromInt32(port),
-				Protocol:   corev1.ProtocolTCP,
-			}},
-		},
+		ObjectMeta: meta,
+		Spec:       spec,
 	}
 }
 

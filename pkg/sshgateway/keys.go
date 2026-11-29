@@ -12,6 +12,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 
 	"golang.org/x/crypto/ssh"
@@ -96,4 +97,67 @@ func KnownHostsLine(addr string, key ssh.PublicKey) string {
 // known_hosts_data takes.
 func KnownHostsData(addr string, key ssh.PublicKey) string {
 	return base64.StdEncoding.EncodeToString([]byte(KnownHostsLine(addr, key) + "\n"))
+}
+
+// ParseCIDRList validates a slice of CIDR blocks with netip.ParsePrefix and
+// returns their canonical string representation.
+func ParseCIDRList(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		trimmed := strings.TrimSpace(entry)
+		pfx, err := netip.ParsePrefix(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("invalid CIDR %q: %w", entry, err)
+		}
+		out = append(out, pfx.Masked().String())
+	}
+	return out, nil
+}
+
+// FormatAuthorizedKeysFromOption builds an OpenSSH `from="..."` option prefix
+// from validated allow and deny CIDR lists, returning "" when neither is set.
+// Denied CIDRs appear negated ahead of allowed CIDRs so denies always win, and
+// a deny-only policy appends ",*" as required by OpenSSH pattern-list matching.
+func FormatAuthorizedKeysFromOption(allowed, denied []string) (string, error) {
+	cleanAllowed, err := ParseCIDRList(allowed)
+	if err != nil {
+		return "", err
+	}
+	cleanDenied, err := ParseCIDRList(denied)
+	if err != nil {
+		return "", err
+	}
+	if len(cleanAllowed) == 0 && len(cleanDenied) == 0 {
+		return "", nil
+	}
+	patterns := make([]string, 0, len(cleanDenied)+len(cleanAllowed)+1)
+	for _, c := range cleanDenied {
+		patterns = append(patterns, "!"+c)
+	}
+	patterns = append(patterns, cleanAllowed...)
+	if len(cleanAllowed) == 0 {
+		patterns = append(patterns, "*")
+	}
+	return fmt.Sprintf(`from="%s"`, strings.Join(patterns, ",")), nil
+}
+
+// FormatAuthorizedKeyWithCIDRs validates a user's plain authorized key (still
+// rejecting any user-supplied key options) and prepends any platform-generated
+// `from="..."` source CIDR option.
+func FormatAuthorizedKeyWithCIDRs(line string, allowed, denied []string) (string, error) {
+	canonical, err := NormalizeAuthorizedKey(line)
+	if err != nil {
+		return "", err
+	}
+	fromOpt, err := FormatAuthorizedKeysFromOption(allowed, denied)
+	if err != nil {
+		return "", err
+	}
+	if fromOpt == "" {
+		return canonical, nil
+	}
+	return fromOpt + " " + canonical, nil
 }

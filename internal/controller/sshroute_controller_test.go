@@ -177,6 +177,50 @@ var _ = Describe("SSH route controller", Ordered, func() {
 		Eventually(routeReason("claim-again", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonUsernameConflict))
 		Eventually(routeReason("agent-login", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonAccepted))
 	})
+
+	It("renders source CIDR options into sshpiper authorized_keys", func() {
+		route := newSSHRoute("cidr-route", "cidr-alice", backend, keys)
+		route.Spec.Rules[0].AllowedCIDRs = []string{"10.0.0.5/8"}
+		route.Spec.Rules[0].DeniedCIDRs = []string{"10.1.0.9/16"}
+		Expect(k8sClient.Create(ctx, route)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, route))).To(Succeed())
+		})
+
+		Eventually(routeReason("cidr-route", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonAccepted))
+
+		var pipes []sshgateway.ConfigPipe
+		Eventually(func() []sshgateway.ConfigPipe {
+			config, err := gatewayConfig()
+			if err != nil {
+				return nil
+			}
+			pipes = pipesAdmitting(config, "cidr-alice")
+			return pipes
+		}, timeout, interval).Should(HaveLen(1))
+
+		raw, err := base64.StdEncoding.DecodeString(pipes[0].From[0].AuthorizedKeysData)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(raw)).To(Equal(`from="!10.1.0.0/16,10.0.0.0/8" ` + keys + "\n"))
+	})
+
+	It("rejects a route with an invalid source CIDR", func() {
+		route := newSSHRoute("bad-cidr", "bad-cidr-user", backend, keys)
+		route.Spec.Rules[0].AllowedCIDRs = []string{"invalid-cidr"}
+		Expect(k8sClient.Create(ctx, route)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, route))).To(Succeed())
+		})
+
+		Eventually(routeReason("bad-cidr", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonInvalidCIDR))
+		Consistently(func() bool {
+			config, err := gatewayConfig()
+			if err != nil {
+				return true
+			}
+			return len(pipesAdmitting(config, "bad-cidr-user")) > 0
+		}, 2*time.Second, interval).Should(BeFalse())
+	})
 })
 
 // gatewayConfig reads the sshpiper configuration of the platform gateway from

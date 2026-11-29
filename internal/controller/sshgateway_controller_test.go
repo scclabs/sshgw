@@ -105,6 +105,7 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, svc)).To(Succeed())
 		Expect(svc.Spec.Ports).To(HaveLen(1))
 		Expect(svc.Spec.Ports[0].Port).To(BeEquivalentTo(2222))
+		Expect(svc.Spec.ExternalTrafficPolicy).To(BeEmpty())
 
 		sec := &corev1.Secret{}
 		Eventually(func() error {
@@ -140,5 +141,54 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 			return c.Reason
 		}, timeout, interval).Should(Equal(v1.SSHReasonInvalid))
 		Expect(gatewayCondition("second", v1.SSHConditionReady).Status).To(Equal(metav1.ConditionFalse))
+	})
+
+	It("configures LoadBalancer source ranges, annotations, and Local traffic policy", func() {
+		ensureSSHGateway()
+		name := naming.SSHGatewayName(sshGatewayName)
+
+		gw := &v1.SSHGateway{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw)).To(Succeed())
+		origSpec := gw.Spec.DeepCopy()
+		DeferCleanup(func() {
+			latest := &v1.SSHGateway{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err == nil {
+				latest.Spec = *origSpec
+				Expect(k8sClient.Update(ctx, latest)).To(Succeed())
+				Eventually(func() metav1.ConditionStatus {
+					c := gatewayCondition(sshGatewayName, v1.SSHConditionAccepted)
+					if c == nil {
+						return ""
+					}
+					return c.Status
+				}, timeout, interval).Should(Equal(metav1.ConditionTrue))
+			}
+		})
+
+		gw.Spec.ServiceType = corev1.ServiceTypeLoadBalancer
+		gw.Spec.LoadBalancerSourceRanges = []string{" 10.0.0.5/8 ", "192.168.1.42/24"}
+		gw.Spec.ServiceAnnotations = map[string]string{"service.beta.kubernetes.io/aws-load-balancer-nlb-target-type": "ip"}
+		Expect(k8sClient.Update(ctx, gw)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			svc := &corev1.Service{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, svc)).To(Succeed())
+			g.Expect(svc.Spec.Type).To(Equal(corev1.ServiceTypeLoadBalancer))
+			g.Expect(svc.Spec.ExternalTrafficPolicy).To(Equal(corev1.ServiceExternalTrafficPolicyLocal))
+			g.Expect(svc.Spec.LoadBalancerSourceRanges).To(Equal([]string{"10.0.0.0/8", "192.168.1.0/24"}))
+			g.Expect(svc.Annotations).To(HaveKeyWithValue("service.beta.kubernetes.io/aws-load-balancer-nlb-target-type", "ip"))
+		}, timeout, interval).Should(Succeed())
+
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw)).To(Succeed())
+		gw.Spec.LoadBalancerSourceRanges = []string{"not-a-cidr"}
+		Expect(k8sClient.Update(ctx, gw)).To(Succeed())
+
+		Eventually(func() string {
+			c := gatewayCondition(sshGatewayName, v1.SSHConditionAccepted)
+			if c == nil {
+				return ""
+			}
+			return c.Reason
+		}, timeout, interval).Should(Equal(v1.SSHReasonInvalidCIDR))
 	})
 })
