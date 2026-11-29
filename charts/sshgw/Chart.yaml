@@ -1,10 +1,10 @@
 apiVersion: v2
 name: sshgw
-description: Kubernetes operator that serves SSH gateways (sshpiper) in front of SSH services
+description: Kubernetes SSH 网关算子，基于 sshpiper 为项目服务提供统一的多租户 SSH 接入路由
 type: application
 
-version: 0.2.0
-appVersion: "0.2.0"
+version: 0.5.0
+appVersion: "0.5.0"
 
 home: https://github.com/scclabs/sshgw
 sources:
@@ -18,3 +18,4 @@ keywords:
 annotations:
   kubebuilder.io/generated-by: kubebuilder
   artifacthub.io/license: Apache-2.0
+  org.opencontainers.image.source: https://github.com/scclabs/sshgw
