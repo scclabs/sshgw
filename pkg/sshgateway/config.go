@@ -25,6 +25,7 @@ const (
 	ReasonBackendNotFound       = "BackendNotFound"
 	ReasonHostKeyNotFound       = "HostKeyNotFound"
 	ReasonInvalidAuthorizedKeys = "InvalidAuthorizedKeys"
+	ReasonInvalidCIDR           = "InvalidCIDR"
 	ReasonUsernameConflict      = "UsernameConflict"
 )
 
@@ -42,6 +43,8 @@ type Route struct {
 type Rule struct {
 	Usernames      []string
 	AuthorizedKeys []string
+	AllowedCIDRs   []string
+	DeniedCIDRs    []string
 	// Backend is the host:port of the sshd the rule forwards to.
 	Backend string
 	// BackendUser is the account the connection is forwarded as on the backend.
@@ -143,6 +146,9 @@ func check(route Route, claimed map[string]bool) (Problem, bool) {
 				return Problem{ReasonInvalidAuthorizedKeys, fmt.Sprintf("authorized key: %v", err)}, true
 			}
 		}
+		if _, err := FormatAuthorizedKeysFromOption(rule.AllowedCIDRs, rule.DeniedCIDRs); err != nil {
+			return Problem{ReasonInvalidCIDR, fmt.Sprintf("source CIDR ACL: %v", err)}, true
+		}
 		for _, u := range rule.Usernames {
 			if claimed[u] || seen[u] {
 				return Problem{ReasonUsernameConflict, fmt.Sprintf("username %q is used by another route", u)}, true
@@ -159,9 +165,9 @@ func key(route Route) string { return route.Namespace + "/" + route.Name }
 func pipe(rule Rule, privateKey string) ConfigPipe {
 	keys := make([]string, 0, len(rule.AuthorizedKeys))
 	for _, k := range rule.AuthorizedKeys {
-		// Keys were checked by check, so this cannot fail.
-		canonical, _ := NormalizeAuthorizedKey(k)
-		keys = append(keys, canonical)
+		// Keys and CIDRs were checked by check, so this cannot fail.
+		formatted, _ := FormatAuthorizedKeyWithCIDRs(k, rule.AllowedCIDRs, rule.DeniedCIDRs)
+		keys = append(keys, formatted)
 	}
 	authorized := base64.StdEncoding.EncodeToString([]byte(strings.Join(keys, "\n") + "\n"))
 

@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
+	"slices"
 	"strings"
 	"testing"
 
@@ -133,5 +134,91 @@ func TestKnownHostsData(t *testing.T) {
 		if string(raw) != want {
 			t.Fatalf("KnownHostsData(%s) = %q, want %q", tt.addr, raw, want)
 		}
+	}
+}
+
+const testAllowCIDR = "10.0.0.0/8"
+
+func TestParseCIDRList(t *testing.T) {
+	got, err := ParseCIDRList([]string{" 10.0.0.5/8 ", "192.168.1.42/24", "2001:db8::1/32"})
+	if err != nil {
+		t.Fatalf("ParseCIDRList() error = %v", err)
+	}
+	want := []string{testAllowCIDR, "192.168.1.0/24", "2001:db8::/32"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ParseCIDRList() = %v, want %v", got, want)
+	}
+
+	if empty, err := ParseCIDRList(nil); err != nil || empty != nil {
+		t.Fatalf("ParseCIDRList(nil) = (%v, %v), want (nil, nil)", empty, err)
+	}
+	if _, err := ParseCIDRList([]string{"10.0.0.1"}); err == nil {
+		t.Fatal("ParseCIDRList() succeeded for bare IP without mask, want error")
+	}
+}
+
+func TestFormatAuthorizedKeysFromOption(t *testing.T) {
+	tests := []struct {
+		name    string
+		allowed []string
+		denied  []string
+		want    string
+		wantErr bool
+	}{
+		{name: "empty", want: ""},
+		{
+			name:    "allow only",
+			allowed: []string{"10.0.0.1/8", "172.16.0.0/12"},
+			want:    `from="10.0.0.0/8,172.16.0.0/12"`,
+		},
+		{
+			name:   "deny only appends wildcard",
+			denied: []string{"10.1.0.5/16"},
+			want:   `from="!10.1.0.0/16,*"`,
+		},
+		{
+			name:    "deny before allow",
+			allowed: []string{testAllowCIDR},
+			denied:  []string{"10.1.0.0/16"},
+			want:    `from="!10.1.0.0/16,10.0.0.0/8"`,
+		},
+		{name: "invalid allowed", allowed: []string{"bad-cidr"}, wantErr: true},
+		{name: "invalid denied", denied: []string{"300.0.0.1/24"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := FormatAuthorizedKeysFromOption(tt.allowed, tt.denied)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("FormatAuthorizedKeysFromOption() succeeded (%q), want error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("FormatAuthorizedKeysFromOption() error = %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("FormatAuthorizedKeysFromOption() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFormatAuthorizedKeyWithCIDRs(t *testing.T) {
+	_, ed, err := GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := FormatAuthorizedKeyWithCIDRs(ed+" user@host", []string{testAllowCIDR}, []string{"10.2.0.0/16"})
+	if err != nil {
+		t.Fatalf("FormatAuthorizedKeyWithCIDRs() error = %v", err)
+	}
+	want := `from="!10.2.0.0/16,10.0.0.0/8" ` + ed
+	if got != want {
+		t.Fatalf("FormatAuthorizedKeyWithCIDRs() = %q, want %q", got, want)
+	}
+
+	if _, err := FormatAuthorizedKeyWithCIDRs(`command="id" `+ed, []string{testAllowCIDR}, nil); err == nil {
+		t.Fatal("FormatAuthorizedKeyWithCIDRs() accepted user-supplied key options, want error")
 	}
 }

@@ -76,6 +76,14 @@ spec:
                   description: SSHRouteRule forwards the connections of some usernames
                     to a backend.
                   properties:
+                    allowedCIDRs:
+                      description: |-
+                        allowedCIDRs restricts incoming client source IPs/CIDRs via OpenSSH
+                        authorized_keys `from=` patterns. Empty allows all sources not in deniedCIDRs.
+                      items:
+                        type: string
+                      maxItems: 64
+                      type: array
                     authorizedKeys:
                       description: |-
                         authorizedKeys are the OpenSSH public keys allowed to log in as the
@@ -119,6 +127,14 @@ spec:
                         type: object
                       maxItems: 1
                       minItems: 1
+                      type: array
+                    deniedCIDRs:
+                      description: |-
+                        deniedCIDRs blocks incoming client source IPs/CIDRs via negated OpenSSH
+                        authorized_keys `from=` patterns (takes precedence over allowedCIDRs).
+                      items:
+                        type: string
+                      maxItems: 64
                       type: array
                     matches:
                       description: matches are the usernames the rule answers to.

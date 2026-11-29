@@ -246,7 +246,11 @@ func attaches(ctx context.Context, c client.Reader, gatewayNamespace string, rou
 func resolveRules(ctx context.Context, c client.Reader, route *v1.SSHRoute) ([]sshgateway.Rule, error) {
 	rules := make([]sshgateway.Rule, 0, len(route.Spec.Rules))
 	for _, r := range route.Spec.Rules {
-		rule := sshgateway.Rule{AuthorizedKeys: r.AuthorizedKeys}
+		rule := sshgateway.Rule{
+			AuthorizedKeys: r.AuthorizedKeys,
+			AllowedCIDRs:   r.AllowedCIDRs,
+			DeniedCIDRs:    r.DeniedCIDRs,
+		}
 		for _, m := range r.Matches {
 			rule.Usernames = append(rule.Usernames, m.Username)
 		}

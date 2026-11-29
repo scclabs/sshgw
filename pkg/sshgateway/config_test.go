@@ -214,3 +214,85 @@ func TestBuildUsernameFirstCreatedWins(t *testing.T) {
 		t.Fatalf("newer route reason = %q, want %s", got, ReasonUsernameConflict)
 	}
 }
+
+func TestBuildCIDRAccessControl(t *testing.T) {
+	key := clientKey(t)
+	hk := hostKey(t)
+
+	plan := Build(testPrivateKey, []Route{
+		route("ns-a", "allow-deny", time.Unix(10, 0), Rule{
+			Usernames:      []string{"acl-alice"},
+			AuthorizedKeys: []string{key},
+			AllowedCIDRs:   []string{"10.0.0.5/8"},
+			DeniedCIDRs:    []string{"10.1.0.9/16"},
+			Backend:        testBackend,
+			BackendUser:    testBackendUser,
+			HostKey:        hk,
+		}),
+		route("ns-b", "deny-only", time.Unix(20, 0), Rule{
+			Usernames:      []string{"acl-bob"},
+			AuthorizedKeys: []string{key},
+			DeniedCIDRs:    []string{"192.168.10.0/24"},
+			Backend:        testBackend,
+			BackendUser:    testBackendUser,
+			HostKey:        hk,
+		}),
+	})
+	if len(plan.Problems) != 0 {
+		t.Fatalf("unexpected problems: %+v", plan.Problems)
+	}
+	if len(plan.Config.Pipes) != 2 {
+		t.Fatalf("got %d pipes, want 2", len(plan.Config.Pipes))
+	}
+
+	rawAlice, err := base64.StdEncoding.DecodeString(plan.Config.Pipes[0].From[0].AuthorizedKeysData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wantPrefix := `from="!10.1.0.0/16,10.0.0.0/8" `; !strings.HasPrefix(string(rawAlice), wantPrefix) {
+		t.Fatalf("alice authorized_keys = %q, want prefix %q", rawAlice, wantPrefix)
+	}
+
+	rawBob, err := base64.StdEncoding.DecodeString(plan.Config.Pipes[1].From[0].AuthorizedKeysData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wantPrefix := `from="!192.168.10.0/24,*" `; !strings.HasPrefix(string(rawBob), wantPrefix) {
+		t.Fatalf("bob authorized_keys = %q, want prefix %q", rawBob, wantPrefix)
+	}
+}
+
+func TestBuildInvalidCIDR(t *testing.T) {
+	key := clientKey(t)
+	hk := hostKey(t)
+	tests := []struct {
+		name string
+		rule Rule
+	}{
+		{
+			name: "invalid allowedCIDRs",
+			rule: Rule{
+				Usernames: []string{"a"}, AuthorizedKeys: []string{key},
+				AllowedCIDRs: []string{"not-a-cidr"}, Backend: testBackend, BackendUser: testBackendUser, HostKey: hk,
+			},
+		},
+		{
+			name: "invalid deniedCIDRs",
+			rule: Rule{
+				Usernames: []string{"b"}, AuthorizedKeys: []string{key},
+				DeniedCIDRs: []string{"10.0.0.1"}, Backend: testBackend, BackendUser: testBackendUser, HostKey: hk,
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			plan := Build(testPrivateKey, []Route{route("ns", "r", time.Unix(1, 0), tt.rule)})
+			if len(plan.Config.Pipes) != 0 {
+				t.Fatalf("pipes = %+v, want none on invalid CIDR", plan.Config.Pipes)
+			}
+			if got := plan.Problems["ns/r"].Reason; got != ReasonInvalidCIDR {
+				t.Fatalf("reason = %q, want %q", got, ReasonInvalidCIDR)
+			}
+		})
+	}
+}

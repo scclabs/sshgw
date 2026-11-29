@@ -60,6 +60,14 @@ spec:
           spec:
             description: spec defines the desired state of SSHGateway
             properties:
+              externalTrafficPolicy:
+                description: |-
+                  externalTrafficPolicy controls source-IP preservation on LoadBalancer/NodePort
+                  Services (defaults to Local when omitted).
+                enum:
+                - Local
+                - Cluster
+                type: string
               gatewayClassName:
                 description: gatewayClassName names the SSHGatewayClass that selects
                   the controller.
@@ -166,6 +174,21 @@ spec:
                 maxItems: 1
                 minItems: 1
                 type: array
+              loadBalancerSourceRanges:
+                description: |-
+                  loadBalancerSourceRanges restricts client IP CIDRs permitted to reach a
+                  LoadBalancer Service.
+                items:
+                  type: string
+                maxItems: 64
+                type: array
+              serviceAnnotations:
+                additionalProperties:
+                  type: string
+                description: |-
+                  serviceAnnotations sets extra annotations on the materialized gateway Service
+                  (e.g. cloud load-balancer parameters).
+                type: object
               serviceType:
                 default: LoadBalancer
                 description: serviceType exposes the gateway. LoadBalancer is the
