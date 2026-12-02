@@ -21,7 +21,9 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"slices"
 	"strconv"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -247,23 +249,44 @@ func (r *SSHGatewayReconciler) ensureHostKey(ctx context.Context, gw *v1alpha1.S
 	return sec, nil
 }
 
-// addresses are the host:port the gateway's Service is reachable at.
+// addresses are the host:port the gateway is reachable at. If spec.externalHost
+// is set, it is listed first (defaulting to the listener port when no port is
+// provided), followed by any LoadBalancer ingress addresses.
 func (r *SSHGatewayReconciler) addresses(ctx context.Context, gw *v1alpha1.SSHGateway, name string, port int32) ([]string, error) {
 	svc := &corev1.Service{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: name}, svc); err != nil {
 		return nil, err
 	}
 	var out []string
+	if ext := normalizeExternalHost(gw.Spec.ExternalHost, port); ext != "" {
+		out = append(out, ext)
+	}
 	for _, ing := range svc.Status.LoadBalancer.Ingress {
 		host := ing.IP
 		if host == "" {
 			host = ing.Hostname
 		}
 		if host != "" {
-			out = append(out, net.JoinHostPort(host, strconv.Itoa(int(port))))
+			addr := net.JoinHostPort(host, strconv.Itoa(int(port)))
+			if !slices.Contains(out, addr) {
+				out = append(out, addr)
+			}
 		}
 	}
 	return out, nil
+}
+
+// normalizeExternalHost returns host:port for a configured externalHost,
+// appending defaultPort when externalHost omits a port.
+func normalizeExternalHost(raw string, defaultPort int32) string {
+	host := strings.TrimSpace(raw)
+	if host == "" {
+		return ""
+	}
+	if _, _, err := net.SplitHostPort(host); err == nil {
+		return host
+	}
+	return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(int(defaultPort)))
 }
 
 // SetupWithManager watches the gateways, the objects it owns, and what routes

@@ -191,4 +191,39 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 			return c.Reason
 		}, timeout, interval).Should(Equal(v1.SSHReasonInvalidCIDR))
 	})
+
+	It("publishes spec.externalHost first in status.addresses", func() {
+		ensureSSHGateway()
+		gw := &v1.SSHGateway{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw)).To(Succeed())
+		origSpec := gw.Spec.DeepCopy()
+		DeferCleanup(func() {
+			latest := &v1.SSHGateway{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err == nil {
+				latest.Spec = *origSpec
+				Expect(k8sClient.Update(ctx, latest)).To(Succeed())
+			}
+		})
+
+		gw.Spec.ExternalHost = "ssh.example.com"
+		Expect(k8sClient.Update(ctx, gw)).To(Succeed())
+		Eventually(func() []string {
+			latest := &v1.SSHGateway{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
+				return nil
+			}
+			return latest.Status.Addresses
+		}, timeout, interval).Should(ContainElement("ssh.example.com:2222"))
+
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw)).To(Succeed())
+		gw.Spec.ExternalHost = "ssh.example.com:2200"
+		Expect(k8sClient.Update(ctx, gw)).To(Succeed())
+		Eventually(func() []string {
+			latest := &v1.SSHGateway{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
+				return nil
+			}
+			return latest.Status.Addresses
+		}, timeout, interval).Should(ContainElement("ssh.example.com:2200"))
+	})
 })
