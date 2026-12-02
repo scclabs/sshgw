@@ -122,8 +122,8 @@ func primaryRouteEndpoint(parents []v1alpha1.RouteParentStatus) string {
 	return ""
 }
 
-// formatSSHEndpoint builds a copy-pasteable ssh command from a username and the
-// gateway's published addresses (host:port).
+// formatSSHEndpoint builds a standard ssh:// URI from a username and the
+// gateway's published addresses (host:port), omitting :22 for the default port.
 func formatSSHEndpoint(username string, addresses []string) string {
 	if username == "" || len(addresses) == 0 {
 		return ""
@@ -134,12 +134,15 @@ func formatSSHEndpoint(username string, addresses []string) string {
 	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return fmt.Sprintf("ssh %s@%s", username, addr)
+		return fmt.Sprintf("ssh://%s@%s", username, addr)
 	}
 	if port == "" || port == "22" {
-		return fmt.Sprintf("ssh %s@%s", username, host)
+		if strings.Contains(host, ":") {
+			return fmt.Sprintf("ssh://%s@[%s]", username, host)
+		}
+		return fmt.Sprintf("ssh://%s@%s", username, host)
 	}
-	return fmt.Sprintf("ssh -p %s %s@%s", port, username, host)
+	return fmt.Sprintf("ssh://%s@%s", username, net.JoinHostPort(host, port))
 }
 
 // routeConditions sets the Accepted and ResolvedRefs conditions of a route
