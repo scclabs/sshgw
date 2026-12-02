@@ -248,10 +248,10 @@ var _ = Describe("SSH route controller", Ordered, func() {
 				return ""
 			}
 			return latest.Status.Endpoint
-		}, timeout, interval).Should(Equal("ssh -p 2222 endpoint-alice@ssh.example.com"))
+		}, timeout, interval).Should(Equal("ssh://endpoint-alice@ssh.example.com:2222"))
 
-		Expect(formatSSHEndpoint("alice", []string{"ssh.example.com:22"})).To(Equal("ssh alice@ssh.example.com"))
-		Expect(formatSSHEndpoint("alice", []string{"ssh.example.com:2222"})).To(Equal("ssh -p 2222 alice@ssh.example.com"))
+		Expect(formatSSHEndpoint("alice", []string{"ssh.example.com:22"})).To(Equal("ssh://alice@ssh.example.com"))
+		Expect(formatSSHEndpoint("alice", []string{"ssh.example.com:2222"})).To(Equal("ssh://alice@ssh.example.com:2222"))
 		Expect(formatSSHEndpoint("", []string{"ssh.example.com:2222"})).To(BeEmpty())
 		Expect(formatSSHEndpoint("alice", nil)).To(BeEmpty())
 	})

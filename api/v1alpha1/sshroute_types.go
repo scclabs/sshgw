@@ -107,8 +107,8 @@ type RouteParentStatus struct {
 	ParentRef ParentReference `json:"parentRef"`
 	// controllerName of the controller that wrote the status.
 	ControllerName string `json:"controllerName"`
-	// endpoint is a ready-to-use ssh command for this route on this gateway
-	// (e.g. "ssh -p 2222 user@ssh.example.com"), populated when accepted and
+	// endpoint is the SSH URI for this route on this gateway
+	// (e.g. "ssh://user@ssh.example.com:2222"), populated when accepted and
 	// the gateway reports an address.
 	// +optional
 	Endpoint string `json:"endpoint,omitempty"`
@@ -121,8 +121,8 @@ type RouteParentStatus struct {
 
 // SSHRouteStatus defines the observed state of SSHRoute.
 type SSHRouteStatus struct {
-	// endpoint is the primary ready-to-use ssh command for this route (from the
-	// first accepted parent gateway with a known address).
+	// endpoint is the primary SSH URI for this route (from the first accepted
+	// parent gateway with a known address).
 	// +optional
 	Endpoint string `json:"endpoint,omitempty"`
 	// parents reports the state of the route on each parent gateway.
@@ -133,7 +133,6 @@ type SSHRouteStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=sroute,categories=sshgw
-// +kubebuilder:printcolumn:name="Username",type=string,JSONPath=`.spec.rules[0].matches[0].username`
 // +kubebuilder:printcolumn:name="Endpoint",type=string,JSONPath=`.status.endpoint`
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.parents[0].conditions[?(@.type=='Accepted')].status`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
