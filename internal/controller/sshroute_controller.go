@@ -18,8 +18,12 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"net"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -86,12 +90,56 @@ func (r *SSHRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			plans[v.gateway] = plan
 		}
 		routeConditions(&ps.Conditions, route.Generation, plan.Problems[route.Namespace+"/"+route.Name])
+		if meta.IsStatusConditionTrue(ps.Conditions, v1alpha1.SSHConditionAccepted) {
+			ps.Endpoint = formatSSHEndpoint(primaryRouteUsername(route), v.gw.Status.Addresses)
+		}
 		ours = append(ours, ps)
 	}
 
 	orig := route.DeepCopy()
 	route.Status.Parents = mergeParents(route.Status.Parents, ours)
+	route.Status.Endpoint = primaryRouteEndpoint(route.Status.Parents)
 	return ctrl.Result{}, r.Status().Patch(ctx, route, client.MergeFrom(orig))
+}
+
+func primaryRouteUsername(route *v1alpha1.SSHRoute) string {
+	for _, rule := range route.Spec.Rules {
+		for _, match := range rule.Matches {
+			if u := strings.TrimSpace(match.Username); u != "" {
+				return u
+			}
+		}
+	}
+	return ""
+}
+
+func primaryRouteEndpoint(parents []v1alpha1.RouteParentStatus) string {
+	for _, p := range parents {
+		if p.Endpoint != "" {
+			return p.Endpoint
+		}
+	}
+	return ""
+}
+
+// formatSSHEndpoint builds a copy-pasteable ssh command from a username and the
+// gateway's published addresses (host:port).
+func formatSSHEndpoint(username string, addresses []string) string {
+	if username == "" || len(addresses) == 0 {
+		return ""
+	}
+	addr := strings.TrimSpace(addresses[0])
+	if addr == "" {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Sprintf("ssh %s@%s", username, addr)
+	}
+	if port == "" || port == "22" {
+		return fmt.Sprintf("ssh %s@%s", username, host)
+	}
+	return fmt.Sprintf("ssh -p %s %s@%s", port, username, host)
 }
 
 // routeConditions sets the Accepted and ResolvedRefs conditions of a route

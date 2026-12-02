@@ -143,6 +143,12 @@ type SSHGatewaySpec struct {
 	// (e.g. cloud load-balancer parameters).
 	// +optional
 	ServiceAnnotations map[string]string `json:"serviceAnnotations,omitempty"`
+	// externalHost is the public hostname or host:port clients connect to
+	// (e.g. "ssh.example.com" or "ssh.example.com:2222"). When set, it is
+	// published first in status.addresses (using the listener port when no port
+	// is specified) and used to build SSHRoute status endpoints.
+	// +optional
+	ExternalHost string `json:"externalHost,omitempty"`
 }
 
 // SSHListenerStatus is the observed state of a listener.

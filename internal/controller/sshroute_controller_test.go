@@ -221,6 +221,40 @@ var _ = Describe("SSH route controller", Ordered, func() {
 			return len(pipesAdmitting(config, "bad-cidr-user")) > 0
 		}, 2*time.Second, interval).Should(BeFalse())
 	})
+
+	It("publishes a copy-pasteable ssh endpoint when accepted on a gateway with an address", func() {
+		gw := &v1.SSHGateway{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw)).To(Succeed())
+		origSpec := gw.Spec.DeepCopy()
+		DeferCleanup(func() {
+			latest := &v1.SSHGateway{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err == nil {
+				latest.Spec = *origSpec
+				Expect(k8sClient.Update(ctx, latest)).To(Succeed())
+			}
+		})
+		gw.Spec.ExternalHost = "ssh.example.com"
+		Expect(k8sClient.Update(ctx, gw)).To(Succeed())
+
+		route := newSSHRoute("endpoint-route", "endpoint-alice", backend, keys)
+		Expect(k8sClient.Create(ctx, route)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, route))).To(Succeed())
+		})
+
+		Eventually(func() string {
+			latest := &v1.SSHRoute{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(route), latest); err != nil {
+				return ""
+			}
+			return latest.Status.Endpoint
+		}, timeout, interval).Should(Equal("ssh -p 2222 endpoint-alice@ssh.example.com"))
+
+		Expect(formatSSHEndpoint("alice", []string{"ssh.example.com:22"})).To(Equal("ssh alice@ssh.example.com"))
+		Expect(formatSSHEndpoint("alice", []string{"ssh.example.com:2222"})).To(Equal("ssh -p 2222 alice@ssh.example.com"))
+		Expect(formatSSHEndpoint("", []string{"ssh.example.com:2222"})).To(BeEmpty())
+		Expect(formatSSHEndpoint("alice", nil)).To(BeEmpty())
+	})
 })
 
 // gatewayConfig reads the sshpiper configuration of the platform gateway from

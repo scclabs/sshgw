@@ -21,7 +21,20 @@ spec:
     singular: sshroute
   scope: Namespaced
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - jsonPath: .spec.rules[0].matches[0].username
+      name: Username
+      type: string
+    - jsonPath: .status.endpoint
+      name: Endpoint
+      type: string
+    - jsonPath: .status.parents[0].conditions[?(@.type=='Accepted')].status
+      name: Accepted
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
     schema:
       openAPIV3Schema:
         description: |-
@@ -172,6 +185,11 @@ spec:
           status:
             description: status defines the observed state of SSHRoute
             properties:
+              endpoint:
+                description: |-
+                  endpoint is the primary ready-to-use ssh command for this route (from the
+                  first accepted parent gateway with a known address).
+                type: string
               parents:
                 description: parents reports the state of the route on each parent
                   gateway.
@@ -244,6 +262,12 @@ spec:
                     controllerName:
                       description: controllerName of the controller that wrote the
                         status.
+                      type: string
+                    endpoint:
+                      description: |-
+                        endpoint is a ready-to-use ssh command for this route on this gateway
+                        (e.g. "ssh -p 2222 user@ssh.example.com"), populated when accepted and
+                        the gateway reports an address.
                       type: string
                     parentRef:
                       description: parentRef is the gateway the status is about.
