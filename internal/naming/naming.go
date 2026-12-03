@@ -19,9 +19,6 @@ const (
 	ComponentSSHGateway = "ssh-gateway"
 )
 
-// LiteralTrue is the string form of a boolean true in labels and annotations.
-const LiteralTrue = "true"
-
 // SSHIdentitySecretName is the Secret in the gateway namespace that holds the
 // key the gateway uses to log in to backends. The operator creates it on first use.
 const SSHIdentitySecretName = "sshgw-identity"
