@@ -1,11 +1,8 @@
 package sshgateway
 
-// Keys of the Secret that holds the sshd keys of an SSH Service: the host key
-// the gateway pins, and the platform key sshd accepts.
-const (
-	SSHHostKeyKey       = "ssh_host_ed25519_key"
-	SSHAuthorizedKeyKey = "authorized_keys"
-)
+// SSHHostKeyKey is the key of the host key in the <service>-hostkey Secret of
+// an SSH Service. The gateway pins that key.
+const SSHHostKeyKey = "ssh_host_ed25519_key"
 
 // DefaultGatewayImage is the sshpiper image that serves an SSHGateway when the
 // operator is not given another one.

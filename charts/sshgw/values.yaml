@@ -97,6 +97,11 @@ manager:
   ##
   terminationGracePeriodSeconds: 10
 
+  ## Extra volumes and volume mounts of the manager container
+  ##
+  extraVolumes: []
+  extraVolumeMounts: []
+
   ## Custom Deployment labels
   ##
   # labels: {}
@@ -183,13 +188,6 @@ metrics:
 ##
 certManager:
   enabled: false
-
-## Webhook server configuration
-##
-webhook:
-  enabled: false
-  # Webhook server port
-  port: 9443
 
 ## Prometheus ServiceMonitor for metrics scraping.
 ## Requires prometheus-operator to be installed in the cluster.
