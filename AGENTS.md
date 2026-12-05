@@ -1,6 +1,6 @@
 # sshgw — 开发红线
 
-架构、安装、CRD 字段与运维说明全部见 [README.md](./README.md)。本文件只列必须遵守的硬规则。
+架构、安装、CRD 字段与运维说明见 [README.md](./README.md) 与 [docs/](./docs/)。本文件只列必须遵守的硬规则。
 
 ## 不可协商
 
