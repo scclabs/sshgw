@@ -548,31 +548,44 @@ func routesInNamespace(ctx context.Context, c client.Reader, nsObj client.Object
 	return requestsFromRoutes(list.Items)
 }
 
-// conflictingRoutes requests reconciles for other SSHRoutes sharing a username with routeObj.
-func conflictingRoutes(ctx context.Context, c client.Reader, routeObj client.Object) []reconcile.Request {
-	route, ok := routeObj.(*v1.SSHRoute)
-	if !ok {
-		return nil
-	}
-	seen := map[types.NamespacedName]struct{}{
-		client.ObjectKeyFromObject(route): {},
-	}
+// conflictingRoutes requests reconciles for other SSHRoutes sharing a username
+// with any of routeObjs (e.g. both ObjectOld and ObjectNew on UpdateEvent).
+func conflictingRoutes(ctx context.Context, c client.Reader, routeObjs ...client.Object) []reconcile.Request {
+	seenRoutes := make(map[types.NamespacedName]struct{}, len(routeObjs))
+	seenUsers := make(map[string]struct{})
 	var reqs []reconcile.Request
 	list := &v1.SSHRouteList{}
-	for _, rule := range route.Spec.Rules {
-		for _, m := range rule.Matches {
-			if m.Username == "" {
-				continue
-			}
-			if err := c.List(ctx, list, client.MatchingFields{indexRouteUsername: m.Username}); err != nil {
-				logf.FromContext(ctx).Error(err, "Failed to list SSHRoutes for username")
-				return reqs
-			}
-			for i := range list.Items {
-				k := client.ObjectKeyFromObject(&list.Items[i])
-				if _, exists := seen[k]; !exists {
-					seen[k] = struct{}{}
-					reqs = append(reqs, reconcile.Request{NamespacedName: k})
+	for _, obj := range routeObjs {
+		route, ok := obj.(*v1.SSHRoute)
+		if !ok || route == nil {
+			continue
+		}
+		seenRoutes[client.ObjectKeyFromObject(route)] = struct{}{}
+	}
+	for _, obj := range routeObjs {
+		route, ok := obj.(*v1.SSHRoute)
+		if !ok || route == nil {
+			continue
+		}
+		for _, rule := range route.Spec.Rules {
+			for _, m := range rule.Matches {
+				if m.Username == "" {
+					continue
+				}
+				if _, visited := seenUsers[m.Username]; visited {
+					continue
+				}
+				seenUsers[m.Username] = struct{}{}
+				if err := c.List(ctx, list, client.MatchingFields{indexRouteUsername: m.Username}); err != nil {
+					logf.FromContext(ctx).Error(err, "Failed to list SSHRoutes for username")
+					return reqs
+				}
+				for i := range list.Items {
+					k := client.ObjectKeyFromObject(&list.Items[i])
+					if _, exists := seenRoutes[k]; !exists {
+						seenRoutes[k] = struct{}{}
+						reqs = append(reqs, reconcile.Request{NamespacedName: k})
+					}
 				}
 			}
 		}

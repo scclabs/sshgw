@@ -220,44 +220,17 @@ func (r *SSHGatewayReconciler) reconcileService(
 	gw *v1alpha1.SSHGateway,
 	desired *corev1.Service,
 ) (*corev1.Service, error) {
-	key := client.ObjectKeyFromObject(desired)
-	existing := &corev1.Service{}
-	err := r.Get(ctx, key, existing)
-	if err == nil && serviceMatches(gw, existing, desired) {
-		return existing, nil
-	}
-	if err != nil && !apierrors.IsNotFound(err) {
-		return nil, err
-	}
 	if err := controllerutil.SetControllerReference(gw, desired, r.Scheme); err != nil {
 		return nil, err
 	}
 	if err := apply(ctx, r.Client, desired); err != nil {
 		return nil, err
 	}
-	if err := r.Get(ctx, key, existing); err != nil {
+	existing := &corev1.Service{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing); err != nil {
 		return nil, err
 	}
 	return existing, nil
-}
-
-func serviceMatches(gw *v1alpha1.SSHGateway, existing, desired *corev1.Service) bool {
-	if !metav1.IsControlledBy(existing, gw) || !maps.Equal(existing.Labels, desired.Labels) {
-		return false
-	}
-	for k, v := range desired.Annotations {
-		if existing.Annotations[k] != v {
-			return false
-		}
-	}
-	return existing.Spec.Type == desired.Spec.Type &&
-		existing.Spec.ExternalTrafficPolicy == desired.Spec.ExternalTrafficPolicy &&
-		maps.Equal(existing.Spec.Selector, desired.Spec.Selector) &&
-		slices.Equal(existing.Spec.LoadBalancerSourceRanges, desired.Spec.LoadBalancerSourceRanges) &&
-		len(existing.Spec.Ports) == 1 && len(desired.Spec.Ports) == 1 &&
-		existing.Spec.Ports[0].Port == desired.Spec.Ports[0].Port &&
-		existing.Spec.Ports[0].TargetPort == desired.Spec.Ports[0].TargetPort &&
-		existing.Spec.Ports[0].Protocol == desired.Spec.Ports[0].Protocol
 }
 
 func (r *SSHGatewayReconciler) reconcileConfigMap(
@@ -309,7 +282,10 @@ func (r *SSHGatewayReconciler) reconcileDeployment(
 }
 
 func deploymentMatches(gw *v1alpha1.SSHGateway, existing, desired *appsv1.Deployment) bool {
-	if !metav1.IsControlledBy(existing, gw) || !maps.Equal(existing.Labels, desired.Labels) {
+	if !metav1.IsControlledBy(existing, gw) ||
+		!maps.Equal(existing.Labels, desired.Labels) ||
+		!maps.Equal(existing.Spec.Template.Labels, desired.Spec.Template.Labels) ||
+		!equality.Semantic.DeepEqual(existing.Spec.Selector, desired.Spec.Selector) {
 		return false
 	}
 	if existing.Spec.Replicas == nil || desired.Spec.Replicas == nil ||
@@ -321,10 +297,14 @@ func deploymentMatches(gw *v1alpha1.SSHGateway, existing, desired *appsv1.Deploy
 	if len(ec) != 1 || len(dc) != 1 {
 		return false
 	}
-	if ec[0].Image != dc[0].Image ||
+	if ec[0].Name != dc[0].Name ||
+		ec[0].Image != dc[0].Image ||
 		!slices.Equal(ec[0].Args, dc[0].Args) ||
+		!equality.Semantic.DeepEqual(ec[0].Ports, dc[0].Ports) ||
+		!equality.Semantic.DeepEqual(ec[0].VolumeMounts, dc[0].VolumeMounts) ||
 		!equality.Semantic.DeepEqual(ec[0].SecurityContext, dc[0].SecurityContext) ||
-		!equality.Semantic.DeepEqual(existing.Spec.Template.Spec.SecurityContext, desired.Spec.Template.Spec.SecurityContext) {
+		!equality.Semantic.DeepEqual(existing.Spec.Template.Spec.SecurityContext, desired.Spec.Template.Spec.SecurityContext) ||
+		!equality.Semantic.DeepEqual(existing.Spec.Template.Spec.Volumes, desired.Spec.Template.Spec.Volumes) {
 		return false
 	}
 	return existing.Spec.Template.Spec.AutomountServiceAccountToken != nil &&
@@ -408,8 +388,8 @@ func normalizeExternalHost(raw string, defaultPort int32) string {
 		}
 	}
 	if h, p, err := net.SplitHostPort(host); err == nil {
-		portNum, perr := strconv.Atoi(p)
-		if h == "" || perr != nil || portNum < 1 || portNum > 65535 || !isValidHostToken(h) {
+		portNum, ok := sshgateway.ParsePort(p)
+		if h == "" || !ok || !isValidHostToken(h) {
 			return ""
 		}
 		return net.JoinHostPort(h, strconv.Itoa(portNum))

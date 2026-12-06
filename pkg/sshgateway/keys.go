@@ -34,11 +34,6 @@ const (
 	maxKeyCacheEntries    = 16384
 )
 
-type cachedPubKey struct {
-	pub  ssh.PublicKey
-	line string
-}
-
 type boundedCache[K comparable, V any] struct {
 	mu    sync.RWMutex
 	items map[K]V
@@ -64,7 +59,7 @@ func (c *boundedCache[K, V]) set(k K, v V) {
 
 var (
 	normalizedKeyCache boundedCache[string, string]
-	publicKeyCache     boundedCache[[32]byte, cachedPubKey]
+	publicKeyCache     boundedCache[[32]byte, ssh.PublicKey]
 )
 
 // GenerateEd25519 returns a new ed25519 key: the private key in OpenSSH PEM
@@ -95,14 +90,14 @@ func PublicKeyOf(privatePEM []byte) (ssh.PublicKey, error) {
 	}
 	digest := sha256.Sum256(privatePEM)
 	if cached, ok := publicKeyCache.get(digest); ok {
-		return cached.pub, nil
+		return cached, nil
 	}
 	signer, err := ssh.ParsePrivateKey(privatePEM)
 	if err != nil {
 		return nil, fmt.Errorf("parse private key: %w", err)
 	}
 	pub := signer.PublicKey()
-	publicKeyCache.set(digest, cachedPubKey{pub: pub, line: AuthorizedKeyLine(pub)})
+	publicKeyCache.set(digest, pub)
 	return pub, nil
 }
 

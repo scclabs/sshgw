@@ -196,6 +196,38 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 			g.Expect(svc.Annotations).To(HaveKeyWithValue("service.beta.kubernetes.io/aws-load-balancer-nlb-target-type", "ip"))
 		}, timeout, interval).Should(Succeed())
 
+		// Removing an annotation from spec.serviceAnnotations must remove it from the Service.
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			latest := &v1.SSHGateway{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
+				return err
+			}
+			latest.Spec.ServiceAnnotations = nil
+			return k8sClient.Update(ctx, latest)
+		})).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			svc := &corev1.Service{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, svc)).To(Succeed())
+			g.Expect(svc.Annotations).NotTo(HaveKey("service.beta.kubernetes.io/aws-load-balancer-nlb-target-type"))
+		}, timeout, interval).Should(Succeed())
+
+		// Direct Service.Spec drift (which leaves Service.Generation at 0) must self-heal.
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			svc := &corev1.Service{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, svc); err != nil {
+				return err
+			}
+			svc.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyCluster
+			return k8sClient.Update(ctx, svc)
+		})).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			svc := &corev1.Service{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, svc)).To(Succeed())
+			g.Expect(svc.Spec.ExternalTrafficPolicy).To(Equal(corev1.ServiceExternalTrafficPolicyLocal))
+		}, timeout, interval).Should(Succeed())
+
 		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			latest := &v1.SSHGateway{}
 			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {

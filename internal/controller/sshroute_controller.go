@@ -28,10 +28,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -202,8 +204,40 @@ func (r *SSHRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	inNamespace := func(ctx context.Context, obj client.Object) []reconcile.Request {
 		return routesInNamespace(ctx, mgr.GetClient(), obj)
 	}
-	conflicts := func(ctx context.Context, obj client.Object) []reconcile.Request {
-		return conflictingRoutes(ctx, mgr.GetClient(), obj)
+	enqueueAll := func(q workqueue.TypedRateLimitingInterface[reconcile.Request], reqs []reconcile.Request) {
+		for _, req := range reqs {
+			q.Add(req)
+		}
+	}
+	conflicts := handler.Funcs{
+		CreateFunc: func(
+			ctx context.Context,
+			e event.CreateEvent,
+			q workqueue.TypedRateLimitingInterface[reconcile.Request],
+		) {
+			enqueueAll(q, conflictingRoutes(ctx, mgr.GetClient(), e.Object))
+		},
+		UpdateFunc: func(
+			ctx context.Context,
+			e event.UpdateEvent,
+			q workqueue.TypedRateLimitingInterface[reconcile.Request],
+		) {
+			enqueueAll(q, conflictingRoutes(ctx, mgr.GetClient(), e.ObjectOld, e.ObjectNew))
+		},
+		DeleteFunc: func(
+			ctx context.Context,
+			e event.DeleteEvent,
+			q workqueue.TypedRateLimitingInterface[reconcile.Request],
+		) {
+			enqueueAll(q, conflictingRoutes(ctx, mgr.GetClient(), e.Object))
+		},
+		GenericFunc: func(
+			ctx context.Context,
+			e event.GenericEvent,
+			q workqueue.TypedRateLimitingInterface[reconcile.Request],
+		) {
+			enqueueAll(q, conflictingRoutes(ctx, mgr.GetClient(), e.Object))
+		},
 	}
 	backend := func(ctx context.Context, obj client.Object) []reconcile.Request {
 		return backendRequests(ctx, mgr.GetClient(), obj)
@@ -216,7 +250,7 @@ func (r *SSHRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(routeRelevantGatewayPredicate(r.GatewayNamespace))).
 		Watches(&v1alpha1.SSHGatewayClass{}, handler.EnqueueRequestsFromMapFunc(all),
 			builder.WithPredicates(generationOrDeletionPredicate())).
-		Watches(&v1alpha1.SSHRoute{}, handler.EnqueueRequestsFromMapFunc(conflicts),
+		Watches(&v1alpha1.SSHRoute{}, conflicts,
 			builder.WithPredicates(generationOrDeletionPredicate())).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(inNamespace),
 			builder.WithPredicates(namespaceLabelsChangedPredicate())).

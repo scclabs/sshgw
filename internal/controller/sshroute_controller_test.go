@@ -177,6 +177,29 @@ var _ = Describe("SSH route controller", Ordered, func() {
 
 		Eventually(routeReason("claim-again", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonUsernameConflict))
 		Eventually(routeReason("agent-login", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonAccepted))
+
+		// Renaming the older route's username must re-enqueue and unblock the contending route.
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			older := &v1.SSHRoute{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: sshNS, Name: "agent-login"}, older); err != nil {
+				return err
+			}
+			older.Spec.Rules[0].Matches[0].Username = "route-alice-v2"
+			return k8sClient.Update(ctx, older)
+		})).To(Succeed())
+
+		Eventually(routeReason("claim-again", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonAccepted))
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, route))).To(Succeed())
+			_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				older := &v1.SSHRoute{}
+				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: sshNS, Name: "agent-login"}, older); err != nil {
+					return client.IgnoreNotFound(err)
+				}
+				older.Spec.Rules[0].Matches[0].Username = "route-alice"
+				return k8sClient.Update(ctx, older)
+			})
+		})
 	})
 
 	It("renders source CIDR options into sshpiper authorized_keys", func() {

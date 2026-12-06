@@ -59,7 +59,7 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | `metrics.secure` | `true` | `true` 时 HTTPS + authn/authz；`false` 时渲染 `--metrics-secure=false`。 |
 | `prometheus.enabled` | `false` | 安装 ServiceMonitor（需 prometheus-operator）。 |
 | `networkPolicy.enabled` | `false` | 限制到控制器的入站流量（仅指标端口）。 |
-| `certManager.enabled` | `false` | 由 cert-manager 提供指标/Webhook 证书。 |
+| `certManager.enabled` | `false` | 由 cert-manager 提供指标服务端证书（本项目不使用 Webhook）。 |
 
 ## 控制器参数
 

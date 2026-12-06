@@ -274,6 +274,8 @@ func BenchmarkIndexedInformerLookup_10000Routes(b *testing.B) {
 	}
 }
 
+var benchSink any
+
 // BenchmarkCacheTransform_RawVsStripped compares retaining raw cluster objects
 // vs CacheOptions-transformed objects across 1,000 unrelated Secrets and Services.
 func BenchmarkCacheTransform_RawVsStripped(b *testing.B) {
@@ -323,8 +325,8 @@ func BenchmarkCacheTransform_RawVsStripped(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			for i := range 1000 {
-				_ = rawSecs[i].DeepCopy()
-				_ = rawSvcs[i].DeepCopy()
+				benchSink = rawSecs[i].DeepCopy()
+				benchSink = rawSvcs[i].DeepCopy()
 			}
 		}
 	})
@@ -333,8 +335,8 @@ func BenchmarkCacheTransform_RawVsStripped(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			for i := range 1000 {
-				_ = strippedSecs[i].DeepCopy()
-				_ = strippedSvcs[i].DeepCopy()
+				benchSink = strippedSecs[i].DeepCopy()
+				benchSink = strippedSvcs[i].DeepCopy()
 			}
 		}
 	})

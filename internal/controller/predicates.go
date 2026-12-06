@@ -147,7 +147,7 @@ func gatewayOwnedServicePredicate() predicate.Predicate {
 			if !okOld || !okNew {
 				return true
 			}
-			return oldSvc.Generation != newSvc.Generation ||
+			return !equality.Semantic.DeepEqual(oldSvc.Spec, newSvc.Spec) ||
 				!equality.Semantic.DeepEqual(oldSvc.Status.LoadBalancer.Ingress, newSvc.Status.LoadBalancer.Ingress) ||
 				!maps.Equal(oldSvc.Annotations, newSvc.Annotations) ||
 				!maps.Equal(oldSvc.Labels, newSvc.Labels) ||

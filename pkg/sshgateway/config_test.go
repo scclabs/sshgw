@@ -352,6 +352,14 @@ func TestBuildRejectsInjectionAndMalformedInputs(t *testing.T) {
 			reason: ReasonInvalid,
 		},
 		{
+			name: "signed backend port",
+			rules: []Rule{{
+				Usernames: []string{testUserAlice}, AuthorizedKeys: []string{key},
+				Backend: "app.project-a.svc:+22", BackendUser: testBackendUser, HostKey: hk,
+			}},
+			reason: ReasonInvalid,
+		},
+		{
 			name: "empty authorized keys",
 			rules: []Rule{{
 				Usernames: []string{testUserAlice}, AuthorizedKeys: nil,

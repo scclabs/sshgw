@@ -119,6 +119,24 @@ func IsValidUsername(name string) bool {
 	return true
 }
 
+// ParsePort parses a strict decimal TCP port in [1, 65535], rejecting signs
+// or non-digit characters such as "+22".
+func ParsePort(s string) (int, bool) {
+	if len(s) == 0 || len(s) > 5 {
+		return 0, false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	port, err := strconv.Atoi(s)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, false
+	}
+	return port, true
+}
+
 // isValidBackendAddr checks that addr is a safe host:port without whitespace,
 // userinfo (@), or control characters.
 func isValidBackendAddr(addr string) bool {
@@ -129,8 +147,8 @@ func isValidBackendAddr(addr string) bool {
 	if err != nil || host == "" {
 		return false
 	}
-	port, err := strconv.Atoi(portStr)
-	return err == nil && port >= 1 && port <= 65535
+	_, ok := ParsePort(portStr)
+	return ok
 }
 
 type preparedRule struct {
