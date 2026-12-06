@@ -8,19 +8,64 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
+	"sync"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
-// MinRSABits is the smallest RSA key accepted in an authorized key.
-const MinRSABits = 2048
+const (
+	// MinRSABits is the smallest RSA key accepted in an authorized key.
+	MinRSABits = 2048
+	// MaxRSABits is the largest RSA key accepted in an authorized key.
+	MaxRSABits = 16384
+	// MaxAuthorizedKeyLineBytes bounds authorized_keys input lines to prevent parser DoS.
+	MaxAuthorizedKeyLineBytes = 16384
+	// MaxPrivateKeyPEMBytes bounds PEM host keys read from cluster Secrets.
+	MaxPrivateKeyPEMBytes = 65536
+	maxKeyCacheEntries    = 16384
+)
+
+type cachedPubKey struct {
+	pub  ssh.PublicKey
+	line string
+}
+
+type boundedCache[K comparable, V any] struct {
+	mu    sync.RWMutex
+	items map[K]V
+}
+
+func (c *boundedCache[K, V]) get(k K) (V, bool) {
+	c.mu.RLock()
+	v, ok := c.items[k]
+	c.mu.RUnlock()
+	return v, ok
+}
+
+func (c *boundedCache[K, V]) set(k K, v V) {
+	c.mu.Lock()
+	if c.items == nil {
+		c.items = make(map[K]V, 64)
+	} else if len(c.items) >= maxKeyCacheEntries {
+		clear(c.items)
+	}
+	c.items[k] = v
+	c.mu.Unlock()
+}
+
+var (
+	normalizedKeyCache boundedCache[string, string]
+	publicKeyCache     boundedCache[[32]byte, cachedPubKey]
+)
 
 // GenerateEd25519 returns a new ed25519 key: the private key in OpenSSH PEM
 // form and the public key as an authorized_keys line.
@@ -42,11 +87,23 @@ func GenerateEd25519() (privatePEM []byte, authorizedKey string, err error) {
 
 // PublicKeyOf returns the public key of an OpenSSH PEM private key.
 func PublicKeyOf(privatePEM []byte) (ssh.PublicKey, error) {
+	if len(privatePEM) == 0 {
+		return nil, errors.New("parse private key: empty PEM")
+	}
+	if len(privatePEM) > MaxPrivateKeyPEMBytes {
+		return nil, fmt.Errorf("parse private key: exceeds %d bytes", MaxPrivateKeyPEMBytes)
+	}
+	digest := sha256.Sum256(privatePEM)
+	if cached, ok := publicKeyCache.get(digest); ok {
+		return cached.pub, nil
+	}
 	signer, err := ssh.ParsePrivateKey(privatePEM)
 	if err != nil {
 		return nil, fmt.Errorf("parse private key: %w", err)
 	}
-	return signer.PublicKey(), nil
+	pub := signer.PublicKey()
+	publicKeyCache.set(digest, cachedPubKey{pub: pub, line: AuthorizedKeyLine(pub)})
+	return pub, nil
 }
 
 // AuthorizedKeyLine formats a public key as one authorized_keys line without
@@ -55,13 +112,49 @@ func AuthorizedKeyLine(key ssh.PublicKey) string {
 	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
 }
 
+// isAllowedPublicKeyType permits modern non-certificate OpenSSH key algorithms
+// and rejects legacy DSA or unknown/custom types.
+func isAllowedPublicKeyType(typ string) bool {
+	switch typ {
+	case ssh.KeyAlgoED25519,
+		ssh.KeyAlgoRSA,
+		ssh.KeyAlgoECDSA256,
+		ssh.KeyAlgoECDSA384,
+		ssh.KeyAlgoECDSA521,
+		ssh.KeyAlgoSKED25519,
+		ssh.KeyAlgoSKECDSA256:
+		return true
+	default:
+		return false
+	}
+}
+
+func hasDisallowedControlChars(s string) bool {
+	for i := range len(s) {
+		b := s[i]
+		if (b < 0x20 && b != '\t') || b == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // NormalizeAuthorizedKey checks one public key of a route and returns it in
 // canonical form. Keys with options (from=, command=, ...) and certificates are
-// rejected: a route grants a plain login and nothing more. DSA keys and RSA keys
-// shorter than MinRSABits are rejected as well.
+// rejected: a route grants a plain login and nothing more. DSA keys, unsupported
+// key types, and RSA keys outside [MinRSABits, MaxRSABits] are rejected as well.
 func NormalizeAuthorizedKey(line string) (string, error) {
+	if len(line) > MaxAuthorizedKeyLineBytes {
+		return "", fmt.Errorf("key exceeds maximum length of %d bytes", MaxAuthorizedKeyLineBytes)
+	}
 	if strings.ContainsAny(line, "\r\n") {
 		return "", errors.New("a key must be a single line")
+	}
+	if hasDisallowedControlChars(line) {
+		return "", errors.New("key contains invalid control characters")
+	}
+	if cached, ok := normalizedKeyCache.get(line); ok {
+		return cached, nil
 	}
 	key, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(line))
 	if err != nil {
@@ -79,12 +172,23 @@ func NormalizeAuthorizedKey(line string) (string, error) {
 	if key.Type() == "ssh-dss" {
 		return "", errors.New("DSA keys are not allowed")
 	}
+	if !isAllowedPublicKeyType(key.Type()) {
+		return "", fmt.Errorf("unsupported key type %q", key.Type())
+	}
 	if ck, ok := key.(ssh.CryptoPublicKey); ok {
-		if rk, ok := ck.CryptoPublicKey().(*rsa.PublicKey); ok && rk.N.BitLen() < MinRSABits {
-			return "", fmt.Errorf("RSA keys must have at least %d bits", MinRSABits)
+		if rk, ok := ck.CryptoPublicKey().(*rsa.PublicKey); ok {
+			bits := rk.N.BitLen()
+			if bits < MinRSABits {
+				return "", fmt.Errorf("RSA keys must have at least %d bits", MinRSABits)
+			}
+			if bits > MaxRSABits {
+				return "", fmt.Errorf("RSA keys must have at most %d bits", MaxRSABits)
+			}
 		}
 	}
-	return AuthorizedKeyLine(key), nil
+	canonical := AuthorizedKeyLine(key)
+	normalizedKeyCache.set(line, canonical)
+	return canonical, nil
 }
 
 // KnownHostsLine returns the known_hosts entry that pins key for the sshd at
@@ -96,11 +200,19 @@ func KnownHostsLine(addr string, key ssh.PublicKey) string {
 // KnownHostsData is KnownHostsLine base64-encoded, the form sshpiper's
 // known_hosts_data takes.
 func KnownHostsData(addr string, key ssh.PublicKey) string {
-	return base64.StdEncoding.EncodeToString([]byte(KnownHostsLine(addr, key) + "\n"))
+	host := knownhosts.Normalize(addr)
+	pub := AuthorizedKeyLine(key)
+	raw := make([]byte, 0, len(host)+1+len(pub)+1)
+	raw = append(raw, host...)
+	raw = append(raw, ' ')
+	raw = append(raw, pub...)
+	raw = append(raw, '\n')
+	return base64.StdEncoding.EncodeToString(raw)
 }
 
-// ParseCIDRList validates a slice of CIDR blocks with netip.ParsePrefix and
-// returns their canonical string representation.
+// ParseCIDRList validates a slice of CIDR blocks with netip.ParsePrefix,
+// unmaps IPv4-mapped IPv6 prefixes, and returns their canonical deduplicated
+// string representation.
 func ParseCIDRList(raw []string) ([]string, error) {
 	if len(raw) == 0 {
 		return nil, nil
@@ -112,7 +224,16 @@ func ParseCIDRList(raw []string) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid CIDR %q: %w", entry, err)
 		}
-		out = append(out, pfx.Masked().String())
+		if pfx.Addr().Is4In6() {
+			if pfx.Bits() < 96 {
+				return nil, fmt.Errorf("invalid IPv4-mapped CIDR %q: prefix length must be >= 96", entry)
+			}
+			pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96)
+		}
+		canonical := pfx.Masked().String()
+		if !slices.Contains(out, canonical) {
+			out = append(out, canonical)
+		}
 	}
 	return out, nil
 }
@@ -133,15 +254,30 @@ func FormatAuthorizedKeysFromOption(allowed, denied []string) (string, error) {
 	if len(cleanAllowed) == 0 && len(cleanDenied) == 0 {
 		return "", nil
 	}
-	patterns := make([]string, 0, len(cleanDenied)+len(cleanAllowed)+1)
+	var b strings.Builder
+	b.Grow(16 + (len(cleanDenied)+len(cleanAllowed))*20)
+	b.WriteString(`from="`)
+	first := true
 	for _, c := range cleanDenied {
-		patterns = append(patterns, "!"+c)
+		if !first {
+			b.WriteByte(',')
+		}
+		b.WriteByte('!')
+		b.WriteString(c)
+		first = false
 	}
-	patterns = append(patterns, cleanAllowed...)
+	for _, c := range cleanAllowed {
+		if !first {
+			b.WriteByte(',')
+		}
+		b.WriteString(c)
+		first = false
+	}
 	if len(cleanAllowed) == 0 {
-		patterns = append(patterns, "*")
+		b.WriteString(",*")
 	}
-	return fmt.Sprintf(`from="%s"`, strings.Join(patterns, ",")), nil
+	b.WriteByte('"')
+	return b.String(), nil
 }
 
 // FormatAuthorizedKeyWithCIDRs validates a user's plain authorized key (still

@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
@@ -33,8 +34,13 @@ import (
 )
 
 const (
-	sshClassName   = "sshgateway"
-	sshGatewayName = "main"
+	sshClassName    = "sshgateway"
+	sshGatewayName  = "main"
+	testExtHost     = "ssh.example.com"
+	testExtHostPort = "ssh.example.com:2200"
+	testExtHostAddr = "ssh.example.com:2222"
+	testTenantNS    = "tenant-a"
+	testBackendUser = "agent"
 )
 
 // ensureSSHGateway creates the gateway class and the platform gateway that the
@@ -151,24 +157,35 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw)).To(Succeed())
 		origSpec := gw.Spec.DeepCopy()
 		DeferCleanup(func() {
-			latest := &v1.SSHGateway{}
-			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err == nil {
+			Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				latest := &v1.SSHGateway{}
+				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
+					return client.IgnoreNotFound(err)
+				}
 				latest.Spec = *origSpec
-				Expect(k8sClient.Update(ctx, latest)).To(Succeed())
-				Eventually(func() metav1.ConditionStatus {
-					c := gatewayCondition(sshGatewayName, v1.SSHConditionAccepted)
-					if c == nil {
-						return ""
-					}
-					return c.Status
-				}, timeout, interval).Should(Equal(metav1.ConditionTrue))
-			}
+				return k8sClient.Update(ctx, latest)
+			})).To(Succeed())
+			Eventually(func() metav1.ConditionStatus {
+				c := gatewayCondition(sshGatewayName, v1.SSHConditionAccepted)
+				if c == nil {
+					return ""
+				}
+				return c.Status
+			}, timeout, interval).Should(Equal(metav1.ConditionTrue))
 		})
 
-		gw.Spec.ServiceType = corev1.ServiceTypeLoadBalancer
-		gw.Spec.LoadBalancerSourceRanges = []string{" 10.0.0.5/8 ", "192.168.1.42/24"}
-		gw.Spec.ServiceAnnotations = map[string]string{"service.beta.kubernetes.io/aws-load-balancer-nlb-target-type": "ip"}
-		Expect(k8sClient.Update(ctx, gw)).To(Succeed())
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			latest := &v1.SSHGateway{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
+				return err
+			}
+			latest.Spec.ServiceType = corev1.ServiceTypeLoadBalancer
+			latest.Spec.LoadBalancerSourceRanges = []string{" 10.0.0.5/8 ", "192.168.1.42/24"}
+			latest.Spec.ServiceAnnotations = map[string]string{
+				"service.beta.kubernetes.io/aws-load-balancer-nlb-target-type": "ip",
+			}
+			return k8sClient.Update(ctx, latest)
+		})).To(Succeed())
 
 		Eventually(func(g Gomega) {
 			svc := &corev1.Service{}
@@ -179,9 +196,14 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 			g.Expect(svc.Annotations).To(HaveKeyWithValue("service.beta.kubernetes.io/aws-load-balancer-nlb-target-type", "ip"))
 		}, timeout, interval).Should(Succeed())
 
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw)).To(Succeed())
-		gw.Spec.LoadBalancerSourceRanges = []string{"not-a-cidr"}
-		Expect(k8sClient.Update(ctx, gw)).To(Succeed())
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			latest := &v1.SSHGateway{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
+				return err
+			}
+			latest.Spec.LoadBalancerSourceRanges = []string{"not-a-cidr"}
+			return k8sClient.Update(ctx, latest)
+		})).To(Succeed())
 
 		Eventually(func() string {
 			c := gatewayCondition(sshGatewayName, v1.SSHConditionAccepted)
@@ -198,32 +220,46 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw)).To(Succeed())
 		origSpec := gw.Spec.DeepCopy()
 		DeferCleanup(func() {
-			latest := &v1.SSHGateway{}
-			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err == nil {
+			Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				latest := &v1.SSHGateway{}
+				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
+					return client.IgnoreNotFound(err)
+				}
 				latest.Spec = *origSpec
-				Expect(k8sClient.Update(ctx, latest)).To(Succeed())
-			}
+				return k8sClient.Update(ctx, latest)
+			})).To(Succeed())
 		})
 
-		gw.Spec.ExternalHost = "ssh.example.com"
-		Expect(k8sClient.Update(ctx, gw)).To(Succeed())
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			latest := &v1.SSHGateway{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
+				return err
+			}
+			latest.Spec.ExternalHost = testExtHost
+			return k8sClient.Update(ctx, latest)
+		})).To(Succeed())
 		Eventually(func() []string {
 			latest := &v1.SSHGateway{}
 			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
 				return nil
 			}
 			return latest.Status.Addresses
-		}, timeout, interval).Should(ContainElement("ssh.example.com:2222"))
+		}, timeout, interval).Should(ContainElement(testExtHostAddr))
 
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw)).To(Succeed())
-		gw.Spec.ExternalHost = "ssh.example.com:2200"
-		Expect(k8sClient.Update(ctx, gw)).To(Succeed())
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			latest := &v1.SSHGateway{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
+				return err
+			}
+			latest.Spec.ExternalHost = testExtHostPort
+			return k8sClient.Update(ctx, latest)
+		})).To(Succeed())
 		Eventually(func() []string {
 			latest := &v1.SSHGateway{}
 			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
 				return nil
 			}
 			return latest.Status.Addresses
-		}, timeout, interval).Should(ContainElement("ssh.example.com:2200"))
+		}, timeout, interval).Should(ContainElement(testExtHostPort))
 	})
 })

@@ -1,15 +1,17 @@
 package sshgateway
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/base64"
 	"fmt"
+	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
-	"sigs.k8s.io/yaml"
 )
 
 // ConfigKey is the key of the sshpiper configuration in the ConfigMap of a gateway.
@@ -22,6 +24,7 @@ const ConfigVersion = "1.0"
 // Reasons of a route that cannot be served. They are the reasons of the
 // Accepted and ResolvedRefs conditions of the route.
 const (
+	ReasonInvalid               = "Invalid"
 	ReasonBackendNotFound       = "BackendNotFound"
 	ReasonHostKeyNotFound       = "HostKeyNotFound"
 	ReasonInvalidAuthorizedKeys = "InvalidAuthorizedKeys"
@@ -97,29 +100,155 @@ type Plan struct {
 	Problems map[string]Problem
 }
 
+// IsValidUsername reports whether name satisfies the POSIX SSH username
+// pattern ^[a-z_][a-z0-9_-]{0,31}$ without regexp overhead.
+func IsValidUsername(name string) bool {
+	if len(name) == 0 || len(name) > 32 {
+		return false
+	}
+	c0 := name[0]
+	if (c0 < 'a' || c0 > 'z') && c0 != '_' {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// isValidBackendAddr checks that addr is a safe host:port without whitespace,
+// userinfo (@), or control characters.
+func isValidBackendAddr(addr string) bool {
+	if addr == "" || hasDisallowedControlChars(addr) || strings.ContainsAny(addr, " \t\r\n@/") {
+		return false
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	return err == nil && port >= 1 && port <= 65535
+}
+
+type preparedRule struct {
+	rule       Rule
+	authorized string
+}
+
+// prepareRoute validates route against claimed (if non-nil) and pre-renders
+// authorized_keys_data in a single pass.
+func prepareRoute(route Route, claimed map[string]bool) ([]preparedRule, Problem, bool) {
+	if len(route.Rules) == 0 {
+		return nil, Problem{ReasonInvalid, "the route has no rules"}, true
+	}
+	seen := make(map[string]bool, len(route.Rules))
+	prepared := make([]preparedRule, 0, len(route.Rules))
+	for _, rule := range route.Rules {
+		if rule.Backend == "" {
+			return nil, Problem{ReasonBackendNotFound, "the backend Service does not exist"}, true
+		}
+		if !isValidBackendAddr(rule.Backend) {
+			return nil, Problem{ReasonInvalid, "backend address is invalid"}, true
+		}
+		if !IsValidUsername(rule.BackendUser) {
+			return nil, Problem{ReasonInvalid, fmt.Sprintf("backend username %q is invalid", rule.BackendUser)}, true
+		}
+		if rule.HostKey == nil {
+			return nil, Problem{ReasonHostKeyNotFound, "the backend has no SSH host key"}, true
+		}
+		if len(rule.AuthorizedKeys) == 0 {
+			return nil, Problem{ReasonInvalidAuthorizedKeys, "at least one authorized key is required"}, true
+		}
+		if len(rule.Usernames) == 0 {
+			return nil, Problem{ReasonInvalid, "rule must match at least one username"}, true
+		}
+		normKeys := make([]string, 0, len(rule.AuthorizedKeys))
+		for _, k := range rule.AuthorizedKeys {
+			norm, err := NormalizeAuthorizedKey(k)
+			if err != nil {
+				return nil, Problem{ReasonInvalidAuthorizedKeys, fmt.Sprintf("authorized key: %v", err)}, true
+			}
+			normKeys = append(normKeys, norm)
+		}
+		fromOpt, err := FormatAuthorizedKeysFromOption(rule.AllowedCIDRs, rule.DeniedCIDRs)
+		if err != nil {
+			return nil, Problem{ReasonInvalidCIDR, fmt.Sprintf("source CIDR ACL: %v", err)}, true
+		}
+		for _, u := range rule.Usernames {
+			if !IsValidUsername(u) {
+				return nil, Problem{ReasonInvalid, fmt.Sprintf("username %q is invalid", u)}, true
+			}
+			if (claimed != nil && claimed[u]) || seen[u] {
+				return nil, Problem{ReasonUsernameConflict, fmt.Sprintf("username %q is used by another route", u)}, true
+			}
+			seen[u] = true
+		}
+		prepared = append(prepared, preparedRule{
+			rule:       rule,
+			authorized: encodeAuthorizedKeys(normKeys, fromOpt),
+		})
+	}
+	return prepared, Problem{}, false
+}
+
+func encodeAuthorizedKeys(normKeys []string, fromOpt string) string {
+	total := len(normKeys)
+	for _, k := range normKeys {
+		total += len(k)
+	}
+	if fromOpt != "" {
+		total += len(normKeys) * (len(fromOpt) + 1)
+	}
+	buf := make([]byte, 0, total)
+	for _, k := range normKeys {
+		if fromOpt != "" {
+			buf = append(buf, fromOpt...)
+			buf = append(buf, ' ')
+		}
+		buf = append(buf, k...)
+		buf = append(buf, '\n')
+	}
+	return base64.StdEncoding.EncodeToString(buf)
+}
+
+// ValidateRoute checks a single route's local validity (backends, host keys,
+// authorized keys, CIDRs, usernames, and intra-route username uniqueness).
+func ValidateRoute(route Route) (Problem, bool) {
+	_, p, bad := prepareRoute(route, nil)
+	return p, bad
+}
+
 // Build plans the configuration of a gateway from its routes. privateKey is the
 // file the gateway logs in to backends with. A route is served only if all its
 // rules are: any problem rejects the whole route.
 func Build(privateKey string, routes []Route) Plan {
-	plan := Plan{Config: Config{Version: ConfigVersion, Pipes: []ConfigPipe{}}, Problems: map[string]Problem{}}
+	if len(routes) == 0 {
+		return Plan{Config: Config{Version: ConfigVersion, Pipes: []ConfigPipe{}}, Problems: map[string]Problem{}}
+	}
 	ordered := slices.Clone(routes)
 	slices.SortStableFunc(ordered, func(a, b Route) int {
 		return cmp.Or(a.Created.Compare(b.Created), strings.Compare(key(a), key(b)))
 	})
 
-	claimed := map[string]bool{}
+	plan := Plan{
+		Config:   Config{Version: ConfigVersion, Pipes: make([]ConfigPipe, 0, len(ordered))},
+		Problems: map[string]Problem{},
+	}
+	claimed := make(map[string]bool, len(ordered))
 	for _, route := range ordered {
-		if p, ok := check(route, claimed); ok {
+		prepared, p, bad := prepareRoute(route, claimed)
+		if bad {
 			plan.Problems[key(route)] = p
 			continue
 		}
-		for _, rule := range route.Rules {
-			for _, u := range rule.Usernames {
+		for _, pr := range prepared {
+			for _, u := range pr.rule.Usernames {
 				claimed[u] = true
 			}
-		}
-		for _, rule := range route.Rules {
-			plan.Config.Pipes = append(plan.Config.Pipes, pipe(rule, privateKey))
+			plan.Config.Pipes = append(plan.Config.Pipes, buildPipe(pr, privateKey))
 		}
 	}
 	return plan
@@ -127,60 +256,117 @@ func Build(privateKey string, routes []Route) Plan {
 
 // Marshal returns the configuration as the YAML file sshpiper's yaml plugin reads.
 func (c Config) Marshal() ([]byte, error) {
-	return yaml.Marshal(c)
+	var b bytes.Buffer
+	if len(c.Pipes) == 0 {
+		b.Grow(32)
+		b.WriteString("pipes: []\nversion: ")
+		writeYAMLScalar(&b, c.Version)
+		b.WriteByte('\n')
+		return b.Bytes(), nil
+	}
+	b.Grow(24 + len(c.Pipes)*512)
+	b.WriteString("pipes:\n")
+	for _, p := range c.Pipes {
+		b.WriteString("- from:\n")
+		for _, f := range p.From {
+			b.WriteString("  - authorized_keys_data: ")
+			writeYAMLScalar(&b, f.AuthorizedKeysData)
+			b.WriteString("\n    username: ")
+			writeYAMLScalar(&b, f.Username)
+			b.WriteByte('\n')
+		}
+		b.WriteString("  to:\n    host: ")
+		writeYAMLScalar(&b, p.To.Host)
+		b.WriteString("\n    known_hosts_data: ")
+		writeYAMLScalar(&b, p.To.KnownHostsData)
+		b.WriteString("\n    private_key: ")
+		writeYAMLScalar(&b, p.To.PrivateKey)
+		b.WriteString("\n    username: ")
+		writeYAMLScalar(&b, p.To.Username)
+		b.WriteByte('\n')
+	}
+	b.WriteString("version: ")
+	writeYAMLScalar(&b, c.Version)
+	b.WriteByte('\n')
+	return b.Bytes(), nil
 }
 
-// check returns the problem of a route, if any, given the usernames already
-// claimed by older routes. claimed is not modified.
-func check(route Route, claimed map[string]bool) (Problem, bool) {
-	seen := map[string]bool{}
-	for _, rule := range route.Rules {
-		if rule.Backend == "" {
-			return Problem{ReasonBackendNotFound, "the backend Service does not exist"}, true
-		}
-		if rule.HostKey == nil {
-			return Problem{ReasonHostKeyNotFound, "the backend has no SSH host key"}, true
-		}
-		for _, k := range rule.AuthorizedKeys {
-			if _, err := NormalizeAuthorizedKey(k); err != nil {
-				return Problem{ReasonInvalidAuthorizedKeys, fmt.Sprintf("authorized key: %v", err)}, true
+// writeYAMLScalar writes s as a double-quoted YAML scalar when s could be
+// interpreted ambiguously (empty, numeric/bool-like, leading/trailing spaces,
+// or YAML syntax characters) and plain otherwise.
+func writeYAMLScalar(b *bytes.Buffer, s string) {
+	if needsYAMLQuotes(s) {
+		b.WriteByte('"')
+		for i := range len(s) {
+			switch c := s[i]; c {
+			case '\\', '"':
+				b.WriteByte('\\')
+				b.WriteByte(c)
+			case '\n':
+				b.WriteString(`\n`)
+			case '\r':
+				b.WriteString(`\r`)
+			case '\t':
+				b.WriteString(`\t`)
+			default:
+				if c < 0x20 || c == 0x7f {
+					fmt.Fprintf(b, `\x%02x`, c)
+				} else {
+					b.WriteByte(c)
+				}
 			}
 		}
-		if _, err := FormatAuthorizedKeysFromOption(rule.AllowedCIDRs, rule.DeniedCIDRs); err != nil {
-			return Problem{ReasonInvalidCIDR, fmt.Sprintf("source CIDR ACL: %v", err)}, true
-		}
-		for _, u := range rule.Usernames {
-			if claimed[u] || seen[u] {
-				return Problem{ReasonUsernameConflict, fmt.Sprintf("username %q is used by another route", u)}, true
-			}
-			seen[u] = true
+		b.WriteByte('"')
+		return
+	}
+	b.WriteString(s)
+}
+
+var yamlUnsafeFirstByte = func() [256]bool {
+	var t [256]bool
+	for _, b := range []byte("-?:[]{}#&*!|>'\"%@` \t+.") {
+		t[b] = true
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		t[c] = true
+	}
+	return t
+}()
+
+func needsYAMLQuotes(s string) bool {
+	if s == "" || yamlUnsafeFirstByte[s[0]] {
+		return true
+	}
+	if last := s[len(s)-1]; last == ' ' || last == '\t' {
+		return true
+	}
+	switch strings.ToLower(s) {
+	case "true", "false", "yes", "no", "on", "off", "y", "n", "null", "~":
+		return true
+	}
+	for i := range len(s) {
+		c := s[i]
+		if c < 0x20 || c == 0x7f || c == ':' || c == '#' {
+			return true
 		}
 	}
-	return Problem{}, false
+	return false
 }
 
 func key(route Route) string { return route.Namespace + "/" + route.Name }
 
-// pipe is the configuration of one rule of a route.
-func pipe(rule Rule, privateKey string) ConfigPipe {
-	keys := make([]string, 0, len(rule.AuthorizedKeys))
-	for _, k := range rule.AuthorizedKeys {
-		// Keys and CIDRs were checked by check, so this cannot fail.
-		formatted, _ := FormatAuthorizedKeyWithCIDRs(k, rule.AllowedCIDRs, rule.DeniedCIDRs)
-		keys = append(keys, formatted)
-	}
-	authorized := base64.StdEncoding.EncodeToString([]byte(strings.Join(keys, "\n") + "\n"))
-
-	froms := make([]ConfigFrom, 0, len(rule.Usernames))
-	for _, u := range rule.Usernames {
-		froms = append(froms, ConfigFrom{Username: u, AuthorizedKeysData: authorized})
+// buildPipe constructs one ConfigPipe from a validated and pre-encoded rule.
+func buildPipe(pr preparedRule, privateKey string) ConfigPipe {
+	froms := make([]ConfigFrom, 0, len(pr.rule.Usernames))
+	for _, u := range pr.rule.Usernames {
+		froms = append(froms, ConfigFrom{Username: u, AuthorizedKeysData: pr.authorized})
 	}
 	return ConfigPipe{
 		From: froms,
 		To: ConfigTo{
-			Host:           rule.Backend,
-			Username:       rule.BackendUser,
-			KnownHostsData: KnownHostsData(rule.Backend, rule.HostKey),
+			Host:           pr.rule.Backend,
+			Username:       pr.rule.BackendUser,
+			KnownHostsData: KnownHostsData(pr.rule.Backend, pr.rule.HostKey),
 			PrivateKey:     privateKey,
 		},
 	}

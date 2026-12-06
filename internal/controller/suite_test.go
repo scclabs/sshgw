@@ -100,9 +100,11 @@ var _ = BeforeSuite(func() {
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:  scheme.Scheme,
+		Cache:   CacheOptions(configNamespace),
 		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
 	Expect(err).NotTo(HaveOccurred())
+	Expect(SetupIndexes(ctx, mgr.GetFieldIndexer(), configNamespace)).To(Succeed())
 
 	for _, r := range []interface{ SetupWithManager(ctrl.Manager) error }{
 		&SSHGatewayReconciler{

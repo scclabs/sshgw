@@ -43,13 +43,14 @@ const (
 	testBackend     = "app.project-a.svc:22"
 	testBackendUser = "agent"
 	testPrivateKey  = "/etc/sshgateway/identity/ssh-privatekey"
+	testUserAlice   = "alice"
 )
 
 func TestBuildConfigForRule(t *testing.T) {
 	key := clientKey(t)
 	host := hostKey(t)
 	rule := Rule{
-		Usernames:      []string{"alice", "alice-ro"},
+		Usernames:      []string{testUserAlice, "alice-ro"},
 		AuthorizedKeys: []string{key + " alice@laptop"},
 		Backend:        testBackend,
 		BackendUser:    testBackendUser,
@@ -91,7 +92,7 @@ func TestBuildConfigForRule(t *testing.T) {
 
 func TestMarshalIsSSHPiperYAML(t *testing.T) {
 	rule := Rule{
-		Usernames:      []string{"alice"},
+		Usernames:      []string{testUserAlice},
 		AuthorizedKeys: []string{clientKey(t)},
 		Backend:        testBackend,
 		BackendUser:    testBackendUser,
@@ -294,5 +295,117 @@ func TestBuildInvalidCIDR(t *testing.T) {
 				t.Fatalf("reason = %q, want %q", got, ReasonInvalidCIDR)
 			}
 		})
+	}
+}
+
+func TestBuildRejectsInjectionAndMalformedInputs(t *testing.T) {
+	key := clientKey(t)
+	hk := hostKey(t)
+	tests := []struct {
+		name   string
+		rules  []Rule
+		reason string
+	}{
+		{
+			name:   "no rules",
+			rules:  nil,
+			reason: ReasonInvalid,
+		},
+		{
+			name: "wildcard client username",
+			rules: []Rule{{
+				Usernames: []string{"*"}, AuthorizedKeys: []string{key},
+				Backend: testBackend, BackendUser: testBackendUser, HostKey: hk,
+			}},
+			reason: ReasonInvalid,
+		},
+		{
+			name: "newline in client username",
+			rules: []Rule{{
+				Usernames: []string{"alice\nroot"}, AuthorizedKeys: []string{key},
+				Backend: testBackend, BackendUser: testBackendUser, HostKey: hk,
+			}},
+			reason: ReasonInvalid,
+		},
+		{
+			name: "uppercase backend username",
+			rules: []Rule{{
+				Usernames: []string{testUserAlice}, AuthorizedKeys: []string{key},
+				Backend: testBackend, BackendUser: "Root", HostKey: hk,
+			}},
+			reason: ReasonInvalid,
+		},
+		{
+			name: "userinfo in backend address",
+			rules: []Rule{{
+				Usernames: []string{testUserAlice}, AuthorizedKeys: []string{key},
+				Backend: "root@evil.svc:22", BackendUser: testBackendUser, HostKey: hk,
+			}},
+			reason: ReasonInvalid,
+		},
+		{
+			name: "invalid backend port",
+			rules: []Rule{{
+				Usernames: []string{testUserAlice}, AuthorizedKeys: []string{key},
+				Backend: "app.project-a.svc:70000", BackendUser: testBackendUser, HostKey: hk,
+			}},
+			reason: ReasonInvalid,
+		},
+		{
+			name: "empty authorized keys",
+			rules: []Rule{{
+				Usernames: []string{testUserAlice}, AuthorizedKeys: nil,
+				Backend: testBackend, BackendUser: testBackendUser, HostKey: hk,
+			}},
+			reason: ReasonInvalidAuthorizedKeys,
+		},
+		{
+			name: "empty usernames",
+			rules: []Rule{{
+				Usernames: nil, AuthorizedKeys: []string{key},
+				Backend: testBackend, BackendUser: testBackendUser, HostKey: hk,
+			}},
+			reason: ReasonInvalid,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			plan := Build(testPrivateKey, []Route{route("ns", "r", time.Unix(1, 0), tt.rules...)})
+			if len(plan.Config.Pipes) != 0 {
+				t.Fatalf("pipes = %+v, want none", plan.Config.Pipes)
+			}
+			if got := plan.Problems["ns/r"].Reason; got != tt.reason {
+				t.Fatalf("reason = %q, want %q (%s)", got, tt.reason, plan.Problems["ns/r"].Message)
+			}
+		})
+	}
+}
+
+func TestConfigMarshalYAMLRoundTripEdgeCases(t *testing.T) {
+	cfg := Config{
+		Version: "1.0",
+		Pipes: []ConfigPipe{{
+			From: []ConfigFrom{{Username: "true", AuthorizedKeysData: "YWJjCg=="}},
+			To: ConfigTo{
+				Host:           "[::1]:2222",
+				Username:       "no",
+				KnownHostsData: "ZGVmCg==",
+				PrivateKey:     "/etc/path: with \"quotes\" and #hash\nline2",
+			},
+		}},
+	}
+	raw, err := cfg.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Config
+	if err := yaml.Unmarshal(raw, &back); err != nil {
+		t.Fatalf("yaml.Unmarshal() error = %v\n%s", err, raw)
+	}
+	if len(back.Pipes) != 1 || back.Pipes[0].From[0].Username != "true" ||
+		back.Pipes[0].To.Username != "no" ||
+		back.Pipes[0].To.Host != "[::1]:2222" ||
+		back.Pipes[0].To.PrivateKey != cfg.Pipes[0].To.PrivateKey {
+		t.Fatalf("round-trip mismatch: got %+v, want %+v", back, cfg)
 	}
 }

@@ -19,8 +19,8 @@ func TestAdmits(t *testing.T) {
 		routeNS  string
 		want     bool
 	}{
-		{"default admits the gateway namespace", v1.SSHListener{Name: "ssh"}, gwNS, true},
-		{"default refuses other namespaces", v1.SSHListener{Name: "ssh"}, "project-agents", false},
+		{"default admits the gateway namespace", v1.SSHListener{Name: sshPortName}, gwNS, true},
+		{"default refuses other namespaces", v1.SSHListener{Name: sshPortName}, "project-agents", false},
 		{"all admits any namespace", all, "project-agents", true},
 	}
 	for _, tc := range cases {

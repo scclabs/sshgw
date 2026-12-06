@@ -184,7 +184,7 @@ metrics:
   secure: true
 
 ## Cert-manager integration for TLS certificates.
-## Required for webhook certificates and metrics endpoint certificates.
+## Used for metrics endpoint certificates when enabled.
 ##
 certManager:
   enabled: false

@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
@@ -78,7 +79,7 @@ func newSSHRoute(name, username, backend string, keys ...string) *v1.SSHRoute {
 			Rules: []v1.SSHRouteRule{{
 				Matches:        []v1.SSHRouteMatch{{Username: username}},
 				AuthorizedKeys: keys,
-				BackendRefs:    []v1.SSHBackendRef{{Name: backend, Username: "agent"}},
+				BackendRefs:    []v1.SSHBackendRef{{Name: backend, Username: testBackendUser}},
 			}},
 		},
 	}
@@ -227,14 +228,23 @@ var _ = Describe("SSH route controller", Ordered, func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw)).To(Succeed())
 		origSpec := gw.Spec.DeepCopy()
 		DeferCleanup(func() {
-			latest := &v1.SSHGateway{}
-			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err == nil {
+			Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				latest := &v1.SSHGateway{}
+				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
+					return client.IgnoreNotFound(err)
+				}
 				latest.Spec = *origSpec
-				Expect(k8sClient.Update(ctx, latest)).To(Succeed())
-			}
+				return k8sClient.Update(ctx, latest)
+			})).To(Succeed())
 		})
-		gw.Spec.ExternalHost = "ssh.example.com"
-		Expect(k8sClient.Update(ctx, gw)).To(Succeed())
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			latest := &v1.SSHGateway{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
+				return err
+			}
+			latest.Spec.ExternalHost = testExtHost
+			return k8sClient.Update(ctx, latest)
+		})).To(Succeed())
 
 		route := newSSHRoute("endpoint-route", "endpoint-alice", backend, keys)
 		Expect(k8sClient.Create(ctx, route)).To(Succeed())
@@ -248,11 +258,11 @@ var _ = Describe("SSH route controller", Ordered, func() {
 				return ""
 			}
 			return latest.Status.Endpoint
-		}, timeout, interval).Should(Equal("ssh://endpoint-alice@ssh.example.com:2222"))
+		}, timeout, interval).Should(Equal("ssh://endpoint-alice@" + testExtHostAddr))
 
 		Expect(formatSSHEndpoint("alice", []string{"ssh.example.com:22"})).To(Equal("ssh://alice@ssh.example.com"))
-		Expect(formatSSHEndpoint("alice", []string{"ssh.example.com:2222"})).To(Equal("ssh://alice@ssh.example.com:2222"))
-		Expect(formatSSHEndpoint("", []string{"ssh.example.com:2222"})).To(BeEmpty())
+		Expect(formatSSHEndpoint("alice", []string{testExtHostAddr})).To(Equal("ssh://alice@" + testExtHostAddr))
+		Expect(formatSSHEndpoint("", []string{testExtHostAddr})).To(BeEmpty())
 		Expect(formatSSHEndpoint("alice", nil)).To(BeEmpty())
 	})
 })

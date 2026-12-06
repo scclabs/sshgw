@@ -17,7 +17,7 @@ make helm-package CHART_VERSION=0.6.1
 cmd/main.go                     入口：参数解析、Manager、控制器注册
 api/v1alpha1/*_types.go         CRD 类型与 +kubebuilder 标记
 api/v1alpha1/zz_generated.*     生成物
-internal/controller/            网关与路由控制器、路由规划
+internal/controller/            网关与路由控制器、路由规划、Informer 缓存裁剪、FieldIndexer 与 Predicate
 internal/naming/                资源名、标签、注解约定
 pkg/sshgateway/                 密钥处理、authorized_keys/CIDR 编译、sshpiper 配置生成（不访问集群）
 config/{crd,rbac,samples}/      生成的清单与示例 CR
