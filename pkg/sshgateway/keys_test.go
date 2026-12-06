@@ -34,6 +34,14 @@ func TestNormalizeAuthorizedKey(t *testing.T) {
 		{name: "forced command option", in: `command="id" ` + ed, wantErr: "options"},
 		{name: "from option", in: `from="10.0.0.0/8" ` + ed, wantErr: "options"},
 		{name: "embedded newline", in: ed + "\n" + ed, wantErr: "single line"},
+		{name: "embedded carriage return", in: ed + "\r", wantErr: "single line"},
+		{name: "null byte injection", in: ed + "\x00comment", wantErr: "control"},
+		{name: "escape sequence injection", in: ed + " \x1b[31mred", wantErr: "control"},
+		{
+			name:    "oversized key line",
+			in:      ed + " " + strings.Repeat("a", MaxAuthorizedKeyLineBytes),
+			wantErr: "maximum length",
+		},
 		{name: "not a key", in: "ssh-ed25519 AAAA", wantErr: "parse key"},
 		{name: "empty", in: "", wantErr: "parse key"},
 		{name: "rsa below minimum", in: AuthorizedKeyLine(weakRSA), wantErr: "at least"},
@@ -137,7 +145,10 @@ func TestKnownHostsData(t *testing.T) {
 	}
 }
 
-const testAllowCIDR = "10.0.0.0/8"
+const (
+	testAllowCIDR  = "10.0.0.0/8"
+	testAllowCIDR2 = "172.16.0.0/12"
+)
 
 func TestParseCIDRList(t *testing.T) {
 	got, err := ParseCIDRList([]string{" 10.0.0.5/8 ", "192.168.1.42/24", "2001:db8::1/32"})
@@ -155,6 +166,20 @@ func TestParseCIDRList(t *testing.T) {
 	if _, err := ParseCIDRList([]string{"10.0.0.1"}); err == nil {
 		t.Fatal("ParseCIDRList() succeeded for bare IP without mask, want error")
 	}
+
+	// IPv4-mapped IPv6 prefixes >= /96 are unmapped to canonical IPv4 CIDRs and deduplicated.
+	unmapped, err := ParseCIDRList([]string{"::ffff:10.0.0.5/104", "10.0.0.0/8"})
+	if err != nil {
+		t.Fatalf("ParseCIDRList(4in6) error = %v", err)
+	}
+	if !slices.Equal(unmapped, []string{testAllowCIDR}) {
+		t.Fatalf("ParseCIDRList(4in6) = %v, want [%s]", unmapped, testAllowCIDR)
+	}
+
+	// IPv4-mapped IPv6 prefixes < /96 span beyond IPv4 and must be rejected.
+	if _, err := ParseCIDRList([]string{"::ffff:0:0/64"}); err == nil {
+		t.Fatal("ParseCIDRList(::ffff:0:0/64) succeeded, want error")
+	}
 }
 
 func TestFormatAuthorizedKeysFromOption(t *testing.T) {
@@ -168,7 +193,7 @@ func TestFormatAuthorizedKeysFromOption(t *testing.T) {
 		{name: "empty", want: ""},
 		{
 			name:    "allow only",
-			allowed: []string{"10.0.0.1/8", "172.16.0.0/12"},
+			allowed: []string{"10.0.0.1/8", testAllowCIDR2},
 			want:    `from="10.0.0.0/8,172.16.0.0/12"`,
 		},
 		{

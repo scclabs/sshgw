@@ -23,18 +23,25 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1alpha1 "github.com/scclabs/sshgw/api/v1alpha1"
 	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
+
+const defaultRouteConcurrency = 8
 
 // SSHRouteReconciler reports, for each parent gateway of an SSHRoute, whether the
 // gateway accepted the route and whether its backends resolve. The gateway
@@ -44,25 +51,28 @@ type SSHRouteReconciler struct {
 	Scheme *runtime.Scheme
 	// GatewayNamespace is where SSHGateways are served.
 	GatewayNamespace string
+	// MaxConcurrentReconciles bounds parallel SSHRoute reconciles.
+	MaxConcurrentReconciles int
 }
 
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshroutes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshroutes/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshroutes/finalizers,verbs=update
 
 // Reconcile writes the status of the route on each parent gateway of this
 // controller. Statuses of other controllers are kept.
 func (r *SSHRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	route := &v1alpha1.SSHRoute{}
-	if err := r.Get(ctx, req.NamespacedName, route); err != nil {
+	orig := &v1alpha1.SSHRoute{}
+	if err := r.Get(ctx, req.NamespacedName, orig); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if !route.DeletionTimestamp.IsZero() {
+	if !orig.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
 	}
+	// Cache may have UnsafeDisableDeepCopy enabled on SSHRoute; copy before mutating.
+	route := orig.DeepCopy()
 
 	plans := map[types.NamespacedName]sshgateway.Plan{}
-	var ours []v1alpha1.RouteParentStatus
+	ours := make([]v1alpha1.RouteParentStatus, 0, len(route.Spec.ParentRefs))
 	for _, ref := range route.Spec.ParentRefs {
 		v, err := resolveParent(ctx, r.Client, r.GatewayNamespace, route, ref)
 		if err != nil {
@@ -81,24 +91,22 @@ func (r *SSHRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			ours = append(ours, ps)
 			continue
 		}
-		plan, ok := plans[v.gateway]
-		if !ok {
-			plan, _, err = planSSHGateway(ctx, r.Client, r.GatewayNamespace, v.gw)
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			plans[v.gateway] = plan
+		problem, err := resolveRouteForGateway(ctx, r.Client, r.GatewayNamespace, route, v.gw, plans)
+		if err != nil {
+			return ctrl.Result{}, err
 		}
-		routeConditions(&ps.Conditions, route.Generation, plan.Problems[route.Namespace+"/"+route.Name])
+		routeConditions(&ps.Conditions, route.Generation, problem)
 		if meta.IsStatusConditionTrue(ps.Conditions, v1alpha1.SSHConditionAccepted) {
 			ps.Endpoint = formatSSHEndpoint(primaryRouteUsername(route), v.gw.Status.Addresses)
 		}
 		ours = append(ours, ps)
 	}
 
-	orig := route.DeepCopy()
 	route.Status.Parents = mergeParents(route.Status.Parents, ours)
 	route.Status.Endpoint = primaryRouteEndpoint(route.Status.Parents)
+	if equality.Semantic.DeepEqual(orig.Status, route.Status) {
+		return ctrl.Result{}, nil
+	}
 	return ctrl.Result{}, r.Status().Patch(ctx, route, client.MergeFrom(orig))
 }
 
@@ -180,22 +188,75 @@ func mergeParents(existing, ours []v1alpha1.RouteParentStatus) []v1alpha1.RouteP
 }
 
 // SetupWithManager watches the routes and everything they are planned from:
-// gateways, classes, namespaces (for selectors) and the backend Services and
-// host key Secrets that routes name.
+// gateways, classes, namespaces (for selectors), conflicting username siblings,
+// and the backend Services and host key Secrets that routes name.
 func (r *SSHRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	concurrency := r.MaxConcurrentReconciles
+	if concurrency <= 0 {
+		concurrency = defaultRouteConcurrency
+	}
 	all := func(ctx context.Context, _ client.Object) []reconcile.Request {
 		return routeRequests(ctx, mgr.GetClient())
+	}
+	forGateway := func(ctx context.Context, obj client.Object) []reconcile.Request {
+		return routesForGateway(ctx, mgr.GetClient(), obj)
+	}
+	inNamespace := func(ctx context.Context, obj client.Object) []reconcile.Request {
+		return routesInNamespace(ctx, mgr.GetClient(), obj)
+	}
+	enqueueAll := func(q workqueue.TypedRateLimitingInterface[reconcile.Request], reqs []reconcile.Request) {
+		for _, req := range reqs {
+			q.Add(req)
+		}
+	}
+	conflicts := handler.Funcs{
+		CreateFunc: func(
+			ctx context.Context,
+			e event.CreateEvent,
+			q workqueue.TypedRateLimitingInterface[reconcile.Request],
+		) {
+			enqueueAll(q, conflictingRoutes(ctx, mgr.GetClient(), e.Object))
+		},
+		UpdateFunc: func(
+			ctx context.Context,
+			e event.UpdateEvent,
+			q workqueue.TypedRateLimitingInterface[reconcile.Request],
+		) {
+			enqueueAll(q, conflictingRoutes(ctx, mgr.GetClient(), e.ObjectOld, e.ObjectNew))
+		},
+		DeleteFunc: func(
+			ctx context.Context,
+			e event.DeleteEvent,
+			q workqueue.TypedRateLimitingInterface[reconcile.Request],
+		) {
+			enqueueAll(q, conflictingRoutes(ctx, mgr.GetClient(), e.Object))
+		},
+		GenericFunc: func(
+			ctx context.Context,
+			e event.GenericEvent,
+			q workqueue.TypedRateLimitingInterface[reconcile.Request],
+		) {
+			enqueueAll(q, conflictingRoutes(ctx, mgr.GetClient(), e.Object))
+		},
 	}
 	backend := func(ctx context.Context, obj client.Object) []reconcile.Request {
 		return backendRequests(ctx, mgr.GetClient(), obj)
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("sshroute").
-		For(&v1alpha1.SSHRoute{}).
-		Watches(&v1alpha1.SSHGateway{}, handler.EnqueueRequestsFromMapFunc(all)).
-		Watches(&v1alpha1.SSHGatewayClass{}, handler.EnqueueRequestsFromMapFunc(all)).
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(all)).
-		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(backend)).
-		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(backend)).
+		WithOptions(controller.Options{MaxConcurrentReconciles: concurrency}).
+		For(&v1alpha1.SSHRoute{}, builder.WithPredicates(generationOrDeletionPredicate())).
+		Watches(&v1alpha1.SSHGateway{}, handler.EnqueueRequestsFromMapFunc(forGateway),
+			builder.WithPredicates(routeRelevantGatewayPredicate(r.GatewayNamespace))).
+		Watches(&v1alpha1.SSHGatewayClass{}, handler.EnqueueRequestsFromMapFunc(all),
+			builder.WithPredicates(generationOrDeletionPredicate())).
+		Watches(&v1alpha1.SSHRoute{}, conflicts,
+			builder.WithPredicates(generationOrDeletionPredicate())).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(inNamespace),
+			builder.WithPredicates(namespaceLabelsChangedPredicate())).
+		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(backend),
+			builder.WithPredicates(serviceSpecChangedPredicate())).
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(backend),
+			builder.WithPredicates(hostKeySecretPredicate())).
 		Complete(r)
 }

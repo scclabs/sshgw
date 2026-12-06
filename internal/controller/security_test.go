@@ -1,0 +1,479 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"slices"
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+
+	v1 "github.com/scclabs/sshgw/api/v1alpha1"
+	"github.com/scclabs/sshgw/internal/naming"
+	"github.com/scclabs/sshgw/pkg/sshgateway"
+)
+
+const testAliceUser = "alice"
+
+func newTestFakeClient(t *testing.T, objs ...client.Object) client.Client {
+	t.Helper()
+	s := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	return fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(objs...).
+		WithIndex(&v1.SSHRoute{}, indexRouteBackend, routeBackendIndexFunc).
+		WithIndex(&v1.SSHRoute{}, indexRouteParent, routeParentIndexFunc(configNamespace)).
+		WithIndex(&v1.SSHRoute{}, indexRouteUsername, routeUsernameIndexFunc).
+		WithStatusSubresource(&v1.SSHGateway{}, &v1.SSHRoute{}).
+		Build()
+}
+
+func TestExternalNameServiceRejectedAsSSRFVector(t *testing.T) {
+	priv, pub, err := sshgateway.GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tenantNS = "tenant-evil"
+
+	gw := &v1.SSHGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: sshGatewayName, Namespace: configNamespace},
+		Spec: v1.SSHGatewaySpec{
+			GatewayClassName: sshClassName,
+			Listeners: []v1.SSHListener{{
+				Name:          sshPortName,
+				Port:          2222,
+				AllowedRoutes: &v1.AllowedRoutes{Namespaces: &v1.RouteNamespaces{From: v1.RouteNamespacesAll}},
+			}},
+		},
+	}
+	route := &v1.SSHRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "ssrf", Namespace: tenantNS, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+		Spec: v1.SSHRouteSpec{
+			ParentRefs: []v1.ParentReference{{Name: sshGatewayName}},
+			Rules: []v1.SSHRouteRule{{
+				Matches:        []v1.SSHRouteMatch{{Username: "attacker"}},
+				AuthorizedKeys: []string{pub},
+				BackendRefs:    []v1.SSHBackendRef{{Name: "evil-cname", Port: 22, Username: "root"}},
+			}},
+		},
+	}
+	cl := newTestFakeClient(t,
+		&v1.SSHGatewayClass{
+			ObjectMeta: metav1.ObjectMeta{Name: sshClassName},
+			Spec:       v1.SSHGatewayClassSpec{ControllerName: v1.SSHGatewayControllerName},
+		},
+		gw,
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tenantNS}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "evil-cname", Namespace: tenantNS},
+			Spec: corev1.ServiceSpec{
+				Type:         corev1.ServiceTypeExternalName,
+				ExternalName: "kubernetes.default.svc.cluster.local",
+			},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret("evil-cname"), Namespace: tenantNS},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+		},
+		route,
+	)
+
+	plan, _, err := planSSHGateway(context.Background(), cl, configNamespace, gw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Config.Pipes) != 0 {
+		t.Fatalf("expected 0 pipes for ExternalName Service, got %+v", plan.Config.Pipes)
+	}
+	p, ok := plan.Problems[tenantNS+"/ssrf"]
+	if !ok || p.Reason != sshgateway.ReasonBackendNotFound {
+		t.Fatalf("problem = %+v, want %s", p, sshgateway.ReasonBackendNotFound)
+	}
+}
+
+func TestAdmitsMissingNamespaceWithEmptySelectorDenied(t *testing.T) {
+	cl := newTestFakeClient(t)
+	listener := v1.SSHListener{
+		Name: sshPortName,
+		AllowedRoutes: &v1.AllowedRoutes{
+			Namespaces: &v1.RouteNamespaces{
+				From:     v1.RouteNamespacesSelector,
+				Selector: &metav1.LabelSelector{},
+			},
+		},
+	}
+	ok, err := admits(context.Background(), cl, listener, configNamespace, "non-existent-ns")
+	if err != nil {
+		t.Fatalf("admits() error = %v", err)
+	}
+	if ok {
+		t.Fatal("admits() returned true for a missing namespace with empty LabelSelector")
+	}
+}
+
+func TestNormalizeExternalHostRejectsInjection(t *testing.T) {
+	valid := []struct {
+		in   string
+		port int32
+		want string
+	}{
+		{testExtHost, 2222, testExtHostAddr},
+		{testExtHostPort, 2222, testExtHostPort},
+		{"2001:db8::1", 2222, "[2001:db8::1]:2222"},
+		{"[2001:db8::1]:2200", 2222, "[2001:db8::1]:2200"},
+	}
+	for _, tc := range valid {
+		if got := normalizeExternalHost(tc.in, tc.port); got != tc.want {
+			t.Errorf("normalizeExternalHost(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	malicious := []string{
+		"admin@evil.example.com",
+		"evil.example.com/path",
+		"evil.example.com?foo=bar",
+		"evil.example.com#frag",
+		"evil.example.com\nssh.good.com",
+		"evil.example.com:0",
+		"evil.example.com:70000",
+		"evil.example.com:+2222",
+		"evil.example.com:-22",
+		"evil.example.com:abc",
+		"fe80::1%eth0",
+	}
+	for _, in := range malicious {
+		if got := normalizeExternalHost(in, 2222); got != "" {
+			t.Errorf("normalizeExternalHost(%q) = %q, want empty", in, got)
+		}
+	}
+}
+
+func TestSSHPiperDeploymentSecurityHardening(t *testing.T) {
+	gw := &v1.SSHGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: sshGatewayName, Namespace: configNamespace},
+	}
+	deploy := sshpiperDeployment(gw, "sshgw-main", sshgateway.DefaultGatewayImage, 2222, "sshgw-main-hostkey")
+	podSpec := deploy.Spec.Template.Spec
+
+	if podSpec.AutomountServiceAccountToken == nil || *podSpec.AutomountServiceAccountToken {
+		t.Fatal("AutomountServiceAccountToken must be false")
+	}
+	if podSpec.SecurityContext == nil ||
+		podSpec.SecurityContext.RunAsNonRoot == nil || !*podSpec.SecurityContext.RunAsNonRoot ||
+		podSpec.SecurityContext.SeccompProfile == nil ||
+		podSpec.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Fatalf("PodSecurityContext not hardened: %+v", podSpec.SecurityContext)
+	}
+
+	c := podSpec.Containers[0]
+	if c.SecurityContext == nil ||
+		c.SecurityContext.AllowPrivilegeEscalation == nil || *c.SecurityContext.AllowPrivilegeEscalation ||
+		c.SecurityContext.ReadOnlyRootFilesystem == nil || !*c.SecurityContext.ReadOnlyRootFilesystem ||
+		c.SecurityContext.Capabilities == nil || !slices.Equal(c.SecurityContext.Capabilities.Drop, []corev1.Capability{"ALL"}) {
+		t.Fatalf("Container SecurityContext not hardened: %+v", c.SecurityContext)
+	}
+	for _, forbidden := range []string{"--enable-proxy-protocol", "--allow-bad-username"} {
+		if slices.Contains(c.Args, forbidden) {
+			t.Fatalf("sshpiper args must not contain %q: %v", forbidden, c.Args)
+		}
+	}
+	for _, required := range []string{"--disable-local-forwarding", "--disable-remote-forwarding"} {
+		if !slices.Contains(c.Args, required) {
+			t.Fatalf("sshpiper args missing %q: %v", required, c.Args)
+		}
+	}
+}
+
+func TestCacheTransformStripsSensitivePayloads(t *testing.T) {
+	secTransform := transformSecret(configNamespace)
+
+	unrelated := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "db-credentials",
+			Namespace:   testTenantNS,
+			Annotations: map[string]string{lastAppliedAnnotation: `{"secret":"huge"}`},
+			ManagedFields: []metav1.ManagedFieldsEntry{{
+				Manager: "kubectl",
+			}},
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{"password": []byte("super-secret-password")},
+	}
+	outObj, err := secTransform(unrelated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outSec := outObj.(*corev1.Secret)
+	if outSec.Data != nil || outSec.Annotations != nil || outSec.ManagedFields != nil {
+		t.Fatalf("unrelated secret not stripped: Data=%v Ann=%v MF=%v",
+			outSec.Data, outSec.Annotations, outSec.ManagedFields)
+	}
+
+	hostKeySec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "sshd-hostkey", Namespace: testTenantNS},
+		Type:       corev1.SecretTypeOpaque,
+		Data: map[string][]byte{
+			sshgateway.SSHHostKeyKey: []byte("key-bytes"),
+			"extra-sensitive-key":    []byte("must-be-stripped"),
+		},
+	}
+	outHostObj, err := secTransform(hostKeySec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outHostSec := outHostObj.(*corev1.Secret)
+	if len(outHostSec.Data) != 1 || string(outHostSec.Data[sshgateway.SSHHostKeyKey]) != "key-bytes" {
+		t.Fatalf("hostkey secret data = %v, want only %s", outHostSec.Data, sshgateway.SSHHostKeyKey)
+	}
+
+	cmObj, err := transformConfigMap(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "kube-root-ca.crt", Namespace: configNamespace},
+		Data:       map[string]string{"ca.crt": "cert-pem"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmObj.(*corev1.ConfigMap).Data != nil {
+		t.Fatal("non-sshgw ConfigMap Data was not stripped")
+	}
+
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:          "sshgw-main",
+			Namespace:     configNamespace,
+			ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "sshgw"}},
+			Annotations:   map[string]string{lastAppliedAnnotation: "huge"},
+		},
+	}
+	depObj, err := stripCommonMeta(dep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if depObj.(*appsv1.Deployment).ManagedFields != nil || depObj.(*appsv1.Deployment).Annotations != nil {
+		t.Fatal("Deployment ManagedFields or last-applied annotation not stripped")
+	}
+}
+
+func TestUsernameConflictResolutionCascade(t *testing.T) {
+	priv, pub, err := sshgateway.GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ns = testTenantNS
+	const newerName = "newer"
+	const backendSvc = "sshd"
+
+	gw := &v1.SSHGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: sshGatewayName, Namespace: configNamespace},
+		Spec: v1.SSHGatewaySpec{
+			GatewayClassName: sshClassName,
+			Listeners: []v1.SSHListener{{
+				Name:          sshPortName,
+				Port:          2222,
+				AllowedRoutes: &v1.AllowedRoutes{Namespaces: &v1.RouteNamespaces{From: v1.RouteNamespacesAll}},
+			}},
+		},
+	}
+	older := &v1.SSHRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "older", Namespace: ns, CreationTimestamp: metav1.NewTime(time.Unix(10, 0))},
+		Spec: v1.SSHRouteSpec{
+			ParentRefs: []v1.ParentReference{{Name: sshGatewayName}},
+			Rules: []v1.SSHRouteRule{{
+				Matches:        []v1.SSHRouteMatch{{Username: testAliceUser}},
+				AuthorizedKeys: []string{pub},
+				BackendRefs:    []v1.SSHBackendRef{{Name: backendSvc, Username: testBackendUser}},
+			}},
+		},
+	}
+	newer := &v1.SSHRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: newerName, Namespace: ns, CreationTimestamp: metav1.NewTime(time.Unix(20, 0))},
+		Spec: v1.SSHRouteSpec{
+			ParentRefs: []v1.ParentReference{{Name: sshGatewayName}},
+			Rules: []v1.SSHRouteRule{{
+				Matches:        []v1.SSHRouteMatch{{Username: testAliceUser}},
+				AuthorizedKeys: []string{pub},
+				BackendRefs:    []v1.SSHBackendRef{{Name: backendSvc, Username: testBackendUser}},
+			}},
+		},
+	}
+	cl := newTestFakeClient(t,
+		&v1.SSHGatewayClass{
+			ObjectMeta: metav1.ObjectMeta{Name: sshClassName},
+			Spec:       v1.SSHGatewayClassSpec{ControllerName: v1.SSHGatewayControllerName},
+		},
+		gw,
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: backendSvc, Namespace: ns}},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "sshd-hostkey", Namespace: ns},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+		},
+		older, newer,
+	)
+
+	r := &SSHRouteReconciler{Client: cl, Scheme: cl.Scheme(), GatewayNamespace: configNamespace}
+	ctx := context.Background()
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: newerName}}); err != nil {
+		t.Fatal(err)
+	}
+	gotNewer := &v1.SSHRoute{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: newerName}, gotNewer); err != nil {
+		t.Fatal(err)
+	}
+	c := meta.FindStatusCondition(gotNewer.Status.Parents[0].Conditions, v1.SSHConditionAccepted)
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != v1.SSHReasonUsernameConflict {
+		t.Fatalf("newer route condition = %+v, want UsernameConflict", c)
+	}
+
+	// Deleting older must allow newer to claim "alice" cleanly on reconcile.
+	if err := cl.Delete(ctx, older); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: newerName}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: newerName}, gotNewer); err != nil {
+		t.Fatal(err)
+	}
+	c = meta.FindStatusCondition(gotNewer.Status.Parents[0].Conditions, v1.SSHConditionAccepted)
+	if c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("newer route condition after older deleted = %+v, want Accepted=True", c)
+	}
+}
+
+func TestGatewayOwnedServicePredicateDetectsSpecDrift(t *testing.T) {
+	pred := gatewayOwnedServicePredicate()
+	base := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sshgw-main",
+			Namespace: configNamespace,
+			Labels:    map[string]string{naming.LabelManagedBy: naming.ManagedBy},
+		},
+		Spec: corev1.ServiceSpec{
+			Type:                  corev1.ServiceTypeLoadBalancer,
+			ExternalTrafficPolicy: corev1.ServiceExternalTrafficPolicyLocal,
+			Ports:                 []corev1.ServicePort{{Name: sshPortName, Port: 2222}},
+		},
+	}
+
+	unchanged := base.DeepCopy()
+	if pred.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: unchanged}) {
+		t.Fatal("gatewayOwnedServicePredicate() fired on identical Service")
+	}
+
+	drifted := base.DeepCopy()
+	drifted.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyCluster
+	drifted.Spec.LoadBalancerSourceRanges = []string{"0.0.0.0/0"}
+	if !pred.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: drifted}) {
+		t.Fatal("gatewayOwnedServicePredicate() missed Service.Spec drift when Generation stayed 0")
+	}
+}
+
+func TestDeploymentMatchesDetectsTemplateAndContainerDrift(t *testing.T) {
+	gw := &v1.SSHGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: sshGatewayName, Namespace: configNamespace, UID: "gw-uid"},
+	}
+	desired := sshpiperDeployment(gw, "sshgw-main", sshgateway.DefaultGatewayImage, 2222, "sshgw-main-hostkey")
+	desired.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: v1.GroupVersion.String(),
+		Kind:       "SSHGateway",
+		Name:       gw.Name,
+		UID:        gw.UID,
+		Controller: new(true),
+	}}
+
+	if !deploymentMatches(gw, desired.DeepCopy(), desired) {
+		t.Fatal("deploymentMatches() returned false for identical Deployment")
+	}
+
+	driftPorts := desired.DeepCopy()
+	driftPorts.Spec.Template.Spec.Containers[0].Ports[0].ContainerPort = 2200
+	if deploymentMatches(gw, driftPorts, desired) {
+		t.Fatal("deploymentMatches() missed container Ports drift")
+	}
+
+	driftMounts := desired.DeepCopy()
+	driftMounts.Spec.Template.Spec.Containers[0].VolumeMounts = nil
+	if deploymentMatches(gw, driftMounts, desired) {
+		t.Fatal("deploymentMatches() missed VolumeMounts drift")
+	}
+
+	driftVolumes := desired.DeepCopy()
+	driftVolumes.Spec.Template.Spec.Volumes = nil
+	if deploymentMatches(gw, driftVolumes, desired) {
+		t.Fatal("deploymentMatches() missed Volumes drift")
+	}
+
+	driftLabels := desired.DeepCopy()
+	driftLabels.Spec.Template.Labels["tampered"] = "true"
+	if deploymentMatches(gw, driftLabels, desired) {
+		t.Fatal("deploymentMatches() missed PodTemplate Labels drift")
+	}
+}
+
+func TestConflictingRoutesUpdateEventEnqueuesRemovedUsername(t *testing.T) {
+	const ns = testTenantNS
+	oldRoute := &v1.SSHRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "older", Namespace: ns},
+		Spec: v1.SSHRouteSpec{
+			ParentRefs: []v1.ParentReference{{Name: sshGatewayName}},
+			Rules: []v1.SSHRouteRule{{
+				Matches: []v1.SSHRouteMatch{{Username: testAliceUser}},
+			}},
+		},
+	}
+	newRoute := oldRoute.DeepCopy()
+	newRoute.Spec.Rules[0].Matches[0].Username = "bob"
+
+	contending := &v1.SSHRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "contender", Namespace: ns},
+		Spec: v1.SSHRouteSpec{
+			ParentRefs: []v1.ParentReference{{Name: sshGatewayName}},
+			Rules: []v1.SSHRouteRule{{
+				Matches: []v1.SSHRouteMatch{{Username: testAliceUser}},
+			}},
+		},
+	}
+	cl := newTestFakeClient(t, newRoute, contending)
+
+	reqs := conflictingRoutes(context.Background(), cl, oldRoute, newRoute)
+	want := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "contender"}}
+	if !slices.Contains(reqs, want) {
+		t.Fatalf("conflictingRoutes(old, new) = %v, want %v", reqs, want)
+	}
+}

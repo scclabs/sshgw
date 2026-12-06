@@ -21,18 +21,23 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -63,6 +68,8 @@ const (
 	// sshpiperIdentityDir is where the platform identity key is mounted. The
 	// gateway logs in to backends with it.
 	sshpiperIdentityDir = "/etc/sshgateway/identity"
+	// sshpiperTmpDir is a small memory-backed scratch directory for read-only rootfs.
+	sshpiperTmpDir = "/tmp"
 	// sshpiperUID runs sshpiper without root. The mounted files are
 	// group-readable through the fsGroup, so this user can read them.
 	sshpiperUID int64 = 65532
@@ -70,6 +77,7 @@ const (
 	sshpiperServerKeyVolume = "server-key"
 	sshpiperConfigVolume    = "config"
 	sshpiperIdentityVolume  = "identity"
+	sshpiperTmpVolume       = "tmp"
 )
 
 // sshpiperIdentityFile is the file of the platform identity key in sshpiperIdentityDir.
@@ -87,9 +95,8 @@ type SSHGatewayReconciler struct {
 	GatewayImage string
 }
 
-// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgateways,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgateways,verbs=get;list;watch
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgateways/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgateways/finalizers,verbs=update
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgatewayclasses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshroutes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
@@ -119,6 +126,9 @@ func (r *SSHGatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err := r.program(ctx, gw); err != nil {
 		return ctrl.Result{}, err
 	}
+	if equality.Semantic.DeepEqual(orig.Status, gw.Status) {
+		return ctrl.Result{}, nil
+	}
 	if err := r.Status().Patch(ctx, gw, client.MergeFrom(orig)); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -147,6 +157,10 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1alpha1.SSHGate
 		return nil
 	}
 	listener := gw.Spec.Listeners[0]
+	if strings.TrimSpace(gw.Spec.ExternalHost) != "" && normalizeExternalHost(gw.Spec.ExternalHost, listener.Port) == "" {
+		r.reject(gw, v1alpha1.SSHReasonInvalid, "invalid externalHost")
+		return nil
+	}
 	sourceRanges, err := sshgateway.ParseCIDRList(gw.Spec.LoadBalancerSourceRanges)
 	if err != nil {
 		r.reject(gw, v1alpha1.SSHReasonInvalidCIDR, fmt.Sprintf("invalid loadBalancerSourceRanges: %s", err))
@@ -171,30 +185,20 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1alpha1.SSHGate
 		return err
 	}
 
-	objs := []client.Object{
-		sshpiperService(gw, name, listener.Port, sourceRanges),
-		sshpiperConfigMap(gw, name, config),
-		sshpiperDeployment(gw, name, r.GatewayImage, listener.Port, hostKey.Name),
-	}
-	for _, obj := range objs {
-		if err := controllerutil.SetControllerReference(gw, obj, r.Scheme); err != nil {
-			return err
-		}
-		if err := apply(ctx, r.Client, obj); err != nil {
-			return err
-		}
-	}
-
-	deploy := &appsv1.Deployment{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: name}, deploy); err != nil {
+	desiredSvc := sshpiperService(gw, name, listener.Port, sourceRanges)
+	svc, err := r.reconcileService(ctx, gw, desiredSvc)
+	if err != nil {
 		return err
 	}
-	addresses, err := r.addresses(ctx, gw, name, listener.Port)
+	if err := r.reconcileConfigMap(ctx, gw, sshpiperConfigMap(gw, name, config)); err != nil {
+		return err
+	}
+	deploy, err := r.reconcileDeployment(ctx, gw, sshpiperDeployment(gw, name, r.GatewayImage, listener.Port, hostKey.Name))
 	if err != nil {
 		return err
 	}
 
-	gw.Status.Addresses = addresses
+	gw.Status.Addresses = gatewayAddresses(gw, svc, listener.Port)
 	gw.Status.Listeners = []v1alpha1.SSHListenerStatus{{Name: listener.Name, AttachedRoutes: attached}}
 	setSSHCondition(&gw.Status.Conditions, gen, v1alpha1.SSHConditionAccepted, metav1.ConditionTrue,
 		v1alpha1.SSHReasonAccepted, "the SSHGateway is served")
@@ -211,6 +215,102 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1alpha1.SSHGate
 	return nil
 }
 
+func (r *SSHGatewayReconciler) reconcileService(
+	ctx context.Context,
+	gw *v1alpha1.SSHGateway,
+	desired *corev1.Service,
+) (*corev1.Service, error) {
+	if err := controllerutil.SetControllerReference(gw, desired, r.Scheme); err != nil {
+		return nil, err
+	}
+	if err := apply(ctx, r.Client, desired); err != nil {
+		return nil, err
+	}
+	existing := &corev1.Service{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing); err != nil {
+		return nil, err
+	}
+	return existing, nil
+}
+
+func (r *SSHGatewayReconciler) reconcileConfigMap(
+	ctx context.Context,
+	gw *v1alpha1.SSHGateway,
+	desired *corev1.ConfigMap,
+) error {
+	existing := &corev1.ConfigMap{}
+	err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing)
+	if err == nil &&
+		metav1.IsControlledBy(existing, gw) &&
+		maps.Equal(existing.Labels, desired.Labels) &&
+		existing.Data[sshgateway.ConfigKey] == desired.Data[sshgateway.ConfigKey] {
+		return nil
+	}
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	if err := controllerutil.SetControllerReference(gw, desired, r.Scheme); err != nil {
+		return err
+	}
+	return apply(ctx, r.Client, desired)
+}
+
+func (r *SSHGatewayReconciler) reconcileDeployment(
+	ctx context.Context,
+	gw *v1alpha1.SSHGateway,
+	desired *appsv1.Deployment,
+) (*appsv1.Deployment, error) {
+	key := client.ObjectKeyFromObject(desired)
+	existing := &appsv1.Deployment{}
+	err := r.Get(ctx, key, existing)
+	if err == nil && deploymentMatches(gw, existing, desired) {
+		return existing, nil
+	}
+	if err != nil && !apierrors.IsNotFound(err) {
+		return nil, err
+	}
+	if err := controllerutil.SetControllerReference(gw, desired, r.Scheme); err != nil {
+		return nil, err
+	}
+	if err := apply(ctx, r.Client, desired); err != nil {
+		return nil, err
+	}
+	if err := r.Get(ctx, key, existing); err != nil {
+		return nil, err
+	}
+	return existing, nil
+}
+
+func deploymentMatches(gw *v1alpha1.SSHGateway, existing, desired *appsv1.Deployment) bool {
+	if !metav1.IsControlledBy(existing, gw) ||
+		!maps.Equal(existing.Labels, desired.Labels) ||
+		!maps.Equal(existing.Spec.Template.Labels, desired.Spec.Template.Labels) ||
+		!equality.Semantic.DeepEqual(existing.Spec.Selector, desired.Spec.Selector) {
+		return false
+	}
+	if existing.Spec.Replicas == nil || desired.Spec.Replicas == nil ||
+		*existing.Spec.Replicas != *desired.Spec.Replicas {
+		return false
+	}
+	ec := existing.Spec.Template.Spec.Containers
+	dc := desired.Spec.Template.Spec.Containers
+	if len(ec) != 1 || len(dc) != 1 {
+		return false
+	}
+	if ec[0].Name != dc[0].Name ||
+		ec[0].Image != dc[0].Image ||
+		!slices.Equal(ec[0].Args, dc[0].Args) ||
+		!equality.Semantic.DeepEqual(ec[0].Ports, dc[0].Ports) ||
+		!equality.Semantic.DeepEqual(ec[0].VolumeMounts, dc[0].VolumeMounts) ||
+		!equality.Semantic.DeepEqual(ec[0].SecurityContext, dc[0].SecurityContext) ||
+		!equality.Semantic.DeepEqual(existing.Spec.Template.Spec.SecurityContext, desired.Spec.Template.Spec.SecurityContext) ||
+		!equality.Semantic.DeepEqual(existing.Spec.Template.Spec.Volumes, desired.Spec.Template.Spec.Volumes) {
+		return false
+	}
+	return existing.Spec.Template.Spec.AutomountServiceAccountToken != nil &&
+		!*existing.Spec.Template.Spec.AutomountServiceAccountToken
+}
+
 // reject sets the status of a gateway that does not serve.
 func (r *SSHGatewayReconciler) reject(gw *v1alpha1.SSHGateway, reason, message string) {
 	gen := gw.Generation
@@ -224,7 +324,11 @@ func (r *SSHGatewayReconciler) reject(gw *v1alpha1.SSHGateway, reason, message s
 
 // ensureHostKey returns the Secret holding the sshpiper host key, generating the
 // key once: clients pin it, so a new key would fail them all.
-func (r *SSHGatewayReconciler) ensureHostKey(ctx context.Context, gw *v1alpha1.SSHGateway, name string) (*corev1.Secret, error) {
+func (r *SSHGatewayReconciler) ensureHostKey(
+	ctx context.Context,
+	gw *v1alpha1.SSHGateway,
+	name string,
+) (*corev1.Secret, error) {
 	sec := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: gw.Namespace, Name: name}}
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, sec, func() error {
 		if err := controllerutil.SetControllerReference(gw, sec, r.Scheme); err != nil {
@@ -249,14 +353,8 @@ func (r *SSHGatewayReconciler) ensureHostKey(ctx context.Context, gw *v1alpha1.S
 	return sec, nil
 }
 
-// addresses are the host:port the gateway is reachable at. If spec.externalHost
-// is set, it is listed first (defaulting to the listener port when no port is
-// provided), followed by any LoadBalancer ingress addresses.
-func (r *SSHGatewayReconciler) addresses(ctx context.Context, gw *v1alpha1.SSHGateway, name string, port int32) ([]string, error) {
-	svc := &corev1.Service{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: name}, svc); err != nil {
-		return nil, err
-	}
+// gatewayAddresses returns the host:port addresses the gateway is reachable at.
+func gatewayAddresses(gw *v1alpha1.SSHGateway, svc *corev1.Service, port int32) []string {
 	var out []string
 	if ext := normalizeExternalHost(gw.Spec.ExternalHost, port); ext != "" {
 		out = append(out, ext)
@@ -273,20 +371,41 @@ func (r *SSHGatewayReconciler) addresses(ctx context.Context, gw *v1alpha1.SSHGa
 			}
 		}
 	}
-	return out, nil
+	return out
 }
 
-// normalizeExternalHost returns host:port for a configured externalHost,
-// appending defaultPort when externalHost omits a port.
+// normalizeExternalHost validates and returns host:port for a configured
+// externalHost, appending defaultPort when externalHost omits a port.
+// Malformed hosts containing URI delimiters, userinfo, or invalid ports return "".
 func normalizeExternalHost(raw string, defaultPort int32) string {
 	host := strings.TrimSpace(raw)
-	if host == "" {
+	if host == "" || strings.ContainsAny(host, " \t\r\n@/?#\\") {
 		return ""
 	}
-	if _, _, err := net.SplitHostPort(host); err == nil {
-		return host
+	for i := range len(host) {
+		if host[i] < 0x20 || host[i] == 0x7f {
+			return ""
+		}
 	}
-	return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(int(defaultPort)))
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		portNum, ok := sshgateway.ParsePort(p)
+		if h == "" || !ok || !isValidHostToken(h) {
+			return ""
+		}
+		return net.JoinHostPort(h, strconv.Itoa(portNum))
+	}
+	trimmed := strings.Trim(host, "[]")
+	if trimmed == "" || !isValidHostToken(trimmed) {
+		return ""
+	}
+	return net.JoinHostPort(trimmed, strconv.Itoa(int(defaultPort)))
+}
+
+func isValidHostToken(h string) bool {
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return addr.Zone() == ""
+	}
+	return !strings.Contains(h, ":")
 }
 
 // SetupWithManager watches the gateways, the objects it owns, and what routes
@@ -294,7 +413,7 @@ func normalizeExternalHost(raw string, defaultPort int32) string {
 // namespace labels.
 func (r *SSHGatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	all := func(ctx context.Context, _ client.Object) []reconcile.Request {
-		return gatewayRequests(ctx, mgr.GetClient())
+		return gatewayRequests(ctx, mgr.GetClient(), r.GatewayNamespace)
 	}
 	// A backend change re-plans every gateway, since a route is served by the
 	// gateways it attaches to. Objects no route names are ignored.
@@ -302,21 +421,28 @@ func (r *SSHGatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		if len(backendRequests(ctx, mgr.GetClient(), obj)) == 0 {
 			return nil
 		}
-		return gatewayRequests(ctx, mgr.GetClient())
+		return gatewayRequests(ctx, mgr.GetClient(), r.GatewayNamespace)
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("sshgateway").
-		For(&v1alpha1.SSHGateway{}).
-		Owns(&appsv1.Deployment{}).
-		Owns(&corev1.Service{}).
-		Owns(&corev1.Secret{}).
-		Owns(&corev1.ConfigMap{}).
-		Watches(&v1alpha1.SSHGateway{}, handler.EnqueueRequestsFromMapFunc(all)).
-		Watches(&v1alpha1.SSHGatewayClass{}, handler.EnqueueRequestsFromMapFunc(all)).
-		Watches(&v1alpha1.SSHRoute{}, handler.EnqueueRequestsFromMapFunc(all)).
-		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(backend)).
-		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(backend)).
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(all)).
+		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
+		For(&v1alpha1.SSHGateway{}, builder.WithPredicates(generationOrDeletionPredicate())).
+		Owns(&appsv1.Deployment{}, builder.WithPredicates(gatewayOwnedDeploymentPredicate())).
+		Owns(&corev1.Service{}, builder.WithPredicates(gatewayOwnedServicePredicate())).
+		Owns(&corev1.Secret{}, builder.WithPredicates(gatewayOwnedSecretPredicate())).
+		Owns(&corev1.ConfigMap{}, builder.WithPredicates(gatewayOwnedConfigMapPredicate())).
+		Watches(&v1alpha1.SSHGateway{}, handler.EnqueueRequestsFromMapFunc(all),
+			builder.WithPredicates(gatewayNamespacePredicate(r.GatewayNamespace))).
+		Watches(&v1alpha1.SSHGatewayClass{}, handler.EnqueueRequestsFromMapFunc(all),
+			builder.WithPredicates(generationOrDeletionPredicate())).
+		Watches(&v1alpha1.SSHRoute{}, handler.EnqueueRequestsFromMapFunc(all),
+			builder.WithPredicates(generationOrDeletionPredicate())).
+		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(backend),
+			builder.WithPredicates(serviceSpecChangedPredicate())).
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(backend),
+			builder.WithPredicates(hostKeySecretPredicate())).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(all),
+			builder.WithPredicates(namespaceLabelsChangedPredicate())).
 		Complete(r)
 }
 
@@ -384,8 +510,14 @@ func sshpiperConfigMap(gw *v1alpha1.SSHGateway, name string, config []byte) *cor
 // sshpiperDeployment runs sshpiper with the yaml plugin, which routes logins by
 // the ConfigMap of the gateway. It runs unprivileged, without forwarding, and
 // has no API access: it reads only its mounted files.
-func sshpiperDeployment(gw *v1alpha1.SSHGateway, name, image string, port int32, hostKeySecret string) *appsv1.Deployment {
+func sshpiperDeployment(
+	gw *v1alpha1.SSHGateway,
+	name, image string,
+	port int32,
+	hostKeySecret string,
+) *appsv1.Deployment {
 	labels := sshpiperLabels(gw)
+	tmpLimit := resource.MustParse("16Mi")
 	return &appsv1.Deployment{
 		ObjectMeta: sshpiperMeta(gw, name),
 		Spec: appsv1.DeploymentSpec{
@@ -399,6 +531,9 @@ func sshpiperDeployment(gw *v1alpha1.SSHGateway, name, image string, port int32,
 						RunAsNonRoot: new(true),
 						RunAsUser:    new(sshpiperUID),
 						FSGroup:      new(sshpiperUID),
+						SeccompProfile: &corev1.SeccompProfile{
+							Type: corev1.SeccompProfileTypeRuntimeDefault,
+						},
 					},
 					Containers: []corev1.Container{{
 						Name:  "sshpiper",
@@ -420,9 +555,11 @@ func sshpiperDeployment(gw *v1alpha1.SSHGateway, name, image string, port int32,
 							{Name: sshpiperServerKeyVolume, MountPath: sshpiperServerKeyDir, ReadOnly: true},
 							{Name: sshpiperConfigVolume, MountPath: sshpiperConfigDir, ReadOnly: true},
 							{Name: sshpiperIdentityVolume, MountPath: sshpiperIdentityDir, ReadOnly: true},
+							{Name: sshpiperTmpVolume, MountPath: sshpiperTmpDir},
 						},
 						SecurityContext: &corev1.SecurityContext{
 							AllowPrivilegeEscalation: new(false),
+							ReadOnlyRootFilesystem:   new(true),
 							Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
 						},
 					}},
@@ -450,6 +587,13 @@ func sshpiperDeployment(gw *v1alpha1.SSHGateway, name, image string, port int32,
 									Key:  sshPrivateKeyKey,
 									Path: sshpiperIdentityFile,
 								}},
+							}},
+						},
+						{
+							Name: sshpiperTmpVolume,
+							VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
+								Medium:    corev1.StorageMediumMemory,
+								SizeLimit: &tmpLimit,
 							}},
 						},
 					},

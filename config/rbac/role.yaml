@@ -42,30 +42,12 @@ rules:
   - sshgw.scclabs.dev
   resources:
   - sshgatewayclasses
+  - sshgateways
   - sshroutes
   verbs:
   - get
   - list
   - watch
-- apiGroups:
-  - sshgw.scclabs.dev
-  resources:
-  - sshgateways
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - sshgw.scclabs.dev
-  resources:
-  - sshgateways/finalizers
-  - sshroutes/finalizers
-  verbs:
-  - update
 - apiGroups:
   - sshgw.scclabs.dev
   resources:

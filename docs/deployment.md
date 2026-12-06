@@ -49,7 +49,7 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | `manager.extraVolumes` / `manager.extraVolumeMounts` | `[]` | 控制器 Pod 附加卷与挂载。 |
 | `gateway.namespace` | `""`（跟随 `.Release.Namespace`） | `SSHGateway` 与 `sshgw-identity` 所在命名空间，渲染为 `--gateway-namespace`。 |
 | `gateway.image` | `ghcr.io/tg123/sshpiperd:full-v1.6.1` | 每个网关运行的 sshpiper 镜像，渲染为 `--gateway-image`。必须是含 yaml 插件的 `full` 变体。 |
-| `rbac.namespaced` | `false` | `false` 用 `ClusterRole`；`true` 只授权 Release 命名空间。控制器需要跨命名空间读 `Service`/`Secret`，**仅当所有后端都在同一命名空间时才可设为 `true`**。 |
+| `rbac.namespaced` | `false` | `false` 时创建只读 `ClusterRole`（全局仅读 `Service`/`Opaque Secret`/`Namespace`/CRD，状态写入）+ 仅限 `gateway.namespace` 的写权限 `Role`（管理网关 `Deployment`/`Service`/`ConfigMap`/`Secret`）；`true` 时仅在 Release 命名空间创建 `Role`（仅当所有后端与网关均在同一命名空间且不使用集群级选择时可用）。 |
 | `rbac.helpers.enabled` | `false` | 安装 CRD 的 admin/editor/viewer 便捷角色。 |
 | `serviceAccount.enabled` / `name` | `true` / 生成 | 控制器 ServiceAccount。 |
 | `crd.enabled` | `true` | 随 Chart 安装 CRD。 |
@@ -59,7 +59,7 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | `metrics.secure` | `true` | `true` 时 HTTPS + authn/authz；`false` 时渲染 `--metrics-secure=false`。 |
 | `prometheus.enabled` | `false` | 安装 ServiceMonitor（需 prometheus-operator）。 |
 | `networkPolicy.enabled` | `false` | 限制到控制器的入站流量（仅指标端口）。 |
-| `certManager.enabled` | `false` | 由 cert-manager 提供指标/Webhook 证书。 |
+| `certManager.enabled` | `false` | 由 cert-manager 提供指标服务端证书（本项目不使用 Webhook）。 |
 
 ## 控制器参数
 
@@ -73,7 +73,10 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | `--metrics-cert-path` / `--metrics-cert-name` / `--metrics-cert-key` | 空 / `tls.crt` / `tls.key` | 指标服务证书；留空时使用自签名证书（不建议生产）。 |
 | `--health-probe-bind-address` | `:8081` | `/healthz`、`/readyz` 监听地址。 |
 | `--enable-http2` | `false` | 是否启用 HTTP/2（默认关闭以规避已知 TLS 漏洞）。 |
-| `--webhook-port` / `--webhook-cert-*` | `9443` / `tls.crt` / `tls.key` | Webhook 服务器参数；本项目不使用 Webhook。 |
+| `--kube-api-qps` | `50` | Kubernetes API 客户端 QPS 上限。 |
+| `--kube-api-burst` | `100` | Kubernetes API 客户端突发上限。 |
+| `--max-concurrent-reconciles` | `8` | `SSHRoute` 控制器最大并发调谐数。 |
+| `--webhook-port` / `--webhook-cert-*` | `-1` / `tls.crt` / `tls.key` | Webhook 服务器参数（默认 `-1` 关闭）；本项目不使用 Webhook。 |
 
 ## 本地开发部署
 
