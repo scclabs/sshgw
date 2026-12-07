@@ -45,48 +45,48 @@ import (
 )
 
 const (
-	testForeignLBAnn            = "metallb.io/ip-allocated-from-pool"
-	testForeignLBPool           = "default-pool"
-	testAuditPVCName            = "audit-recordings"
-	testExtraHostKeyName        = "extra-hostkey"
-	testTargetSvcName           = "target-svc"
-	testOtherSvcName            = "other-svc"
-	testCallerNS                = "feat-ref-caller"
-	testTargetNS                = "feat-ref-target"
-	testBadPortExtHost          = "bad:99999"
-	testAuthorizedKeysVal       = "true"
-	testBackendSvc              = "sshd"
-	testCustomLBClass           = "example.com/nlb"
-	testCustomLBIP              = "192.0.2.10"
-	testClientIP                = "10.0.0.1"
-	testCIDR10                  = "10.0.0.0/8"
-	testPriorityClass           = "system-cluster-critical"
-	testLabelApp                = "app"
-	testEdgePool                = "edge"
-	testEnvHostIP               = "HOST_IP"
-	testFieldPathHostIP         = "status.hostIP"
-	testAnnPromScrape           = "prometheus.io/scrape"
-	testAnnPromPort             = "prometheus.io/port"
-	testAnnPromPath             = "prometheus.io/path"
-	testFlagScript              = "--script"
-	testFlagServerKey           = "--server-key"
-	testFlagScreenRecDir        = "--screen-recording-dir"
-	testFlagUsernameAsRecordDir = "--username-as-recorddir"
-	testFlagAllowedProxy        = "--allowed-proxy-addresses"
-	testFlagBannerText          = "--banner-text"
-	testFlagLoginGrace          = "--login-grace-time"
-	testFlagLogLevel            = "--log-level"
-	testRouterScriptPath        = sshpiperConfigDir + "/" + sshgateway.RouterScriptFileName
-	testLegacyYAMLPluginPath    = "/sshpiperd/plugins/yaml"
-	testHostKeyHash             = "hostkey-hash-v1"
-	testHostKeyFP               = "SHA256:host"
-	testKeepFinalizer           = "example.com/keep-identity"
-	testMetricRoutesTotal       = "sshgw_routes_total"
-	testMetricPipes             = "sshgw_gateway_pipes"
-	testMetricReady             = "sshgw_gateway_ready"
-	testMetricConfigBytes       = "sshgw_gateway_config_bytes"
-	testMetricShards            = "sshgw_gateway_config_shards"
-	testMetricPlanDur           = "sshgw_gateway_plan_duration_seconds"
+	testForeignLBAnn      = "metallb.io/ip-allocated-from-pool"
+	testForeignLBPool     = "default-pool"
+	testAuditPVCName      = "audit-recordings"
+	testExtraHostKeyName  = "extra-hostkey"
+	testTargetSvcName     = "target-svc"
+	testOtherSvcName      = "other-svc"
+	testCallerNS          = "feat-ref-caller"
+	testTargetNS          = "feat-ref-target"
+	testUserContested     = "contested"
+	testSubcmdProxy       = "proxy"
+	testBadPortExtHost    = "bad:99999"
+	testAuthorizedKeysVal = "true"
+	testBackendSvc        = "sshd"
+	testCustomLBClass     = "example.com/nlb"
+	testCustomLBIP        = "192.0.2.10"
+	testClientIP          = "10.0.0.1"
+	testCIDR10            = "10.0.0.0/8"
+	testPriorityClass     = "system-cluster-critical"
+	testLabelApp          = "app"
+	testEdgePool          = "edge"
+	testAnnPromScrape     = "prometheus.io/scrape"
+	testAnnPromPort       = "prometheus.io/port"
+	testAnnPromPath       = "prometheus.io/path"
+	testFlagHostKeyDir    = "--host-key-dir"
+	testFlagConfigDir     = "--config-dir"
+	testFlagMetricsAddr   = "--metrics-addr"
+	testFlagFailToBan     = "--failtoban-enabled"
+	testFlagAuditDir      = "--audit-dir"
+	testFlagAuditSubdir   = "--audit-username-subdir"
+	testFlagProxyAllowed  = "--proxy-protocol-allowed"
+	testFlagBannerText    = "--banner-text"
+	testFlagLoginGrace    = "--login-grace-time"
+	testFlagLogLevel      = "--log-level"
+	testHostKeyHash       = "hostkey-hash-v1"
+	testHostKeyFP         = "SHA256:host"
+	testKeepFinalizer     = "example.com/keep-identity"
+	testMetricRoutesTotal = "sshgw_routes_total"
+	testMetricPipes       = "sshgw_gateway_pipes"
+	testMetricReady       = "sshgw_gateway_ready"
+	testMetricConfigBytes = "sshgw_gateway_config_bytes"
+	testMetricShards      = "sshgw_gateway_config_shards"
+	testMetricPlanDur     = "sshgw_gateway_plan_duration_seconds"
 )
 
 func mustGenEd25519(t *testing.T) ([]byte, string) {
@@ -301,8 +301,8 @@ func TestBugFix1_AttachedRoutesCountsAcceptedOnly(t *testing.T) {
 	if res.plan.AcceptedRoutes != 2 {
 		t.Fatalf("AcceptedRoutes = %d, want 2 (problems=%+v)", res.plan.AcceptedRoutes, res.plan.Problems)
 	}
-	if len(res.plan.Config.Pipes) != 3 {
-		t.Fatalf("pipes = %d, want 3", len(res.plan.Config.Pipes))
+	if len(res.plan.Routes) != 3 {
+		t.Fatalf("routes = %d, want 3", len(res.plan.Routes))
 	}
 	if len(res.plan.Problems) != 4 {
 		t.Fatalf("problems = %+v, want 4", res.plan.Problems)
@@ -316,7 +316,7 @@ func TestBugFix2_ServiceMatchesFastPath(t *testing.T) {
 	gw.Spec.ServiceAnnotations = map[string]string{"custom.io/a": "1"}
 
 	svcName := naming.SSHGatewayName(gw.Name)
-	desired := sshpiperService(gw, svcName, 2222, nil)
+	desired := proxyService(gw, svcName, 2222, nil)
 	existing := desired.DeepCopy()
 	setControllerOwner(gw, existing)
 
@@ -334,24 +334,24 @@ func TestBugFix2_ServiceMatchesFastPath(t *testing.T) {
 	// Explicit NodePort mismatch must trigger update.
 	gwPinned := gw.DeepCopy()
 	gwPinned.Spec.NodePort = new(int32(30222))
-	if serviceMatches(gwPinned, existing, sshpiperService(gwPinned, svcName, 2222, nil)) {
+	if serviceMatches(gwPinned, existing, proxyService(gwPinned, svcName, 2222, nil)) {
 		t.Fatal("serviceMatches() missed explicit NodePort mismatch")
 	}
 
 	// Changing, clearing, or missing empty-string managed serviceAnnotations must trigger update.
 	gwChanged := gw.DeepCopy()
 	gwChanged.Spec.ServiceAnnotations = map[string]string{"custom.io/a": "2"}
-	if serviceMatches(gwChanged, existing, sshpiperService(gwChanged, svcName, 2222, nil)) {
+	if serviceMatches(gwChanged, existing, proxyService(gwChanged, svcName, 2222, nil)) {
 		t.Fatal("serviceMatches() missed changed serviceAnnotations value")
 	}
 	gwCleared := gw.DeepCopy()
 	gwCleared.Spec.ServiceAnnotations = nil
-	if serviceMatches(gwCleared, existing, sshpiperService(gwCleared, svcName, 2222, nil)) {
+	if serviceMatches(gwCleared, existing, proxyService(gwCleared, svcName, 2222, nil)) {
 		t.Fatal("serviceMatches() missed cleared serviceAnnotations")
 	}
 	gwEmpty := gw.DeepCopy()
 	gwEmpty.Spec.ServiceAnnotations = map[string]string{emptyAnnKey: ""}
-	desiredEmpty := sshpiperService(gwEmpty, svcName, 2222, nil)
+	desiredEmpty := proxyService(gwEmpty, svcName, 2222, nil)
 	missingEmpty := desiredEmpty.DeepCopy()
 	setControllerOwner(gwEmpty, missingEmpty)
 	delete(missingEmpty.Annotations, emptyAnnKey)
@@ -366,7 +366,7 @@ func TestBugFix2_ServiceMatchesFastPath(t *testing.T) {
 	gwLB.Spec.LoadBalancerIP = testCustomLBIP
 	gwLB.Spec.IPFamilyPolicy = new(corev1.IPFamilyPolicyPreferDualStack)
 	gwLB.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol, corev1.IPv6Protocol}
-	desiredLB := sshpiperService(gwLB, naming.SSHGatewayName(gwLB.Name), 2222, nil)
+	desiredLB := proxyService(gwLB, naming.SSHGatewayName(gwLB.Name), 2222, nil)
 	existingLB := desiredLB.DeepCopy()
 	setControllerOwner(gwLB, existingLB)
 	if !serviceMatches(gwLB, existingLB, desiredLB) {
@@ -537,7 +537,7 @@ func TestP0_HAAndSchedulingBuilders(t *testing.T) {
 	gw.Spec.PodAnnotations = map[string]string{"custom.io/pod": "annotated"}
 
 	gwResName := naming.SSHGatewayName(gw.Name)
-	deploy := sshpiperDeployment(
+	deploy := proxyDeployment(
 		gw, gwResName, testGatewayImage,
 		validatedGatewayConfig{listener: gw.Spec.Listeners[0]},
 		naming.SSHHostKeySecret(gwResName), testHostKeyHash,
@@ -578,7 +578,7 @@ func TestP0_HAAndSchedulingBuilders(t *testing.T) {
 	}
 	gwUpdated := gw.DeepCopy()
 	gwUpdated.Spec.TerminationGracePeriodSeconds = new(int64(30))
-	desiredUpdated := sshpiperDeployment(
+	desiredUpdated := proxyDeployment(
 		gwUpdated, gwResName, testGatewayImage,
 		validatedGatewayConfig{listener: gwUpdated.Spec.Listeners[0]},
 		naming.SSHHostKeySecret(gwResName), testHostKeyHash,
@@ -586,7 +586,7 @@ func TestP0_HAAndSchedulingBuilders(t *testing.T) {
 	if deploymentMatches(gwUpdated, deploy, desiredUpdated) {
 		t.Fatal("deploymentMatches() missed TerminationGracePeriodSeconds spec change")
 	}
-	desiredNewHostKey := sshpiperDeployment(
+	desiredNewHostKey := proxyDeployment(
 		gw, gwResName, testGatewayImage,
 		validatedGatewayConfig{listener: gw.Spec.Listeners[0]},
 		naming.SSHHostKeySecret(gwResName), "hostkey-hash-v2",
@@ -617,7 +617,7 @@ func TestP0_HAAndSchedulingBuilders(t *testing.T) {
 
 	// PDB default minAvailable=1, custom maxUnavailable=1, and pdbMatches.
 	gw.Spec.PodDisruptionBudget = &v1.SSHGatewayPDBSpec{Enabled: true}
-	pdb := sshpiperPDB(gw, gwResName)
+	pdb := proxyPDB(gw, gwResName)
 	setControllerOwner(gw, pdb)
 	if pdb.Spec.MinAvailable == nil || pdb.Spec.MinAvailable.IntVal != 1 {
 		t.Fatalf("default PDB MinAvailable = %v, want 1", pdb.Spec.MinAvailable)
@@ -626,7 +626,7 @@ func TestP0_HAAndSchedulingBuilders(t *testing.T) {
 		t.Fatal("pdbMatches() = false for identical PDB")
 	}
 	gw.Spec.PodDisruptionBudget.MaxUnavailable = new(intstr.FromInt32(1))
-	pdbMax := sshpiperPDB(gw, gwResName)
+	pdbMax := proxyPDB(gw, gwResName)
 	if pdbMatches(gw, pdb, pdbMax) {
 		t.Fatal("pdbMatches() missed MinAvailable -> MaxUnavailable change")
 	}
@@ -788,23 +788,21 @@ func TestP1_ControlPlaneMetricsAndCleanup(t *testing.T) {
 	}
 }
 
-func TestP1_PluginOrderFailToBanTuningAndProxyProtocol(t *testing.T) {
+func TestP1_ProxyArgsFailToBanTuningAndProxyProtocol(t *testing.T) {
 	gw := makeUnitGateway("plugins-gw")
 	gw.Spec.LogLevel = v1.SSHLogLevelDebug
 	gw.Spec.BannerText = "Authorized access only"
 	gw.Spec.LoginGraceTime = new(metav1.Duration{Duration: 30 * time.Second})
 	gw.Spec.Metrics = &v1.SSHGatewayMetricsSpec{
-		Enabled:                     true,
-		Port:                        9100,
-		CollectPipeCreateErrors:     true,
-		CollectUpstreamAuthFailures: true,
+		Enabled: true,
+		Port:    9100,
 	}
 	gw.Spec.FailToBan = &v1.SSHGatewayFailToBanSpec{
 		Enabled:     true,
 		MaxFailures: 3,
 		BanDuration: new(metav1.Duration{Duration: 15 * time.Minute}),
 		LogOnly:     true,
-		IgnoreIPs:   []string{testClientIP, "192.168.0.5/24", loopbackIPv4CIDR},
+		IgnoreIPs:   []string{testClientIP, "192.168.0.5/24"},
 	}
 	gw.Spec.ProxyProtocol = &v1.SSHGatewayProxyProtocolSpec{
 		Enabled:           true,
@@ -821,46 +819,28 @@ func TestP1_PluginOrderFailToBanTuningAndProxyProtocol(t *testing.T) {
 	}
 
 	gwResName := naming.SSHGatewayName(gw.Name)
-	deploy := sshpiperDeployment(gw, gwResName, testGatewayImage, vcfg, naming.SSHHostKeySecret(gwResName), testHostKeyHash)
+	deploy := proxyDeployment(gw, gwResName, testGatewayImage, vcfg, naming.SSHHostKeySecret(gwResName), testHostKeyHash)
 	c := deploy.Spec.Template.Spec.Containers[0]
 	args := c.Args
 
-	if slices.Contains(args, testLegacyYAMLPluginPath) {
-		t.Fatalf("args must not include legacy yaml plugin %q: %v", testLegacyYAMLPluginPath, args)
+	if len(args) == 0 || args[0] != testSubcmdProxy {
+		t.Fatalf("proxy args must start with 'proxy': %v", args)
 	}
-	luaIdx := slices.Index(args, sshpiperLuaPluginPath)
-	metricsIdx := slices.Index(args, sshpiperMetricsPluginPath)
-	ftbIdx := slices.Index(args, sshpiperFailToBanPluginPath)
-	if luaIdx < 0 || metricsIdx < 0 || ftbIdx < 0 || luaIdx >= metricsIdx || metricsIdx >= ftbIdx {
-		t.Fatalf("plugin order invalid (lua=%d metrics=%d ftb=%d): %v", luaIdx, metricsIdx, ftbIdx, args)
-	}
-	if !slices.Contains(args, testFlagScript) || !slices.Contains(args, testRouterScriptPath) {
-		t.Fatalf("args missing lua router script %q: %v", testRouterScriptPath, args)
-	}
-	if len(c.Env) != 1 || c.Env[0].Name != testEnvHostIP ||
-		c.Env[0].ValueFrom == nil || c.Env[0].ValueFrom.FieldRef == nil ||
-		c.Env[0].ValueFrom.FieldRef.FieldPath != testFieldPathHostIP {
-		t.Fatalf("HOST_IP downward API env = %+v", c.Env)
-	}
-
-	var ignoreVals []string
-	for i := range len(args) - 1 {
-		if args[i] == ignoreIPFlag {
-			ignoreVals = append(ignoreVals, args[i+1])
-		}
-	}
-	wantIgnores := []string{loopbackIPv4CIDR, loopbackIPv6CIDR, "$(HOST_IP)", testClientIP, "192.168.0.0/24"}
-	if !slices.Equal(ignoreVals, wantIgnores) {
-		t.Fatalf("failtoban --ignore-ip = %v, want %v", ignoreVals, wantIgnores)
+	if len(c.Env) != 0 {
+		t.Fatalf("native proxy deployment should have no Env vars, got %+v", c.Env)
 	}
 	for _, want := range []string{
 		testFlagLogLevel, "debug",
 		testFlagBannerText, "Authorized access only",
 		testFlagLoginGrace, "30s",
-		testFlagAllowedProxy, "10.10.0.0/16", "10.0.0.5",
-		"--proxy-read-header-timeout", "5s",
-		"--collect-pipe-create-errors", "--collect-upstream-auth-failures",
-		"--max-failures", "3", "--ban-duration", "15m0s", "--log-only",
+		testFlagMetricsAddr, ":9100",
+		testFlagProxyAllowed, "10.10.0.0/16,10.0.0.5",
+		"--proxy-protocol-timeout", "5s",
+		testFlagFailToBan,
+		"--failtoban-max-failures", "3",
+		"--failtoban-ban-duration", "15m0s",
+		"--failtoban-log-only",
+		"--failtoban-ignore-cidrs", testClientIP + ",192.168.0.0/24",
 	} {
 		if !slices.Contains(args, want) {
 			t.Fatalf("args missing %q: %v", want, args)
@@ -870,6 +850,14 @@ func TestP1_PluginOrderFailToBanTuningAndProxyProtocol(t *testing.T) {
 		deploy.Spec.Template.Annotations[testAnnPromPort] != "9100" ||
 		deploy.Spec.Template.Annotations[testAnnPromPath] != "/custom-metrics" {
 		t.Fatalf("pod annotations = %v", deploy.Spec.Template.Annotations)
+	}
+
+	// Probe port shifts cleanly if listener or metrics port collides with defaultProbePort.
+	gwCollide := makeUnitGateway("probe-collide")
+	gwCollide.Spec.Listeners[0].Port = defaultProbePort
+	gwCollide.Spec.Metrics = &v1.SSHGatewayMetricsSpec{Enabled: true, Port: defaultProbePort + 1}
+	if got := proxyProbePort(gwCollide, defaultProbePort); got != defaultProbePort+2 {
+		t.Fatalf("proxyProbePort(collision) = %d, want %d", got, defaultProbePort+2)
 	}
 
 	// Runtime validation rejections.
@@ -951,7 +939,7 @@ func TestP1_ServiceExtensionsAndNetworkPolicy(t *testing.T) {
 		}},
 	}
 
-	svc := sshpiperService(gw, naming.SSHGatewayName(gw.Name), 2222, []string{testCIDR10})
+	svc := proxyService(gw, naming.SSHGatewayName(gw.Name), 2222, []string{testCIDR10})
 	if svc.Spec.Ports[0].NodePort != 30222 ||
 		svc.Spec.LoadBalancerClass == nil || *svc.Spec.LoadBalancerClass != testCustomLBClass ||
 		svc.Spec.LoadBalancerIP != testCustomLBIP ||
@@ -960,7 +948,7 @@ func TestP1_ServiceExtensionsAndNetworkPolicy(t *testing.T) {
 		t.Fatalf("extended Service spec = %+v", svc.Spec)
 	}
 
-	mSvc := sshpiperMetricsService(gw, naming.SSHGatewayMetricsServiceName(gw.Name))
+	mSvc := proxyMetricsService(gw, naming.SSHGatewayMetricsServiceName(gw.Name))
 	if mSvc.Spec.Type != corev1.ServiceTypeClusterIP ||
 		mSvc.Spec.Ports[0].Port != 9101 ||
 		mSvc.Labels[naming.LabelComponent] != naming.ComponentSSHGatewayMetrics {
@@ -976,13 +964,16 @@ func assertGatewayNetworkPolicyRules(t *testing.T, gw *v1.SSHGateway) {
 	// DNS egress allows ports 53 & 5353 (UDP/TCP) with empty To (CoreDNS & NodeLocal DNSCache);
 	// default backend egress is scoped to planned namespaces with empty Ports (post-DNAT targetPort compatibility).
 	sameListener := v1.SSHListener{Name: sshPortName, Port: 2222}
-	np := sshpiperNetworkPolicy(
+	np := proxyNetworkPolicy(
 		gw, naming.SSHGatewayName(gw.Name), sameListener,
 		[]string{testTenantNS, testTargetNS},
 	)
 	setControllerOwner(gw, np)
-	if len(np.Spec.Ingress) != 2 || np.Spec.Ingress[0].Ports[0].Port.IntVal != 2222 || np.Spec.Ingress[1].Ports[0].Port.IntVal != 9101 {
-		t.Fatalf("NetworkPolicy Ingress = %+v, want SSH + metrics rules", np.Spec.Ingress)
+	if len(np.Spec.Ingress) != 3 ||
+		np.Spec.Ingress[0].Ports[0].Port.IntVal != 2222 ||
+		np.Spec.Ingress[1].Ports[0].Port.IntVal != defaultProbePort ||
+		np.Spec.Ingress[2].Ports[0].Port.IntVal != 9101 {
+		t.Fatalf("NetworkPolicy Ingress = %+v, want SSH + probe + metrics rules", np.Spec.Ingress)
 	}
 	wantDNSPorts := []struct {
 		proto corev1.Protocol
@@ -1021,10 +1012,10 @@ func assertGatewayNetworkPolicyDefaultPeers(t *testing.T, gw *v1.SSHGateway) {
 	sameListener := v1.SSHListener{Name: sshPortName, Port: 2222}
 	gwDefaultNP := gw.DeepCopy()
 	gwDefaultNP.Spec.NetworkPolicy = &v1.SSHGatewayNetworkPolicySpec{Enabled: true}
-	npDefault := sshpiperNetworkPolicy(gwDefaultNP, naming.SSHGatewayName(gwDefaultNP.Name), sameListener, nil)
-	if len(npDefault.Spec.Ingress) != 2 ||
-		len(npDefault.Spec.Ingress[1].From) != 1 ||
-		npDefault.Spec.Ingress[1].From[0].NamespaceSelector.MatchLabels[labelNamespaceMetadataName] != configNamespace {
+	npDefault := proxyNetworkPolicy(gwDefaultNP, naming.SSHGatewayName(gwDefaultNP.Name), sameListener, nil)
+	if len(npDefault.Spec.Ingress) != 3 ||
+		len(npDefault.Spec.Ingress[2].From) != 1 ||
+		npDefault.Spec.Ingress[2].From[0].NamespaceSelector.MatchLabels[labelNamespaceMetadataName] != configNamespace {
 		t.Fatalf("default metrics ingress peers = %+v, want namespace=%s", npDefault.Spec.Ingress, configNamespace)
 	}
 	if len(npDefault.Spec.Egress) != 1 ||
@@ -1049,7 +1040,7 @@ func TestP2_ExpiresAtDeterministicClockAndAutoUnblock(t *testing.T) {
 			ParentRefs: []v1.ParentReference{{Name: gw.Name}},
 			ExpiresAt:  new(metav1.NewTime(expAt)),
 			Rules: []v1.SSHRouteRule{{
-				Matches:        []v1.SSHRouteMatch{{Username: "contested"}},
+				Matches:        []v1.SSHRouteMatch{{Username: testUserContested}},
 				AuthorizedKeys: []string{pub},
 				BackendRefs:    []v1.SSHBackendRef{{Name: testBackendSvc, Username: testBackendUser}},
 			}},
@@ -1063,7 +1054,7 @@ func TestP2_ExpiresAtDeterministicClockAndAutoUnblock(t *testing.T) {
 		Spec: v1.SSHRouteSpec{
 			ParentRefs: []v1.ParentReference{{Name: gw.Name}},
 			Rules: []v1.SSHRouteRule{{
-				Matches:        []v1.SSHRouteMatch{{Username: "contested"}},
+				Matches:        []v1.SSHRouteMatch{{Username: testUserContested}},
 				AuthorizedKeys: []string{pub},
 				BackendRefs:    []v1.SSHBackendRef{{Name: testBackendSvc, Username: testBackendUser}},
 			}},
@@ -1149,11 +1140,11 @@ func TestP2_ConfigTooLargeGatewayRejection(t *testing.T) {
 		keyBlock.WriteByte('\n')
 	}
 
-	// Build 36 individually valid 256-key rules (~26.4 KiB each in routes-00.dat)
+	// Build 48 individually valid 256-key rules (~17.6 KiB each in Base64 routes-00.dat)
 	// whose usernames all hash to shard 0 mod MaxConfigShards so shard 0 exceeds
-	// DefaultMaxShardBytes (~950 KiB > 768 KiB) even at MaxConfigShards.
+	// DefaultMaxShardBytes (~845 KiB > 768 KiB) even at MaxConfigShards.
 	const (
-		routeCount    = 3
+		routeCount    = 4
 		rulesPerRoute = 12
 		totalRules    = routeCount * rulesPerRoute
 	)
@@ -1165,10 +1156,17 @@ func TestP2_ConfigTooLargeGatewayRejection(t *testing.T) {
 		}
 	}
 
+	gwHostPriv, gwHostPubStr := mustGenEd25519(t)
+	gwHostPub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(gwHostPubStr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	existingHostKeyFP := sshgateway.FingerprintSHA256(gwHostPub)
+
 	gw := makeUnitGateway(gwName)
 	gw.Status = v1.SSHGatewayStatus{
 		Addresses:          []string{testExtHostAddr},
-		HostKeyFingerprint: "SHA256:existing",
+		HostKeyFingerprint: existingHostKeyFP,
 		ConfigShards:       1,
 		Conditions: []metav1.Condition{
 			{Type: v1.SSHConditionAccepted, Status: metav1.ConditionTrue, Reason: v1.SSHReasonAccepted},
@@ -1177,9 +1175,17 @@ func TestP2_ConfigTooLargeGatewayRejection(t *testing.T) {
 		},
 	}
 
-	objs := make([]client.Object, 0, 5+routeCount)
+	objs := make([]client.Object, 0, 6+routeCount)
 	objs = append(objs,
 		gw,
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      naming.SSHHostKeySecret(naming.SSHGatewayName(gwName)),
+				Namespace: configNamespace,
+			},
+			Type: corev1.SecretTypeOpaque,
+			Data: map[string][]byte{sshgateway.SSHHostKeyKey: gwHostPriv},
+		},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS}},
 		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS}},
 		&corev1.Secret{
@@ -1242,7 +1248,8 @@ func TestP2_ConfigTooLargeGatewayRejection(t *testing.T) {
 		t.Fatalf("Ready = %+v, want preserved True", ready)
 	}
 	if !slices.Equal(got.Status.Addresses, []string{testExtHostAddr}) ||
-		got.Status.HostKeyFingerprint != "SHA256:existing" ||
+		got.Status.HostKeyFingerprint != existingHostKeyFP ||
+		got.Status.IdentityPublicKeyFingerprint == "" ||
 		got.Status.ConfigShards != 1 {
 		t.Fatalf("ConfigTooLarge cleared active serving status: %+v", got.Status)
 	}
@@ -1529,17 +1536,17 @@ func TestP2_ExtraHostKeyValidationAndAudit(t *testing.T) {
 		EmptyDirSizeLimit: new(resource.MustParse("512Mi")),
 	}
 	gwResName := naming.SSHGatewayName(gw.Name)
-	deployEmpty := sshpiperDeployment(
+	deployEmpty := proxyDeployment(
 		gw, gwResName, testGatewayImage,
 		validatedGatewayConfig{listener: gw.Spec.Listeners[0], extraHostKeyPub: pub, extraHostKeyDataKey: keyName},
 		naming.SSHHostKeySecret(gwResName), testHostKeyHash,
 	)
 	cEmpty := deployEmpty.Spec.Template.Spec.Containers[0]
 	for _, want := range []string{
-		testFlagServerKey, sshpiperServerKeyDir + "/ssh_host_*",
-		testFlagScreenRecDir, sshpiperRecordingsDir,
-		"--screen-recording-format", string(v1.SSHScreenRecordingFormatAsciicast),
-		testFlagUsernameAsRecordDir,
+		testFlagHostKeyDir, proxyHostKeyDir,
+		testFlagAuditDir, proxyRecordingsDir,
+		"--audit-format", string(v1.SSHScreenRecordingFormatAsciicast),
+		testFlagAuditSubdir,
 	} {
 		if !slices.Contains(cEmpty.Args, want) {
 			t.Fatalf("emptyDir audit args missing %q: %v", want, cEmpty.Args)
@@ -1549,14 +1556,14 @@ func TestP2_ExtraHostKeyValidationAndAudit(t *testing.T) {
 		t.Fatal("ReadOnlyRootFilesystem must remain true with audit enabled")
 	}
 
-	// Audit PVC mode with replicas=1 uses Recreate strategy and omits --username-as-recorddir when false.
+	// Audit PVC mode with replicas=1 uses Recreate strategy and omits --audit-username-subdir when false.
 	gw.Spec.Audit = &v1.SSHGatewayAuditSpec{
 		Enabled:                   true,
 		Format:                    v1.SSHScreenRecordingFormatTypescript,
 		UsernameAsSubdir:          new(false),
 		PersistentVolumeClaimName: testAuditPVCName,
 	}
-	deployPVC := sshpiperDeployment(
+	deployPVC := proxyDeployment(
 		gw, gwResName, testGatewayImage,
 		validatedGatewayConfig{listener: gw.Spec.Listeners[0], extraHostKeyPub: pub, extraHostKeyDataKey: keyName},
 		naming.SSHHostKeySecret(gwResName), testHostKeyHash,
@@ -1565,7 +1572,7 @@ func TestP2_ExtraHostKeyValidationAndAudit(t *testing.T) {
 		t.Fatalf("PVC audit replicas=1 strategy = %v, want Recreate", deployPVC.Spec.Strategy.Type)
 	}
 	cPVC := deployPVC.Spec.Template.Spec.Containers[0]
-	if slices.Contains(cPVC.Args, testFlagUsernameAsRecordDir) ||
+	if slices.Contains(cPVC.Args, testFlagAuditSubdir) ||
 		!slices.Contains(cPVC.Args, string(v1.SSHScreenRecordingFormatTypescript)) {
 		t.Fatalf("PVC audit args unexpected: %v", cPVC.Args)
 	}
@@ -1574,7 +1581,7 @@ func TestP2_ExtraHostKeyValidationAndAudit(t *testing.T) {
 	}
 	foundPVCVol := false
 	for _, vol := range deployPVC.Spec.Template.Spec.Volumes {
-		if vol.Name == sshpiperRecordingsVolume && vol.PersistentVolumeClaim != nil &&
+		if vol.Name == proxyRecordingsVolume && vol.PersistentVolumeClaim != nil &&
 			vol.PersistentVolumeClaim.ClaimName == testAuditPVCName {
 			foundPVCVol = true
 		}
@@ -1689,7 +1696,9 @@ func assertSecretCacheTransform(t *testing.T, priv []byte, pub string) {
 		t.Fatalf("identity Secret transform invalid: ann=%v fin=%v keys=%d", idSec.Annotations, idSec.Finalizers, len(idSec.Data))
 	}
 
-	// Secret outside gwNS: preserves authorizedKeysFrom public key and strips private keys.
+	// Secret outside gwNS: labeled authorizedKeysFrom preserves public keys and replaces
+	// private key material with a non-secret invalid sentinel so routes report
+	// InvalidAuthorizedKeys instead of AuthorizedKeysSourceNotFound.
 	authSecObj, err := secTransform(&corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "team-auth-secret",
@@ -1706,8 +1715,10 @@ func assertSecretCacheTransform(t *testing.T, priv []byte, pub string) {
 		t.Fatal(err)
 	}
 	authSec := authSecObj.(*corev1.Secret)
-	if len(authSec.Data) != 1 || string(authSec.Data["keys.pub"]) != pub {
-		t.Fatalf("authorizedKeys Secret Data = %v, want only keys.pub", authSec.Data)
+	if len(authSec.Data) != 2 ||
+		string(authSec.Data["keys.pub"]) != pub ||
+		string(authSec.Data["priv"]) != invalidCachedAuthKeysSentinel {
+		t.Fatalf("authorizedKeys Secret Data = %v, want keys.pub + invalid sentinel for priv", authSec.Data)
 	}
 }
 

@@ -404,9 +404,9 @@ func BenchmarkMarshalShardsCached_10000Routes(b *testing.B) {
 	for b.Loop() {
 		toggle = !toggle
 		if toggle {
-			res.plan.LuaRoutes[0].Backend = "sshd-0-a.ns-0.svc:22"
+			res.plan.Routes[0].Backend = "sshd-0-a.ns-0.svc:22"
 		} else {
-			res.plan.LuaRoutes[0].Backend = "sshd-0-b.ns-0.svc:22"
+			res.plan.Routes[0].Backend = "sshd-0-b.ns-0.svc:22"
 		}
 		if _, err := stateCache.MarshalShardsCached(gw.Name, res.plan, sshgateway.DefaultMaxShardBytes); err != nil {
 			b.Fatal(err)

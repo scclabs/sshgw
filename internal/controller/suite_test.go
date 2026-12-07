@@ -49,8 +49,8 @@ const configNamespace = "sshgw-system"
 const (
 	timeout  = 30 * time.Second
 	interval = 250 * time.Millisecond
-	// testGatewayImage is the sshpiper image the specs' gateways run.
-	testGatewayImage = "ghcr.io/tg123/sshpiperd:full-v1.6.3"
+	// testGatewayImage is the sshgw proxy image the specs' gateways run.
+	testGatewayImage = "ghcr.io/scclabs/sshgw:test"
 )
 
 var (

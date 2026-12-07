@@ -74,14 +74,14 @@ type SSHListenerProtocol string
 // SSHProtocol is the only protocol: SSH, with public-key authentication only.
 const SSHProtocol SSHListenerProtocol = "SSH"
 
-// SSHLogLevel controls the verbosity of sshpiperd logs.
+// SSHLogLevel controls the verbosity of sshgw proxy logs.
 // +kubebuilder:validation:Enum=debug;info;warn;error
 type SSHLogLevel string
 
 const (
-	// SSHLogLevelDebug enables verbose debug logging in sshpiperd.
+	// SSHLogLevelDebug enables verbose debug logging in the sshgw proxy.
 	SSHLogLevelDebug SSHLogLevel = "debug"
-	// SSHLogLevelInfo enables standard informational logging in sshpiperd.
+	// SSHLogLevelInfo enables standard informational logging in the sshgw proxy.
 	SSHLogLevelInfo SSHLogLevel = "info"
 	// SSHLogLevelWarn logs warnings and errors only.
 	SSHLogLevelWarn SSHLogLevel = "warn"
@@ -89,7 +89,7 @@ const (
 	SSHLogLevelError SSHLogLevel = "error"
 )
 
-// SSHScreenRecordingFormat selects the output format for sshpiperd session
+// SSHScreenRecordingFormat selects the output format for sshgw proxy session
 // screen recordings.
 // +kubebuilder:validation:Enum=asciicast;typescript
 type SSHScreenRecordingFormat string
@@ -174,30 +174,34 @@ type SSHGatewayPDBSpec struct {
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 }
 
-// SSHGatewayMetricsSpec configures the sshpiperd Prometheus metrics plugin.
+// SSHGatewayMetricsSpec configures the sshgw proxy Prometheus metrics endpoint.
 type SSHGatewayMetricsSpec struct {
-	// enabled runs the sshpiperd metrics plugin and exposes it via an internal
-	// ClusterIP Service.
+	// enabled enables the sshgw proxy Prometheus metrics endpoint and exposes
+	// it via an internal ClusterIP Service.
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
-	// port the sshpiperd metrics HTTP endpoint listens on. Defaults to 9000.
+	// port the sshgw proxy metrics HTTP endpoint listens on. Defaults to 9000.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
 	// +kubebuilder:default=9000
 	// +optional
 	Port int32 `json:"port,omitempty"`
-	// collectPipeCreateErrors records metrics when sshpiper fails to create a pipe.
+	// collectPipeCreateErrors is retained for API compatibility; the native
+	// sshgw proxy always exposes low-cardinality route and connection metrics
+	// when metrics are enabled.
 	// +optional
 	CollectPipeCreateErrors bool `json:"collectPipeCreateErrors,omitempty"`
-	// collectUpstreamAuthFailures records metrics when upstream authentication fails.
+	// collectUpstreamAuthFailures is retained for API compatibility; the native
+	// sshgw proxy always exposes low-cardinality upstream authentication
+	// failure metrics when metrics are enabled.
 	// +optional
 	CollectUpstreamAuthFailures bool `json:"collectUpstreamAuthFailures,omitempty"`
 }
 
-// SSHGatewayFailToBanSpec configures the sshpiperd failtoban plugin.
+// SSHGatewayFailToBanSpec configures built-in brute-force protection on the sshgw proxy.
 type SSHGatewayFailToBanSpec struct {
-	// enabled turns on the failtoban plugin to temporarily ban client IPs after
-	// repeated authentication failures.
+	// enabled turns on temporary client IP banning after repeated
+	// authentication failures.
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
 	// maxFailures is the number of failed authentication attempts before an IP is
@@ -215,18 +219,18 @@ type SSHGatewayFailToBanSpec struct {
 	// logOnly logs ban decisions without blocking connections when true.
 	// +optional
 	LogOnly bool `json:"logOnly,omitempty"`
-	// ignoreIPs lists client IPs or CIDRs exempt from banning. Loopback addresses
-	// and the node host IP are always ignored automatically.
+	// ignoreIPs lists client IPs or CIDRs exempt from banning. Loopback
+	// addresses are always ignored automatically.
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
 	IgnoreIPs []string `json:"ignoreIPs,omitempty"`
 }
 
 // SSHGatewayRateLimitSpec configures bounded-memory per-IP connection rate
-// limiting enforced in router.lua's sshpiper_on_new_connection callback to
-// mitigate external SSH port scanning and handshake floods.
+// limiting enforced by the sshgw proxy before authentication to mitigate
+// external SSH port scanning and handshake floods.
 type SSHGatewayRateLimitSpec struct {
-	// enabled turns on per-IP connection rate limiting in router.lua.
+	// enabled turns on per-IP connection rate limiting on the sshgw proxy.
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
 	// maxConnections is the maximum number of new connections permitted per
@@ -240,22 +244,21 @@ type SSHGatewayRateLimitSpec struct {
 	// +kubebuilder:default="1m"
 	// +optional
 	Window *metav1.Duration `json:"window,omitempty"`
-	// maxTrackedIPs caps the in-memory tracking table size in router.lua to
-	// prevent OOM under botnet random-IP floods. Defaults to 8192.
+	// maxTrackedIPs caps the in-memory tracking table size in the sshgw proxy
+	// to prevent OOM under botnet random-IP floods. Defaults to 8192.
 	// +kubebuilder:validation:Minimum=64
 	// +kubebuilder:validation:Maximum=65536
 	// +kubebuilder:default=8192
 	// +optional
 	MaxTrackedIPs int32 `json:"maxTrackedIPs,omitempty"`
 	// ignoreIPs lists client IPs or CIDRs exempt from rate limiting. Loopback
-	// addresses (127.0.0.1/32, ::1/128) and the node host IP are always ignored
-	// automatically so kubelet probes are never throttled.
+	// addresses (127.0.0.1/32, ::1/128) are always ignored automatically.
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
 	IgnoreIPs []string `json:"ignoreIPs,omitempty"`
 }
 
-// SSHGatewayProxyProtocolSpec configures PROXY protocol header parsing on sshpiperd.
+// SSHGatewayProxyProtocolSpec configures PROXY protocol header parsing on the sshgw proxy.
 // +kubebuilder:validation:XValidation:rule="!(has(self.enabled) && self.enabled) || (has(self.allowedAddresses) && size(self.allowedAddresses) > 0)",message="allowedAddresses must be non-empty when proxyProtocol is enabled"
 type SSHGatewayProxyProtocolSpec struct {
 	// enabled enables PROXY protocol v1/v2 parsing for connections arriving from
@@ -267,8 +270,8 @@ type SSHGatewayProxyProtocolSpec struct {
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
 	AllowedAddresses []string `json:"allowedAddresses,omitempty"`
-	// readHeaderTimeout bounds how long sshpiperd waits to read the PROXY header
-	// (must be > 0 and <= 30s when set).
+	// readHeaderTimeout bounds how long the sshgw proxy waits to read the PROXY
+	// header (must be > 0 and <= 30s when set).
 	// +optional
 	ReadHeaderTimeout *metav1.Duration `json:"readHeaderTimeout,omitempty"`
 }
@@ -299,10 +302,10 @@ type SSHGatewayNetworkPolicySpec struct {
 	EgressTo []networkingv1.NetworkPolicyPeer `json:"egressTo,omitempty"`
 }
 
-// SSHGatewayAuditSpec configures sshpiperd session screen recording.
+// SSHGatewayAuditSpec configures sshgw proxy session screen recording.
 // +kubebuilder:validation:XValidation:rule="!(has(self.enabled) && self.enabled) || ((has(self.persistentVolumeClaimName) && size(self.persistentVolumeClaimName) > 0) != (has(self.emptyDir) && self.emptyDir))",message="when audit is enabled, specify exactly one of persistentVolumeClaimName or emptyDir"
 type SSHGatewayAuditSpec struct {
-	// enabled turns on sshpiperd session screen recording when true.
+	// enabled turns on sshgw proxy session screen recording when true.
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
 	// format selects the recording file format (asciicast or typescript).
@@ -346,17 +349,17 @@ type SSHGatewaySpec struct {
 	// +kubebuilder:validation:MaxLength=253
 	// +optional
 	GatewayClassName string `json:"gatewayClassName,omitempty"`
-	// listeners of the gateway. sshpiper serves one port, so exactly one.
+	// listeners of the gateway. Currently exactly one SSH listener is supported.
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=1
 	Listeners []SSHListener `json:"listeners"`
-	// replicas is the number of sshpiper gateway pods to run. Defaults to 1.
+	// replicas is the number of sshgw proxy gateway pods to run. Defaults to 1.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=32
 	// +kubebuilder:default=1
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`
-	// resources sets compute resource requests and limits for the sshpiper container.
+	// resources sets compute resource requests and limits for the sshgw-proxy container.
 	// Defaults to lightweight requests/limits when omitted.
 	// +optional
 	Resources *corev1.ResourceRequirements `json:"resources,omitempty"`
@@ -398,7 +401,7 @@ type SSHGatewaySpec struct {
 	// +kubebuilder:default=300
 	// +optional
 	TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds,omitempty"`
-	// imagePullSecrets lists Secrets used to pull the sshpiper container image.
+	// imagePullSecrets lists Secrets used to pull the sshgw proxy container image.
 	// +kubebuilder:validation:MaxItems=16
 	// +optional
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
@@ -455,39 +458,38 @@ type SSHGatewaySpec struct {
 	// +optional
 	IPFamilies []corev1.IPFamily `json:"ipFamilies,omitempty"`
 
-	// metrics configures the sshpiperd Prometheus metrics plugin and its internal
-	// ClusterIP Service.
+	// metrics configures the sshgw proxy Prometheus metrics endpoint and its
+	// internal ClusterIP Service.
 	// +optional
 	Metrics *SSHGatewayMetricsSpec `json:"metrics,omitempty"`
-	// failToBan configures the sshpiperd failtoban brute-force protection plugin.
+	// failToBan configures built-in brute-force protection on the sshgw proxy.
 	// +optional
 	FailToBan *SSHGatewayFailToBanSpec `json:"failToBan,omitempty"`
 	// allowedCIDRs restricts incoming client source IPv4/IPv6 CIDRs at the
-	// gateway level, enforced fail-closed by router.lua in
-	// sshpiper_on_new_connection (works with LoadBalancer, NodePort, and
-	// ClusterIP + PROXY protocol). Empty allows all sources not matched by
-	// deniedCIDRs.
+	// gateway level, enforced fail-closed by the sshgw proxy before
+	// authentication (works with LoadBalancer, NodePort, and ClusterIP + PROXY
+	// protocol). Empty allows all sources not matched by deniedCIDRs.
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
 	AllowedCIDRs []string `json:"allowedCIDRs,omitempty"`
 	// deniedCIDRs blocks incoming client source IPv4/IPv6 CIDRs at the gateway
-	// level, enforced fail-closed by router.lua in sshpiper_on_new_connection
+	// level, enforced fail-closed by the sshgw proxy before authentication
 	// (takes precedence over allowedCIDRs).
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
 	DeniedCIDRs []string `json:"deniedCIDRs,omitempty"`
-	// rateLimit configures bounded-memory per-IP connection rate limiting in
-	// router.lua's sshpiper_on_new_connection callback.
+	// rateLimit configures bounded-memory per-IP connection rate limiting on
+	// the sshgw proxy.
 	// +optional
 	RateLimit *SSHGatewayRateLimitSpec `json:"rateLimit,omitempty"`
-	// bannerText sets the SSH pre-authentication banner sent by sshpiperd.
+	// bannerText sets the SSH pre-authentication banner sent by the sshgw proxy.
 	// +kubebuilder:validation:MaxLength=4096
 	// +optional
 	BannerText string `json:"bannerText,omitempty"`
 	// loginGraceTime bounds the SSH authentication handshake timeout (1s..10m).
 	// +optional
 	LoginGraceTime *metav1.Duration `json:"loginGraceTime,omitempty"`
-	// logLevel sets the sshpiperd log verbosity. Defaults to info.
+	// logLevel sets the sshgw proxy log verbosity. Defaults to info.
 	// +kubebuilder:default=info
 	// +optional
 	LogLevel SSHLogLevel `json:"logLevel,omitempty"`
@@ -506,7 +508,7 @@ type SSHGatewaySpec struct {
 	// +kubebuilder:validation:MaxLength=253
 	// +optional
 	ExtraHostKeySecretName string `json:"extraHostKeySecretName,omitempty"`
-	// audit configures sshpiperd session screen recording.
+	// audit configures sshgw proxy session screen recording.
 	// +optional
 	Audit *SSHGatewayAuditSpec `json:"audit,omitempty"`
 }
@@ -544,10 +546,10 @@ type SSHGatewayStatus struct {
 	// +optional
 	NextIdentityPublicKeyFingerprint string `json:"nextIdentityPublicKeyFingerprint,omitempty"`
 	// configShards is the number of ConfigMap shards holding the rendered
-	// sshpiperd routing configuration.
+	// sshgw proxy routing configuration.
 	// +optional
 	ConfigShards int32 `json:"configShards,omitempty"`
-	// configSizeBytes is the total byte size of the rendered sshpiperd routing
+	// configSizeBytes is the total byte size of the rendered sshgw proxy routing
 	// configuration across all shards.
 	// +optional
 	ConfigSizeBytes int64 `json:"configSizeBytes,omitempty"`
@@ -568,9 +570,9 @@ type SSHGatewayStatus struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.metadata.name) || size(self.metadata.name) == 0 || (size(self.metadata.name) <= 49 && self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'))",message="metadata.name must be a DNS label of at most 49 characters"
 
 // SSHGateway is an entry point for SSH into backend Services, modelled on
-// the Gateway API Gateway. The operator runs sshpiper for it; sshpiper routes
-// each connection by username to the SSHRoute that matches, and authenticates
-// the client with the route's authorized keys.
+// the Gateway API Gateway. The operator runs the native sshgw proxy for it;
+// the proxy routes each connection by username to the SSHRoute that matches,
+// and authenticates the client with the route's authorized keys.
 //
 // Gateways live in the gateway namespace. Routes attach from permitted
 // namespaces when the listener's allowedRoutes admits them.

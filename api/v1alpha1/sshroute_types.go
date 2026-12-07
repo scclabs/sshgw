@@ -133,14 +133,13 @@ type SSHRouteRule struct {
 	// +optional
 	AuthorizedKeysFrom []SSHAuthorizedKeysSource `json:"authorizedKeysFrom,omitempty"`
 	// allowedCIDRs restricts incoming client source IPv4/IPv6 CIDRs, enforced
-	// fail-closed by the sshpiperd Lua CIDR ACL plugin. Empty allows all
-	// sources not matched by deniedCIDRs.
+	// fail-closed by the sshgw proxy. Empty allows all sources not matched by
+	// deniedCIDRs.
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
 	AllowedCIDRs []string `json:"allowedCIDRs,omitempty"`
 	// deniedCIDRs blocks incoming client source IPv4/IPv6 CIDRs, enforced
-	// fail-closed by the sshpiperd Lua CIDR ACL plugin (takes precedence over
-	// allowedCIDRs).
+	// fail-closed by the sshgw proxy (takes precedence over allowedCIDRs).
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
 	DeniedCIDRs []string `json:"deniedCIDRs,omitempty"`

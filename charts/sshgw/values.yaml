@@ -128,9 +128,11 @@ gateway:
   ##
   namespace: ""
 
-  ## The sshpiper image that serves each SSHGateway.
+  ## The sshgw proxy image that serves each SSHGateway.
+  ## Empty defaults to the manager image (the same single binary provides both
+  ## the controller and the native proxy engine).
   ##
-  image: ghcr.io/tg123/sshpiperd:full-v1.6.3
+  image: ""
 
 ## Optional default SSHGatewayClass created by the chart.
 ## Disabled by default because CRDs live in templates/crd/ and a fresh Helm

@@ -43,8 +43,13 @@ const (
 	pemBeginMarker         = "BEGIN "
 	privateKeyPEMMarker    = "PRIVATE KEY"
 	maxCachedAuthKeysBytes = 256 * 1024
-	configMapDigestPrefix  = "sha256:"
-	configMapDigestLen     = len(configMapDigestPrefix) + 64
+	// invalidCachedAuthKeysSentinel replaces oversized or private-key values on
+	// explicitly labeled authorizedKeysFrom ConfigMaps/Secrets so routes report
+	// InvalidAuthorizedKeys rather than AuthorizedKeysSourceNotFound without
+	// caching private key material or oversized blobs in controller memory.
+	invalidCachedAuthKeysSentinel = "invalid-authorized-keys-exceeds-limit-or-private-key"
+	configMapDigestPrefix         = "sha256:"
+	configMapDigestLen            = len(configMapDigestPrefix) + 64
 )
 
 var (
@@ -340,7 +345,16 @@ func filterConfigMapKeys(data map[string]string, labeled bool) map[string]string
 	}
 	var keep map[string]string
 	for k, v := range data {
-		if shouldKeepAuthorizedKeysString(labeled, k, v) {
+		if len(v) > maxCachedAuthKeysBytes || hasPrivateKeyPEMString(v) {
+			if labeled {
+				if keep == nil {
+					keep = make(map[string]string, 2)
+				}
+				keep[k] = invalidCachedAuthKeysSentinel
+			}
+			continue
+		}
+		if labeled || k == sshgateway.DefaultAuthorizedKeysDataKey || hasSSHPublicKeyToken(v) {
 			if keep == nil {
 				keep = make(map[string]string, 2)
 			}
@@ -356,9 +370,23 @@ func filterSecretKeys(data map[string][]byte, isHostKey, labeled bool) map[strin
 	}
 	var keep map[string][]byte
 	for k, v := range data {
-		keepKey := (isHostKey && k == sshgateway.SSHHostKeyKey) ||
-			shouldKeepAuthorizedKeysBytes(labeled, k, v)
-		if keepKey {
+		if isHostKey && k == sshgateway.SSHHostKeyKey {
+			if keep == nil {
+				keep = make(map[string][]byte, 2)
+			}
+			keep[k] = v
+			continue
+		}
+		if len(v) > maxCachedAuthKeysBytes || hasPrivateKeyPEMBytes(v) {
+			if labeled {
+				if keep == nil {
+					keep = make(map[string][]byte, 2)
+				}
+				keep[k] = []byte(invalidCachedAuthKeysSentinel)
+			}
+			continue
+		}
+		if labeled || k == sshgateway.DefaultAuthorizedKeysDataKey || hasSSHPublicKeyTokenBytes(v) {
 			if keep == nil {
 				keep = make(map[string][]byte, 2)
 			}
@@ -374,26 +402,6 @@ func hasPrivateKeyPEMString(s string) bool {
 
 func hasPrivateKeyPEMBytes(b []byte) bool {
 	return bytes.Contains(b, pemBeginBytes) && bytes.Contains(b, privateKeyPEMBytes)
-}
-
-func shouldKeepAuthorizedKeysString(labeled bool, key, val string) bool {
-	if len(val) > maxCachedAuthKeysBytes || hasPrivateKeyPEMString(val) {
-		return false
-	}
-	if labeled {
-		return true
-	}
-	return key == sshgateway.DefaultAuthorizedKeysDataKey || hasSSHPublicKeyToken(val)
-}
-
-func shouldKeepAuthorizedKeysBytes(labeled bool, key string, val []byte) bool {
-	if len(val) > maxCachedAuthKeysBytes || hasPrivateKeyPEMBytes(val) {
-		return false
-	}
-	if labeled {
-		return true
-	}
-	return key == sshgateway.DefaultAuthorizedKeysDataKey || hasSSHPublicKeyTokenBytes(val)
 }
 
 func hasSSHPublicKeyToken(s string) bool {

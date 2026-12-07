@@ -73,8 +73,8 @@ func (e *invalidSecretKeyError) Error() string {
 }
 
 // SSHGatewayReconciler serves each SSHGateway in GatewayNamespace with its own
-// sshpiper Deployment. The configuration it writes is sshpiper's routing table,
-// one pipe per active rule of each attached SSHRoute.
+// native sshgw proxy Deployment. The configuration it writes is a sharded
+// routing table, one entry per active rule of each attached SSHRoute.
 type SSHGatewayReconciler struct {
 	client.Client
 	// APIReader performs live uncached reads (e.g. non-Opaque Secret collision
@@ -87,7 +87,7 @@ type SSHGatewayReconciler struct {
 	// WatchNamespace, when non-empty, enables single-namespace mode and disables
 	// cluster-scoped SSHGatewayClass and Namespace watches.
 	WatchNamespace string
-	// GatewayImage is the sshpiper image that serves the gateways.
+	// GatewayImage is the sshgw proxy image that serves the gateways.
 	GatewayImage string
 	// MaxConcurrentReconciles bounds parallel SSHGateway reconciles.
 	MaxConcurrentReconciles int
@@ -128,7 +128,7 @@ func (r *SSHGatewayReconciler) marshalShards(gwName string, plan sshgateway.Plan
 	if r.StateCache != nil {
 		return r.StateCache.MarshalShardsCached(gwName, plan, sshgateway.DefaultMaxShardBytes)
 	}
-	return sshgateway.MarshalLuaSharded(plan, sshgateway.DefaultMaxShardBytes)
+	return sshgateway.MarshalSharded(plan, sshgateway.DefaultMaxShardBytes)
 }
 
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgateways,verbs=get;list;watch
@@ -195,6 +195,11 @@ func (r *SSHGatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	gw := orig.DeepCopy()
 	requeueAfter, err := r.program(ctx, gw)
 	if err != nil {
+		if !equality.Semantic.DeepEqual(orig.Status, gw.Status) {
+			if patchErr := r.Status().Patch(ctx, gw, client.MergeFrom(orig)); patchErr == nil {
+				emitConditionTransitionEvents(r.Recorder, gw, orig.Status.Conditions, gw.Status.Conditions)
+			}
+		}
 		return ctrl.Result{}, err
 	}
 	if !equality.Semantic.DeepEqual(orig.Status, gw.Status) {
@@ -230,7 +235,7 @@ func (r *SSHGatewayReconciler) cleanupOwnedDataPlane(ctx context.Context, gw *v1
 	list := &corev1.ConfigMapList{}
 	if err := r.List(ctx, list,
 		client.InNamespace(gw.Namespace),
-		client.MatchingLabels(sshpiperLabels(gw)),
+		client.MatchingLabels(proxyLabels(gw)),
 	); err != nil {
 		return cleaned, err
 	}
@@ -272,7 +277,9 @@ func statusOwnedBySshgw(status v1.SSHGatewayStatus) bool {
 		return true
 	}
 	for _, cond := range status.Conditions {
-		if strings.HasPrefix(cond.Message, "sshpiper ") || strings.HasPrefix(cond.Message, "the SSHGateway ") {
+		if strings.HasPrefix(cond.Message, "sshgw proxy ") ||
+			strings.HasPrefix(cond.Message, "sshpiper ") ||
+			strings.HasPrefix(cond.Message, "the SSHGateway ") {
 			return true
 		}
 	}
@@ -297,33 +304,6 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1.SSHGateway) (
 		return 0, nil
 	}
 
-	planStart := time.Now()
-	planRes, err := planSSHGatewayWithCache(ctx, r.Client, r.GatewayNamespace, r.WatchNamespace, gw, now, r.StateCache)
-	if err != nil {
-		return 0, err
-	}
-	planDuration := time.Since(planStart)
-
-	plan := planRes.plan
-	plan.GatewayAllowedCIDRs = cfg.allowedCIDRs
-	plan.GatewayDeniedCIDRs = cfg.deniedCIDRs
-	plan.GatewayRateLimit = cfg.rateLimit
-
-	shards, err := r.marshalShards(gw.Name, plan)
-	if err != nil {
-		if errors.Is(err, sshgateway.ErrConfigTooLarge) {
-			// Preserve Accepted=True and current serving state (Ready, Addresses,
-			// fingerprints) while surfacing Programmed=False (ConfigTooLarge).
-			r.markProgrammedFailure(gw, v1.SSHReasonConfigTooLarge, err.Error())
-			return requeueDurationForExpiry(planRes.nextExpiry, now), nil
-		}
-		return 0, err
-	}
-	var totalConfigBytes int64
-	for _, s := range shards {
-		totalConfigBytes += int64(len(s.Data))
-	}
-
 	name := naming.SSHGatewayName(gw.Name)
 	hostKey, hostKeyPub, createdHostKey, err := r.ensureHostKey(ctx, gw, naming.SSHHostKeySecret(name))
 	if err != nil {
@@ -340,6 +320,8 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1.SSHGateway) (
 	}
 	hostKeyFP := sshgateway.FingerprintSHA256(hostKeyPub)
 
+	// Reconcile the platform identity Secret before route shard marshaling so
+	// ConfigTooLarge on a gateway can never block identity key creation or rotation.
 	idRes, err := ensureSSHIdentity(ctx, r.Client, r.APIReader, r.GatewayNamespace)
 	emitIdentitySecretEvent(r.Recorder, idRes)
 	if err != nil {
@@ -361,12 +343,46 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1.SSHGateway) (
 
 	extraHostKeyFP := sshgateway.FingerprintSHA256(cfg.extraHostKeyPub)
 	hostKeyHash := computeHostKeyHash(hostKeyFP, extraHostKeyFP)
+	idActiveFP := sshgateway.FingerprintSHA256(idRes.ActivePublicKey)
+	idNextFP := sshgateway.FingerprintSHA256(idRes.NextPublicKey)
+
+	planStart := time.Now()
+	planRes, err := planSSHGatewayWithCache(ctx, r.Client, r.GatewayNamespace, r.WatchNamespace, gw, now, r.StateCache)
+	if err != nil {
+		return 0, err
+	}
+	planDuration := time.Since(planStart)
+
+	plan := planRes.plan
+	plan.GatewayAllowedCIDRs = cfg.allowedCIDRs
+	plan.GatewayDeniedCIDRs = cfg.deniedCIDRs
+	plan.GatewayRateLimit = cfg.rateLimit
+
+	shards, err := r.marshalShards(gw.Name, plan)
+	if err != nil {
+		if errors.Is(err, sshgateway.ErrConfigTooLarge) {
+			// Preserve Accepted=True and current serving state (Ready, Addresses,
+			// ConfigShards) while keeping fingerprints current and surfacing Programmed=False.
+			gw.Status.HostKeyFingerprint = hostKeyFP
+			gw.Status.ExtraHostKeyFingerprint = extraHostKeyFP
+			gw.Status.IdentityPublicKeyFingerprint = idActiveFP
+			gw.Status.NextIdentityPublicKeyFingerprint = idNextFP
+			r.markProgrammedFailure(gw, v1.SSHReasonConfigTooLarge, err.Error())
+			return requeueDurationForExpiry(planRes.nextExpiry, now), nil
+		}
+		return 0, err
+	}
+	var totalConfigBytes int64
+	for _, s := range shards {
+		totalConfigBytes += int64(len(s.Data))
+	}
 
 	svc, deploy, err := r.reconcileGatewayResources(
 		ctx, gw, name, cfg, hostKey.Name, hostKeyHash, shards,
 		planRes.backendNamespaces,
 	)
 	if err != nil {
+		r.markProgrammedFailure(gw, v1.SSHReasonInvalid, fmt.Sprintf("failed to reconcile gateway resources: %v", err))
 		return 0, err
 	}
 
@@ -377,22 +393,22 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1.SSHGateway) (
 	}}
 	gw.Status.HostKeyFingerprint = hostKeyFP
 	gw.Status.ExtraHostKeyFingerprint = extraHostKeyFP
-	gw.Status.IdentityPublicKeyFingerprint = sshgateway.FingerprintSHA256(idRes.ActivePublicKey)
-	gw.Status.NextIdentityPublicKeyFingerprint = sshgateway.FingerprintSHA256(idRes.NextPublicKey)
+	gw.Status.IdentityPublicKeyFingerprint = idActiveFP
+	gw.Status.NextIdentityPublicKeyFingerprint = idNextFP
 	gw.Status.ConfigShards = int32(len(shards))
 	gw.Status.ConfigSizeBytes = totalConfigBytes
 
 	setSSHCondition(&gw.Status.Conditions, gen, v1.SSHConditionAccepted, metav1.ConditionTrue,
 		v1.SSHReasonAccepted, "the SSHGateway is served")
 	setSSHCondition(&gw.Status.Conditions, gen, v1.SSHConditionProgrammed, metav1.ConditionTrue,
-		v1.SSHReasonProgrammed, "sshpiper is configured with the routes")
+		v1.SSHReasonProgrammed, "sshgw proxy is configured with the routes")
 	ready := deploy.Status.AvailableReplicas > 0
 	if ready {
 		setSSHCondition(&gw.Status.Conditions, gen, v1.SSHConditionReady, metav1.ConditionTrue,
-			v1.SSHReasonReady, "sshpiper accepts connections")
+			v1.SSHReasonReady, "sshgw proxy accepts connections")
 	} else {
 		setSSHCondition(&gw.Status.Conditions, gen, v1.SSHConditionReady, metav1.ConditionFalse,
-			v1.SSHReasonNotReady, "sshpiper has no available replica")
+			v1.SSHReasonNotReady, "sshgw proxy has no available replica")
 	}
 
 	var unresolved, rejected int
@@ -409,7 +425,7 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1.SSHGateway) (
 		planRes.plan.AcceptedRoutes,
 		unresolved,
 		rejected,
-		len(planRes.plan.LuaRoutes),
+		len(planRes.plan.Routes),
 		len(shards),
 		totalConfigBytes,
 		ready,
@@ -417,8 +433,8 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1.SSHGateway) (
 
 	log.V(1).Info("Programmed SSHGateway",
 		"sshgateway", gw.Name,
-		"pipes", len(planRes.plan.LuaRoutes),
-		"routes", planRes.plan.AcceptedRoutes,
+		"routes", len(planRes.plan.Routes),
+		"acceptedRoutes", planRes.plan.AcceptedRoutes,
 		"shards", len(shards),
 	)
 	return requeueDurationForExpiry(planRes.nextExpiry, now), nil
@@ -433,7 +449,7 @@ func (r *SSHGatewayReconciler) reconcileGatewayResources(
 	shards []sshgateway.ConfigShard,
 	backendNamespaces []string,
 ) (*corev1.Service, *appsv1.Deployment, error) {
-	desiredSvc := sshpiperService(gw, name, cfg.listener.Port, cfg.sourceRanges)
+	desiredSvc := proxyService(gw, name, cfg.listener.Port, cfg.sourceRanges)
 	svc, err := r.reconcileService(ctx, gw, desiredSvc)
 	if err != nil {
 		return nil, nil, err
@@ -449,7 +465,7 @@ func (r *SSHGatewayReconciler) reconcileGatewayResources(
 		emitNormalEvent(r.Recorder, gw, "ConfigShardsChanged", eventActionReconcile,
 			fmt.Sprintf("Gateway config shards updated to %d", len(shards)))
 	}
-	desiredDeploy := sshpiperDeployment(gw, name, r.GatewayImage, cfg, hostKeySecret, hostKeyHash)
+	desiredDeploy := proxyDeployment(gw, name, r.GatewayImage, cfg, hostKeySecret, hostKeyHash)
 	deploy, err := r.reconcileDeployment(ctx, gw, desiredDeploy)
 	if err != nil {
 		return nil, nil, err
@@ -473,7 +489,7 @@ func (r *SSHGatewayReconciler) markProgrammedFailure(gw *v1.SSHGateway, reason, 
 		reason, message)
 	if meta.FindStatusCondition(gw.Status.Conditions, v1.SSHConditionReady) == nil {
 		setSSHCondition(&gw.Status.Conditions, gen, v1.SSHConditionReady, metav1.ConditionFalse,
-			v1.SSHReasonNotReady, "sshpiper has no available replica")
+			v1.SSHReasonNotReady, "sshgw proxy has no available replica")
 	}
 }
 
@@ -524,7 +540,7 @@ func (r *SSHGatewayReconciler) fetchGatewaySecret(
 	return existing, true, nil
 }
 
-// ensureHostKey returns the Secret holding the sshpiper host key and its parsed
+// ensureHostKey returns the Secret holding the gateway SSH host key and its parsed
 // public key, generating the key once on first creation. Existing Secrets are
 // never mutated in-place and existing host keys are never auto-regenerated.
 func (r *SSHGatewayReconciler) ensureHostKey(
@@ -590,7 +606,7 @@ func (r *SSHGatewayReconciler) createHostKeySecret(
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: key.Namespace,
 			Name:      key.Name,
-			Labels:    sshpiperLabels(gw),
+			Labels:    proxyLabels(gw),
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: map[string][]byte{sshgateway.SSHHostKeyKey: priv},
@@ -618,7 +634,7 @@ func (r *SSHGatewayReconciler) syncHostKeySecretMetadata(
 	key types.NamespacedName,
 	existing *corev1.Secret,
 ) (*corev1.Secret, error) {
-	requiredLabels := sshpiperLabels(gw)
+	requiredLabels := proxyLabels(gw)
 	needsOwner := !metav1.IsControlledBy(existing, gw)
 	needsLabels := false
 	for k, v := range requiredLabels {

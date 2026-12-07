@@ -127,8 +127,8 @@ func TestExternalNameServiceRejectedAsSSRFVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan := planRes.plan
-	if len(plan.Config.Pipes) != 0 {
-		t.Fatalf("expected 0 pipes for ExternalName Service, got %+v", plan.Config.Pipes)
+	if len(plan.Routes) != 0 {
+		t.Fatalf("expected 0 routes for ExternalName Service, got %+v", plan.Routes)
 	}
 	p, ok := plan.Problems[tenantNS+"/ssrf"]
 	if !ok || p.Reason != sshgateway.ReasonBackendNotFound {
@@ -193,13 +193,13 @@ func TestNormalizeExternalHostRejectsInjection(t *testing.T) {
 	}
 }
 
-func TestSSHPiperDeploymentSecurityHardening(t *testing.T) {
+func TestProxyDeploymentSecurityHardening(t *testing.T) {
 	gw := &v1.SSHGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: sshGatewayName, Namespace: configNamespace},
 		Spec:       v1.SSHGatewaySpec{BannerText: "Welcome $USER $(HOME)"},
 	}
 	gwName := naming.SSHGatewayName(sshGatewayName)
-	deploy := sshpiperDeployment(
+	deploy := proxyDeployment(
 		gw,
 		gwName,
 		sshgateway.DefaultGatewayImage,
@@ -208,7 +208,7 @@ func TestSSHPiperDeploymentSecurityHardening(t *testing.T) {
 		testHostKeyHash,
 	)
 	assertPodSecurityHardening(t, deploy)
-	assertSSHPiperHardenedArgs(t, deploy.Spec.Template.Spec.Containers[0])
+	assertProxyHardenedArgs(t, deploy.Spec.Template.Spec.Containers[0])
 	assertProjectedConfigShardVolume(t, deploy.Spec.Template.Spec)
 }
 
@@ -223,9 +223,9 @@ func assertPodSecurityHardening(t *testing.T, deploy *appsv1.Deployment) {
 	}
 	if podSpec.SecurityContext == nil ||
 		podSpec.SecurityContext.RunAsNonRoot == nil || !*podSpec.SecurityContext.RunAsNonRoot ||
-		podSpec.SecurityContext.RunAsUser == nil || *podSpec.SecurityContext.RunAsUser != sshpiperUID ||
-		podSpec.SecurityContext.RunAsGroup == nil || *podSpec.SecurityContext.RunAsGroup != sshpiperUID ||
-		podSpec.SecurityContext.FSGroup == nil || *podSpec.SecurityContext.FSGroup != sshpiperUID ||
+		podSpec.SecurityContext.RunAsUser == nil || *podSpec.SecurityContext.RunAsUser != proxyUID ||
+		podSpec.SecurityContext.RunAsGroup == nil || *podSpec.SecurityContext.RunAsGroup != proxyUID ||
+		podSpec.SecurityContext.FSGroup == nil || *podSpec.SecurityContext.FSGroup != proxyUID ||
 		podSpec.SecurityContext.SeccompProfile == nil ||
 		podSpec.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
 		t.Fatalf("PodSecurityContext not hardened: %+v", podSpec.SecurityContext)
@@ -236,32 +236,40 @@ func assertPodSecurityHardening(t *testing.T, deploy *appsv1.Deployment) {
 	}
 }
 
-func assertSSHPiperHardenedArgs(t *testing.T, c corev1.Container) {
+func assertProxyHardenedArgs(t *testing.T, c corev1.Container) {
 	t.Helper()
+	if c.Name != proxyContainerName {
+		t.Fatalf("container name = %q, want %q", c.Name, proxyContainerName)
+	}
+	if len(c.Env) != 0 {
+		t.Fatalf("container env must be empty, got %+v", c.Env)
+	}
 	if c.SecurityContext == nil ||
 		c.SecurityContext.AllowPrivilegeEscalation == nil || *c.SecurityContext.AllowPrivilegeEscalation ||
 		c.SecurityContext.ReadOnlyRootFilesystem == nil || !*c.SecurityContext.ReadOnlyRootFilesystem ||
 		c.SecurityContext.Capabilities == nil || !slices.Equal(c.SecurityContext.Capabilities.Drop, []corev1.Capability{"ALL"}) {
 		t.Fatalf("Container SecurityContext not hardened: %+v", c.SecurityContext)
 	}
-	for _, forbidden := range []string{"--enable-proxy-protocol", "--allow-bad-username", testLegacyYAMLPluginPath} {
-		if slices.Contains(c.Args, forbidden) {
-			t.Fatalf("sshpiper args must not contain %q: %v", forbidden, c.Args)
-		}
+	if c.ReadinessProbe == nil || c.ReadinessProbe.HTTPGet == nil || c.ReadinessProbe.HTTPGet.Path != "/readyz" {
+		t.Fatalf("ReadinessProbe must use HTTP GET /readyz: %+v", c.ReadinessProbe)
+	}
+	if c.LivenessProbe == nil || c.LivenessProbe.HTTPGet == nil || c.LivenessProbe.HTTPGet.Path != "/healthz" {
+		t.Fatalf("LivenessProbe must use HTTP GET /healthz: %+v", c.LivenessProbe)
+	}
+	if len(c.Args) == 0 || c.Args[0] != testSubcmdProxy {
+		t.Fatalf("proxy args must start with 'proxy': %v", c.Args)
 	}
 	for _, required := range []string{
-		"--disable-local-forwarding", "--disable-remote-forwarding",
+		"--listen-addr", ":2222",
+		"--probe-addr", ":18081",
+		"--config-dir", proxyConfigDir,
+		"--host-key-dir", proxyHostKeyDir,
+		"--identity-key", proxyIdentityDir + "/" + proxyIdentityFile,
 		testFlagBannerText, "Welcome $$USER $$(HOME)",
-		sshpiperLuaPluginPath, testFlagScript, testRouterScriptPath,
 	} {
 		if !slices.Contains(c.Args, required) {
-			t.Fatalf("sshpiper args missing %q: %v", required, c.Args)
+			t.Fatalf("proxy args missing %q: %v", required, c.Args)
 		}
-	}
-	luaIdx := slices.Index(c.Args, sshpiperLuaPluginPath)
-	if luaIdx < 0 || luaIdx+2 >= len(c.Args) ||
-		c.Args[luaIdx+1] != testFlagScript || c.Args[luaIdx+2] != testRouterScriptPath {
-		t.Fatalf("lua router plugin must be primary with --script %s: %v", testRouterScriptPath, c.Args)
 	}
 }
 
@@ -269,7 +277,7 @@ func assertProjectedConfigShardVolume(t *testing.T, podSpec corev1.PodSpec) {
 	t.Helper()
 	var cfgVol *corev1.Volume
 	for i := range podSpec.Volumes {
-		if podSpec.Volumes[i].Name == sshpiperConfigVolume {
+		if podSpec.Volumes[i].Name == proxyConfigVolume {
 			cfgVol = &podSpec.Volumes[i]
 			break
 		}
@@ -278,10 +286,9 @@ func assertProjectedConfigShardVolume(t *testing.T, podSpec corev1.PodSpec) {
 		t.Fatalf("config volume must pre-project %d shard slots: %+v", sshgateway.MaxConfigShards, cfgVol)
 	}
 	shard0Proj := cfgVol.Projected.Sources[0].ConfigMap
-	if shard0Proj == nil || shard0Proj.Optional != nil || len(shard0Proj.Items) != 2 ||
-		shard0Proj.Items[0].Path != sshgateway.RouterScriptFileName ||
-		shard0Proj.Items[1].Path != sshgateway.RouteShardFileName(0) {
-		t.Fatalf("shard 0 projection must require router.lua and routes-00.dat: %+v", shard0Proj)
+	if shard0Proj == nil || shard0Proj.Optional != nil || len(shard0Proj.Items) != 1 ||
+		shard0Proj.Items[0].Path != sshgateway.RouteShardFileName(0) {
+		t.Fatalf("shard 0 projection must require only routes-00.dat: %+v", shard0Proj)
 	}
 	for i := 1; i < sshgateway.MaxConfigShards; i++ {
 		cmProj := cfgVol.Projected.Sources[i].ConfigMap
@@ -484,7 +491,7 @@ func TestDeploymentMatchesDetectsTemplateAndContainerDrift(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: sshGatewayName, Namespace: configNamespace, UID: "gw-uid"},
 	}
 	gwName := naming.SSHGatewayName(sshGatewayName)
-	desired := sshpiperDeployment(
+	desired := proxyDeployment(
 		gw,
 		gwName,
 		sshgateway.DefaultGatewayImage,
@@ -518,15 +525,18 @@ func TestDeploymentMatchesDetectsTemplateAndContainerDrift(t *testing.T) {
 		{"HostNetwork", func(d *appsv1.Deployment) { d.Spec.Template.Spec.HostNetwork = true }},
 		{"RunAsNonRoot", func(d *appsv1.Deployment) { d.Spec.Template.Spec.SecurityContext.RunAsNonRoot = new(false) }},
 		{"Container Command", func(d *appsv1.Deployment) { d.Spec.Template.Spec.Containers[0].Command = []string{"/bin/sh"} }},
-		{"Container Args", func(d *appsv1.Deployment) { d.Spec.Template.Spec.Containers[0].Args = []string{"--port", "2222"} }},
+		{"Container Args", func(d *appsv1.Deployment) {
+			d.Spec.Template.Spec.Containers[0].Args = []string{testSubcmdProxy, "--listen-addr", ":2222"}
+		}},
 		{"Container Env", func(d *appsv1.Deployment) {
-			d.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "SSHPIPERD_PLUGINS", Value: "evil"}}
+			d.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "SSHGW_EXTRA", Value: "evil"}}
 		}},
 		{"Container EnvFrom", func(d *appsv1.Deployment) {
 			d.Spec.Template.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{
 				ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "evil"}},
 			}}
 		}},
+		{"ReadinessProbe", func(d *appsv1.Deployment) { d.Spec.Template.Spec.Containers[0].ReadinessProbe = nil }},
 	}
 	for _, tc := range tamperCases {
 		drifted := desired.DeepCopy()
@@ -537,7 +547,7 @@ func TestDeploymentMatchesDetectsTemplateAndContainerDrift(t *testing.T) {
 	}
 
 	// Gateway spec changes (port, resources) must invalidate AnnotationSpecHash.
-	desiredNewPort := sshpiperDeployment(
+	desiredNewPort := proxyDeployment(
 		gw, gwName, sshgateway.DefaultGatewayImage,
 		validatedGatewayConfig{listener: v1.SSHListener{Name: sshPortName, Port: 2200}},
 		naming.SSHHostKeySecret(gwName), testHostKeyHash,
@@ -550,7 +560,7 @@ func TestDeploymentMatchesDetectsTemplateAndContainerDrift(t *testing.T) {
 	gwRes.Spec.Resources = &corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")},
 	}
-	desiredNewRes := sshpiperDeployment(
+	desiredNewRes := proxyDeployment(
 		gwRes, gwName, sshgateway.DefaultGatewayImage,
 		validatedGatewayConfig{listener: v1.SSHListener{Name: sshPortName, Port: 2222}},
 		naming.SSHHostKeySecret(gwName), testHostKeyHash,

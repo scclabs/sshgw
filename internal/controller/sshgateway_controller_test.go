@@ -87,7 +87,7 @@ func gatewayCondition(name, typ string) *metav1.Condition {
 }
 
 var _ = Describe("SSH gateway controller", Ordered, func() {
-	It("serves the platform gateway with an sshpiper Deployment and a host key", func() {
+	It("serves the platform gateway with a native sshgw proxy Deployment and a host key", func() {
 		ensureSSHGateway()
 		name := naming.SSHGatewayName(sshGatewayName)
 
@@ -95,35 +95,44 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 		Eventually(func() error {
 			return k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, deploy)
 		}, timeout, interval).Should(Succeed())
-		args := deploy.Spec.Template.Spec.Containers[0].Args
-		// sshpiper forwards logins to backends only: no forwarding of any kind.
-		Expect(args).To(ContainElements(
-			"--disable-local-forwarding", "--disable-remote-forwarding",
-			sshpiperLuaPluginPath, testFlagScript, testRouterScriptPath,
+		c := deploy.Spec.Template.Spec.Containers[0]
+		Expect(c.Name).To(Equal(proxyContainerName))
+		Expect(c.Args).NotTo(BeEmpty())
+		Expect(c.Args[0]).To(Equal(testSubcmdProxy))
+		Expect(c.Args).To(ContainElements(
+			"--listen-addr", ":2222",
+			"--probe-addr", ":18081",
+			"--config-dir", proxyConfigDir,
+			"--host-key-dir", proxyHostKeyDir,
+			"--identity-key", proxyIdentityDir+"/"+proxyIdentityFile,
 		))
-		Expect(args).NotTo(ContainElement(testLegacyYAMLPluginPath))
+		Expect(c.Env).To(BeEmpty())
 		Expect(deploy.Spec.Template.Spec.EnableServiceLinks).To(HaveValue(BeFalse()))
 		Expect(deploy.Spec.Template.Spec.SecurityContext.RunAsNonRoot).To(HaveValue(BeTrue()))
-		Expect(deploy.Spec.Template.Spec.SecurityContext.RunAsGroup).To(HaveValue(Equal(sshpiperUID)))
+		Expect(deploy.Spec.Template.Spec.SecurityContext.RunAsGroup).To(HaveValue(Equal(proxyUID)))
 		Expect(deploy.Spec.Template.Annotations).To(HaveKey(naming.AnnotationHostKeyHash))
 		Expect(deploy.Spec.Template.Spec.TerminationGracePeriodSeconds).To(
 			HaveValue(Equal(defaultTerminationGracePeriodSeconds)),
 		)
 		Expect(deploy.Spec.Replicas).To(HaveValue(BeEquivalentTo(1)))
-		Expect(deploy.Spec.Template.Spec.Containers[0].ReadinessProbe).NotTo(BeNil())
-		Expect(deploy.Spec.Template.Spec.Containers[0].LivenessProbe).NotTo(BeNil())
-		Expect(deploy.Spec.Template.Spec.Containers[0].Resources.Requests).To(HaveKey(corev1.ResourceCPU))
+		Expect(c.ReadinessProbe).NotTo(BeNil())
+		Expect(c.ReadinessProbe.HTTPGet).NotTo(BeNil())
+		Expect(c.ReadinessProbe.HTTPGet.Path).To(Equal("/readyz"))
+		Expect(c.LivenessProbe).NotTo(BeNil())
+		Expect(c.LivenessProbe.HTTPGet).NotTo(BeNil())
+		Expect(c.LivenessProbe.HTTPGet.Path).To(Equal("/healthz"))
+		Expect(c.Resources.Requests).To(HaveKey(corev1.ResourceCPU))
 
 		Eventually(func() metav1.ConditionStatus {
 			sc := &v1.SSHGatewayClass{}
 			if err := k8sClient.Get(ctx, client.ObjectKey{Name: sshClassName}, sc); err != nil {
 				return ""
 			}
-			c := meta.FindStatusCondition(sc.Status.Conditions, v1.SSHConditionAccepted)
-			if c == nil {
+			cond := meta.FindStatusCondition(sc.Status.Conditions, v1.SSHConditionAccepted)
+			if cond == nil {
 				return ""
 			}
-			return c.Status
+			return cond.Status
 		}, timeout, interval).Should(Equal(metav1.ConditionTrue))
 
 		cm := &corev1.ConfigMap{}
@@ -131,13 +140,9 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 			return k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, cm)
 		}, timeout, interval).Should(Succeed())
 		shard0File := sshgateway.RouteShardFileName(0)
-		Expect(cm.Data).To(HaveKey(sshgateway.RouterScriptFileName))
 		Expect(cm.Data).To(HaveKey(shard0File))
-		Expect(cm.Data).NotTo(HaveKey(sshgateway.ConfigKey))
-		Expect(cm.Data[sshgateway.RouterScriptFileName]).To(ContainSubstring("sshpiper_on_next_auth_methods"))
-		Expect(cm.Data[sshgateway.RouterScriptFileName]).To(ContainSubstring("sshpiper_on_publickey"))
-		Expect(cm.Data[sshgateway.RouterScriptFileName]).NotTo(ContainSubstring("sshpiper_on_password"))
-		_, err := parseLuaRouteShard(cm.Data[shard0File])
+		Expect(cm.Data).To(HaveLen(1))
+		_, err := sshgateway.ParseShard([]byte(cm.Data[shard0File]), 0)
 		Expect(err).NotTo(HaveOccurred())
 
 		svc := &corev1.Service{}
@@ -205,7 +210,7 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 
 		deploy := &appsv1.Deployment{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: secondResName}, deploy)).To(Succeed())
-		Expect(deploy.Spec.Template.Spec.Containers[0].Args).To(ContainElements("--port", "2223"))
+		Expect(deploy.Spec.Template.Spec.Containers[0].Args).To(ContainElements("--listen-addr", ":2223"))
 
 		svc := &corev1.Service{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: secondResName}, svc)).To(Succeed())
@@ -215,7 +220,7 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 		cm := &corev1.ConfigMap{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: secondResName}, cm)).To(Succeed())
 		Expect(cm.Data).To(HaveKey(sshgateway.RouteShardFileName(0)))
-		Expect(cm.Data).To(HaveKey(sshgateway.RouterScriptFileName))
+		Expect(cm.Data).To(HaveLen(1))
 
 		sec := &corev1.Secret{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{
@@ -398,7 +403,7 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 		}, timeout, interval).Should(ContainElement(testExtHostPort))
 	})
 
-	It("reconciles custom spec.replicas and spec.resources onto the sshpiper Deployment", func() {
+	It("reconciles custom spec.replicas and spec.resources onto the gateway proxy Deployment", func() {
 		ensureSSHGateway()
 		name := naming.SSHGatewayName(sshGatewayName)
 		gw := &v1.SSHGateway{}

@@ -3,7 +3,6 @@ package sshgateway
 import (
 	"crypto/rand"
 	"crypto/rsa"
-	"encoding/base64"
 	"fmt"
 	"math/big"
 	"slices"
@@ -254,9 +253,9 @@ func TestParseAuthorizedKeysBlockAndSet(t *testing.T) {
 		if ks.Len() != 2 || !slices.Equal(ks.Keys(), want) {
 			t.Fatalf("ParseAuthorizedKeySet() = %v (len=%d), want %v", ks.Keys(), ks.Len(), want)
 		}
-		wantB64 := base64.StdEncoding.EncodeToString([]byte(k1 + "\n" + k2 + "\n"))
-		if ks.encoded != wantB64 {
-			t.Fatalf("AuthorizedKeySet.encoded = %q, want %q", ks.encoded, wantB64)
+		wantWire := []string{extractWireKeyB64(k1), extractWireKeyB64(k2)}
+		if !slices.Equal(ks.WireKeysB64(), wantWire) {
+			t.Fatalf("AuthorizedKeySet.WireKeysB64() = %v, want %v", ks.WireKeysB64(), wantWire)
 		}
 	})
 
@@ -293,35 +292,6 @@ func TestParseAuthorizedKeysBlockAndSet(t *testing.T) {
 				t.Fatalf("ParseAuthorizedKeysBlock() = (%v, %v), want error containing %q", got, err, tt.wantErr)
 			}
 		})
-	}
-}
-
-func TestKnownHostsData(t *testing.T) {
-	_, line, err := GenerateEd25519()
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub, err := ParsePublicKey(line)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	tests := []struct {
-		addr     string
-		wantHost string
-	}{
-		{addr: testBackend, wantHost: "app.demo.svc"},
-		{addr: "app.demo.svc:2222", wantHost: "[app.demo.svc]:2222"},
-	}
-	for _, tt := range tests {
-		raw, err := base64.StdEncoding.DecodeString(KnownHostsData(tt.addr, pub))
-		if err != nil {
-			t.Fatal(err)
-		}
-		want := tt.wantHost + " " + line + "\n"
-		if string(raw) != want {
-			t.Fatalf("KnownHostsData(%s) = %q, want %q", tt.addr, raw, want)
-		}
 	}
 }
 

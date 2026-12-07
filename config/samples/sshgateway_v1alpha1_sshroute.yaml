@@ -31,7 +31,7 @@ spec:
       #   - configMapRef:
       #       name: alice-keys
       #       key: authorized_keys
-      # Optional client source IP ACLs enforced by sshpiper Lua plugin
+      # Optional client source IP ACLs enforced by the sshgw proxy
       # (deniedCIDRs takes precedence over allowedCIDRs; requires preserved client IP):
       # allowedCIDRs:
       #   - 10.0.0.0/8

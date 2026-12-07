@@ -48,7 +48,7 @@ import (
 	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
 
-// sshPortName names the SSH port of sshd and of the sshpiper Service.
+// sshPortName names the SSH port of sshd and of the gateway Service.
 const sshPortName = "ssh"
 
 // sshPort is the port of the sshd behind a backend Service when the backend
@@ -58,44 +58,43 @@ const sshPort = 22
 // metricsPortName names the Prometheus metrics port exposed internally.
 const metricsPortName = "metrics"
 
-// sshpiper plugin binaries shipped in the "full" image (kept off PATH).
-const (
-	sshpiperLuaPluginPath       = "/sshpiperd/plugins/lua"
-	sshpiperMetricsPluginPath   = "/sshpiperd/plugins/metrics"
-	sshpiperFailToBanPluginPath = "/sshpiperd/plugins/failtoban"
-)
+// probePortName names the dedicated HTTP health/readiness probe port.
+const probePortName = "probe"
 
 const (
-	// sshpiperServerKeyDir is where the gateway's host keys are mounted.
-	sshpiperServerKeyDir = "/etc/sshpiper"
-	// sshpiperExtraHostKeyFile is the projected filename of an extra host key.
-	sshpiperExtraHostKeyFile = "ssh_host_extra_key"
-	sshHostECDSAKey          = "ssh_host_ecdsa_key"
-	sshHostRSAKey            = "ssh_host_rsa_key"
-	// sshpiperConfigDir is where the Lua router script and sharded route tables are mounted.
-	sshpiperConfigDir = "/etc/sshgateway/config"
-	// sshpiperIdentityDir is where the platform identity key is mounted. The
+	// proxyContainerName is the container name of the native sshgw proxy engine.
+	proxyContainerName = "sshgw-proxy"
+	// proxyHostKeyDir is where the gateway's host keys are mounted.
+	proxyHostKeyDir = "/etc/sshgw/hostkeys"
+	// proxyExtraHostKeyFile is the projected filename of an extra host key.
+	proxyExtraHostKeyFile = "ssh_host_extra_key"
+	sshHostECDSAKey       = "ssh_host_ecdsa_key"
+	sshHostRSAKey         = "ssh_host_rsa_key"
+	// proxyConfigDir is where sharded route tables ("routes-NN.dat") are mounted.
+	proxyConfigDir = "/etc/sshgw/config"
+	// proxyIdentityDir is where the platform identity key is mounted. The
 	// gateway logs in to backends with it.
-	sshpiperIdentityDir = "/etc/sshgateway/identity"
-	// sshpiperTmpDir is a small memory-backed scratch directory for read-only rootfs.
-	sshpiperTmpDir = "/tmp"
-	// sshpiperRecordingsDir is where optional audit screen recordings are stored.
-	sshpiperRecordingsDir = "/var/log/sshpiper/recordings"
-	// sshpiperUID runs sshpiper without root. The mounted files are
+	proxyIdentityDir = "/etc/sshgw/identity"
+	// proxyTmpDir is a small memory-backed scratch directory for read-only rootfs.
+	proxyTmpDir = "/tmp"
+	// proxyRecordingsDir is where optional audit screen recordings are stored.
+	proxyRecordingsDir = "/var/log/sshgw/recordings"
+	// proxyUID runs the sshgw proxy without root. The mounted files are
 	// group-readable through the fsGroup, so this user can read them.
-	sshpiperUID int64 = 65532
+	proxyUID int64 = 65532
 
-	sshpiperServerKeyVolume  = "server-key"
-	sshpiperConfigVolume     = "config"
-	sshpiperIdentityVolume   = "identity"
-	sshpiperTmpVolume        = "tmp"
-	sshpiperRecordingsVolume = "recordings"
+	proxyServerKeyVolume  = "server-key"
+	proxyConfigVolume     = "config"
+	proxyIdentityVolume   = "identity"
+	proxyTmpVolume        = "tmp"
+	proxyRecordingsVolume = "recordings"
 
-	// sshpiperIdentityFile is the file of the platform identity key in sshpiperIdentityDir.
-	sshpiperIdentityFile = sshgateway.SSHIdentityPrivateKeyKey
+	// proxyIdentityFile is the file of the platform identity key in proxyIdentityDir.
+	proxyIdentityFile = sshgateway.SSHIdentityPrivateKeyKey
 
 	defaultSSHListenerPort               int32 = 2222
 	defaultMetricsPort                   int32 = 9000
+	defaultProbePort                     int32 = 18081
 	defaultFailToBanMaxFailures          int32 = 5
 	defaultFailToBanDuration                   = 60 * time.Minute
 	defaultRateLimitMaxConnections       int32 = 20
@@ -114,20 +113,11 @@ const (
 	maxNodePort                          int32 = 32767
 	maxExplicitEgressNamespacePeers            = 64
 
-	ignoreIPFlag               = "--ignore-ip"
-	loopbackIPv4CIDR           = "127.0.0.1/32"
-	loopbackIPv6CIDR           = "::1/128"
 	labelNamespaceMetadataName = "kubernetes.io/metadata.name"
 	eventActionReconcile       = "Reconcile"
 )
 
-var (
-	sshpiperRouterLuaScript = sshgateway.RouterLuaScript(
-		sshpiperConfigDir,
-		sshpiperIdentityDir+"/"+sshpiperIdentityFile,
-	)
-	extraHostKeyDataKeys = [...]string{sshHostECDSAKey, sshHostRSAKey, sshgateway.SSHHostKeyKey}
-)
+var extraHostKeyDataKeys = [...]string{sshHostECDSAKey, sshHostRSAKey, sshgateway.SSHHostKeyKey}
 
 type validatedGatewayConfig struct {
 	listener            v1.SSHListener
@@ -461,12 +451,18 @@ func metricsPort(gw *v1.SSHGateway) int32 {
 	return defaultMetricsPort
 }
 
-func failToBanEnabled(gw *v1.SSHGateway) bool {
-	return gw.Spec.FailToBan != nil && gw.Spec.FailToBan.Enabled
+// proxyProbePort selects the dedicated HTTP /healthz & /readyz port, shifting
+// away from listenerPort and metricsPort so ports never collide.
+func proxyProbePort(gw *v1.SSHGateway, listenerPort int32) int32 {
+	p := defaultProbePort
+	for p == listenerPort || (metricsEnabled(gw) && p == metricsPort(gw)) {
+		p++
+	}
+	return p
 }
 
-func rateLimitEnabled(gw *v1.SSHGateway) bool {
-	return gw.Spec.RateLimit != nil && gw.Spec.RateLimit.Enabled
+func failToBanEnabled(gw *v1.SSHGateway) bool {
+	return gw.Spec.FailToBan != nil && gw.Spec.FailToBan.Enabled
 }
 
 func auditEnabled(gw *v1.SSHGateway) bool {
@@ -575,7 +571,7 @@ func (r *SSHGatewayReconciler) reconcileMetricsService(ctx context.Context, gw *
 			ObjectMeta: metav1.ObjectMeta{Namespace: gw.Namespace, Name: name},
 		})
 	}
-	desired := sshpiperMetricsService(gw, name)
+	desired := proxyMetricsService(gw, name)
 	_, err := r.reconcileService(ctx, gw, desired)
 	return err
 }
@@ -593,7 +589,7 @@ func (r *SSHGatewayReconciler) reconcileConfigShards(
 		if shard.Index == 0 {
 			continue
 		}
-		cm := sshpiperConfigShardMap(gw, shard)
+		cm := proxyConfigShardMap(gw, shard)
 		keep[cm.Name] = struct{}{}
 		if err := r.reconcileConfigMap(ctx, gw, cm); err != nil {
 			return err
@@ -603,7 +599,7 @@ func (r *SSHGatewayReconciler) reconcileConfigShards(
 		if shard.Index != 0 {
 			continue
 		}
-		cm := sshpiperConfigShardMap(gw, shard)
+		cm := proxyConfigShardMap(gw, shard)
 		keep[cm.Name] = struct{}{}
 		if err := r.reconcileConfigMap(ctx, gw, cm); err != nil {
 			return err
@@ -613,7 +609,7 @@ func (r *SSHGatewayReconciler) reconcileConfigShards(
 	list := &corev1.ConfigMapList{}
 	if err := r.List(ctx, list,
 		client.InNamespace(gw.Namespace),
-		client.MatchingLabels(sshpiperLabels(gw)),
+		client.MatchingLabels(proxyLabels(gw)),
 	); err != nil {
 		return err
 	}
@@ -711,7 +707,7 @@ func (r *SSHGatewayReconciler) reconcilePDB(ctx context.Context, gw *v1.SSHGatew
 	key := types.NamespacedName{Namespace: gw.Namespace, Name: name}
 	existing := &policyv1.PodDisruptionBudget{}
 	err := r.Get(ctx, key, existing)
-	desired := sshpiperPDB(gw, name)
+	desired := proxyPDB(gw, name)
 	if err == nil && pdbMatches(gw, existing, desired) {
 		return nil
 	}
@@ -739,7 +735,7 @@ func (r *SSHGatewayReconciler) reconcileNetworkPolicy(
 	key := types.NamespacedName{Namespace: gw.Namespace, Name: name}
 	existing := &networkingv1.NetworkPolicy{}
 	err := r.Get(ctx, key, existing)
-	desired := sshpiperNetworkPolicy(gw, name, listener, backendNamespaces)
+	desired := proxyNetworkPolicy(gw, name, listener, backendNamespaces)
 	if err == nil && networkPolicyMatches(gw, existing, desired) {
 		return nil
 	}
@@ -875,7 +871,9 @@ func containerSecurityInvariantsMatch(existing, desired *corev1.Container) bool 
 		len(existing.EnvFrom) == 0 &&
 		equality.Semantic.DeepEqual(existing.Env, desired.Env) &&
 		equality.Semantic.DeepEqual(existing.SecurityContext, desired.SecurityContext) &&
-		equality.Semantic.DeepEqual(existing.VolumeMounts, desired.VolumeMounts)
+		equality.Semantic.DeepEqual(existing.VolumeMounts, desired.VolumeMounts) &&
+		equality.Semantic.DeepEqual(existing.ReadinessProbe, desired.ReadinessProbe) &&
+		equality.Semantic.DeepEqual(existing.LivenessProbe, desired.LivenessProbe)
 }
 
 func pdbMatches(gw *v1.SSHGateway, existing, desired *policyv1.PodDisruptionBudget) bool {
@@ -894,16 +892,16 @@ func networkPolicyMatches(gw *v1.SSHGateway, existing, desired *networkingv1.Net
 		equality.Semantic.DeepEqual(existing.Spec, desired.Spec)
 }
 
-func sshpiperMeta(gw *v1.SSHGateway, name string) metav1.ObjectMeta {
+func proxyMeta(gw *v1.SSHGateway, name string) metav1.ObjectMeta {
 	return metav1.ObjectMeta{
 		Namespace: gw.Namespace,
 		Name:      name,
-		Labels:    sshpiperLabels(gw),
+		Labels:    proxyLabels(gw),
 	}
 }
 
-// sshpiperLabels select the sshpiper pods of gw.
-func sshpiperLabels(gw *v1.SSHGateway) map[string]string {
+// proxyLabels select the gateway proxy pods of gw.
+func proxyLabels(gw *v1.SSHGateway) map[string]string {
 	return map[string]string{
 		naming.LabelManagedBy:  naming.ManagedBy,
 		naming.LabelComponent:  naming.ComponentSSHGateway,
@@ -911,8 +909,8 @@ func sshpiperLabels(gw *v1.SSHGateway) map[string]string {
 	}
 }
 
-func sshpiperService(gw *v1.SSHGateway, name string, port int32, sourceRanges []string) *corev1.Service {
-	objMeta := sshpiperMeta(gw, name)
+func proxyService(gw *v1.SSHGateway, name string, port int32, sourceRanges []string) *corev1.Service {
+	objMeta := proxyMeta(gw, name)
 	if len(gw.Spec.ServiceAnnotations) > 0 {
 		ann := maps.Clone(gw.Spec.ServiceAnnotations)
 		delete(ann, naming.AnnotationManagedServiceAnnotations)
@@ -942,7 +940,7 @@ func sshpiperService(gw *v1.SSHGateway, name string, port int32, sourceRanges []
 	}
 	spec := corev1.ServiceSpec{
 		Type:     svcType,
-		Selector: sshpiperLabels(gw),
+		Selector: proxyLabels(gw),
 		Ports:    []corev1.ServicePort{svcPort},
 	}
 	if svcType == corev1.ServiceTypeLoadBalancer || svcType == corev1.ServiceTypeNodePort {
@@ -980,7 +978,7 @@ func sshpiperService(gw *v1.SSHGateway, name string, port int32, sourceRanges []
 	}
 }
 
-func sshpiperMetricsService(gw *v1.SSHGateway, name string) *corev1.Service {
+func proxyMetricsService(gw *v1.SSHGateway, name string) *corev1.Service {
 	mPort := metricsPort(gw)
 	objMeta := metav1.ObjectMeta{
 		Namespace: gw.Namespace,
@@ -993,7 +991,7 @@ func sshpiperMetricsService(gw *v1.SSHGateway, name string) *corev1.Service {
 	}
 	spec := corev1.ServiceSpec{
 		Type:     corev1.ServiceTypeClusterIP,
-		Selector: sshpiperLabels(gw),
+		Selector: proxyLabels(gw),
 		Ports: []corev1.ServicePort{{
 			Name:       metricsPortName,
 			Port:       mPort,
@@ -1011,19 +1009,16 @@ func sshpiperMetricsService(gw *v1.SSHGateway, name string) *corev1.Service {
 	}
 }
 
-// sshpiperConfigShardMap holds one shard of the sshpiper Lua routing table of gw.
-// Shard 0 also carries the pure-publickey router.lua plugin script.
-func sshpiperConfigShardMap(gw *v1.SSHGateway, shard sshgateway.ConfigShard) *corev1.ConfigMap {
-	lbls := sshpiperLabels(gw)
+// proxyConfigShardMap holds one compact TSV shard ("routes-NN.dat") of the
+// native sshgw proxy routing table.
+func proxyConfigShardMap(gw *v1.SSHGateway, shard sshgateway.ConfigShard) *corev1.ConfigMap {
+	lbls := proxyLabels(gw)
 	lbls[naming.LabelConfigShard] = strconv.Itoa(shard.Index)
 	fileName := shard.FileName
 	if fileName == "" {
 		fileName = sshgateway.RouteShardFileName(shard.Index)
 	}
 	data := map[string]string{fileName: string(shard.Data)}
-	if shard.Index == 0 {
-		data[sshgateway.RouterScriptFileName] = sshpiperRouterLuaScript
-	}
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: gw.Namespace,
@@ -1037,7 +1032,7 @@ func sshpiperConfigShardMap(gw *v1.SSHGateway, shard sshgateway.ConfigShard) *co
 	}
 }
 
-func sshpiperResources(gw *v1.SSHGateway) corev1.ResourceRequirements {
+func proxyResources(gw *v1.SSHGateway) corev1.ResourceRequirements {
 	if gw.Spec.Resources != nil {
 		return *gw.Spec.Resources.DeepCopy()
 	}
@@ -1053,7 +1048,7 @@ func sshpiperResources(gw *v1.SSHGateway) corev1.ResourceRequirements {
 	}
 }
 
-func sshpiperDeploymentStrategy(gw *v1.SSHGateway, replicas int32) appsv1.DeploymentStrategy {
+func proxyDeploymentStrategy(gw *v1.SSHGateway, replicas int32) appsv1.DeploymentStrategy {
 	if replicas > 1 {
 		return appsv1.DeploymentStrategy{
 			Type: appsv1.RollingUpdateDeploymentStrategyType,
@@ -1077,23 +1072,23 @@ func sshpiperDeploymentStrategy(gw *v1.SSHGateway, replicas int32) appsv1.Deploy
 	}
 }
 
-// sshpiperDeployment runs sshpiper with the pure-publickey Lua router plugin
-// first (chained with optional metrics and failtoban plugins). It runs
-// unprivileged, without forwarding, and has no API access: it reads only its
-// mounted files. Pre-projected optional shard slots keep the PodTemplate
-// invariant across shard count changes so scaling shards never restarts pods.
-func sshpiperDeployment(
+// proxyDeployment runs the native Go sshgw proxy engine ("proxy" subcommand)
+// unprivileged with a read-only rootfs, no port forwarding, no API access, and
+// dedicated HTTP /healthz and /readyz probes. Pre-projected optional shard slots
+// keep the PodTemplate invariant across shard count changes so scaling shards
+// never restarts pods.
+func proxyDeployment(
 	gw *v1.SSHGateway,
 	name, image string,
 	cfg validatedGatewayConfig,
 	hostKeySecret, hostKeyHash string,
 ) *appsv1.Deployment {
-	selectorLabels := sshpiperLabels(gw)
+	selectorLabels := proxyLabels(gw)
 	podLabels := make(map[string]string, len(selectorLabels)+len(gw.Spec.PodLabels))
 	maps.Copy(podLabels, gw.Spec.PodLabels)
 	maps.Copy(podLabels, selectorLabels)
 
-	podAnnotations := sshpiperPodAnnotations(gw, hostKeyHash)
+	podAnnotations := proxyPodAnnotations(gw, hostKeyHash)
 	replicas := gatewayReplicas(gw)
 	gracePeriod := defaultTerminationGracePeriodSeconds
 	if gw.Spec.TerminationGracePeriodSeconds != nil {
@@ -1101,8 +1096,11 @@ func sshpiperDeployment(
 	}
 
 	port := cfg.listener.Port
-	tcpAction := &corev1.TCPSocketAction{Port: intstr.FromInt32(port)}
-	ports := []corev1.ContainerPort{{Name: sshPortName, ContainerPort: port, Protocol: corev1.ProtocolTCP}}
+	pPort := proxyProbePort(gw, port)
+	ports := []corev1.ContainerPort{
+		{Name: sshPortName, ContainerPort: port, Protocol: corev1.ProtocolTCP},
+		{Name: probePortName, ContainerPort: pPort, Protocol: corev1.ProtocolTCP},
+	}
 	if metricsEnabled(gw) {
 		ports = append(ports, corev1.ContainerPort{
 			Name:          metricsPortName,
@@ -1111,28 +1109,15 @@ func sshpiperDeployment(
 		})
 	}
 
-	var env []corev1.EnvVar
-	if failToBanEnabled(gw) || rateLimitEnabled(gw) {
-		env = []corev1.EnvVar{{
-			Name: "HOST_IP",
-			ValueFrom: &corev1.EnvVarSource{
-				FieldRef: &corev1.ObjectFieldSelector{
-					APIVersion: "v1",
-					FieldPath:  "status.hostIP",
-				},
-			},
-		}}
-	}
-
 	var affinity *corev1.Affinity
 	if gw.Spec.Affinity != nil {
 		affinity = gw.Spec.Affinity.DeepCopy()
 	}
 
-	objMeta := sshpiperMeta(gw, name)
+	objMeta := proxyMeta(gw, name)
 	spec := appsv1.DeploymentSpec{
 		Replicas: new(replicas),
-		Strategy: sshpiperDeploymentStrategy(gw, replicas),
+		Strategy: proxyDeploymentStrategy(gw, replicas),
 		Selector: &metav1.LabelSelector{MatchLabels: selectorLabels},
 		Template: corev1.PodTemplateSpec{
 			ObjectMeta: metav1.ObjectMeta{
@@ -1151,44 +1136,53 @@ func sshpiperDeployment(
 				PriorityClassName:             gw.Spec.PriorityClassName,
 				SecurityContext: &corev1.PodSecurityContext{
 					RunAsNonRoot: new(true),
-					RunAsUser:    new(sshpiperUID),
-					RunAsGroup:   new(sshpiperUID),
-					FSGroup:      new(sshpiperUID),
+					RunAsUser:    new(proxyUID),
+					RunAsGroup:   new(proxyUID),
+					FSGroup:      new(proxyUID),
 					SeccompProfile: &corev1.SeccompProfile{
 						Type: corev1.SeccompProfileTypeRuntimeDefault,
 					},
 				},
 				Containers: []corev1.Container{{
-					Name:      "sshpiper",
+					Name:      proxyContainerName,
 					Image:     image,
-					Args:      sshpiperArgs(gw, cfg),
-					Env:       env,
+					Args:      proxyArgs(gw, cfg, gracePeriod, pPort),
 					Ports:     ports,
-					Resources: sshpiperResources(gw),
+					Resources: proxyResources(gw),
 					ReadinessProbe: &corev1.Probe{
-						ProbeHandler:        corev1.ProbeHandler{TCPSocket: tcpAction},
-						InitialDelaySeconds: 2,
+						ProbeHandler: corev1.ProbeHandler{
+							HTTPGet: &corev1.HTTPGetAction{
+								Path: "/readyz",
+								Port: intstr.FromInt32(pPort),
+							},
+						},
+						InitialDelaySeconds: 1,
 						TimeoutSeconds:      2,
 						PeriodSeconds:       5,
 						SuccessThreshold:    1,
 						FailureThreshold:    3,
 					},
 					LivenessProbe: &corev1.Probe{
-						ProbeHandler:        corev1.ProbeHandler{TCPSocket: tcpAction.DeepCopy()},
-						InitialDelaySeconds: 10,
+						ProbeHandler: corev1.ProbeHandler{
+							HTTPGet: &corev1.HTTPGetAction{
+								Path: "/healthz",
+								Port: intstr.FromInt32(pPort),
+							},
+						},
+						InitialDelaySeconds: 5,
 						TimeoutSeconds:      2,
 						PeriodSeconds:       15,
 						SuccessThreshold:    1,
 						FailureThreshold:    3,
 					},
-					VolumeMounts: sshpiperVolumeMounts(gw),
+					VolumeMounts: proxyVolumeMounts(gw),
 					SecurityContext: &corev1.SecurityContext{
 						AllowPrivilegeEscalation: new(false),
 						ReadOnlyRootFilesystem:   new(true),
 						Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
 					},
 				}},
-				Volumes: sshpiperVolumes(gw, hostKeySecret, cfg.extraHostKeyDataKey),
+				Volumes: proxyVolumes(gw, hostKeySecret, cfg.extraHostKeyDataKey),
 			},
 		},
 	}
@@ -1202,7 +1196,7 @@ func sshpiperDeployment(
 	}
 }
 
-func sshpiperPodAnnotations(gw *v1.SSHGateway, hostKeyHash string) map[string]string {
+func proxyPodAnnotations(gw *v1.SSHGateway, hostKeyHash string) map[string]string {
 	var out map[string]string
 	if metricsEnabled(gw) {
 		out = map[string]string{
@@ -1226,17 +1220,29 @@ func sshpiperPodAnnotations(gw *v1.SSHGateway, hostKeyHash string) map[string]st
 	return out
 }
 
-func sshpiperArgs(gw *v1.SSHGateway, cfg validatedGatewayConfig) []string {
-	serverKeyArg := sshpiperServerKeyDir + "/" + sshgateway.SSHHostKeyKey
-	if gw.Spec.ExtraHostKeySecretName != "" {
-		serverKeyArg = sshpiperServerKeyDir + "/ssh_host_*"
+func shutdownDrainSeconds(gracePeriod int64) int64 {
+	if gracePeriod > 15 {
+		return gracePeriod - 10
 	}
+	if gracePeriod > 1 {
+		return gracePeriod - 1
+	}
+	return 1
+}
+
+func proxyArgs(gw *v1.SSHGateway, cfg validatedGatewayConfig, gracePeriod int64, pPort int32) []string {
 	args := []string{
-		"--port", strconv.Itoa(int(cfg.listener.Port)),
-		"--server-key", serverKeyArg,
-		"--disable-local-forwarding",
-		"--disable-remote-forwarding",
+		"proxy",
+		"--listen-addr", ":" + strconv.Itoa(int(cfg.listener.Port)),
+		"--probe-addr", ":" + strconv.Itoa(int(pPort)),
+		"--config-dir", proxyConfigDir,
+		"--host-key-dir", proxyHostKeyDir,
+		"--identity-key", proxyIdentityDir + "/" + proxyIdentityFile,
 		"--log-level", gatewayLogLevel(gw),
+		"--shutdown-drain-timeout", strconv.FormatInt(shutdownDrainSeconds(gracePeriod), 10) + "s",
+	}
+	if metricsEnabled(gw) {
+		args = append(args, "--metrics-addr", ":"+strconv.Itoa(int(metricsPort(gw))))
 	}
 	if gw.Spec.LoginGraceTime != nil {
 		args = append(args, "--login-grace-time", gw.Spec.LoginGraceTime.Duration.String())
@@ -1246,43 +1252,22 @@ func sshpiperArgs(gw *v1.SSHGateway, cfg validatedGatewayConfig) []string {
 		args = append(args, "--banner-text", strings.ReplaceAll(gw.Spec.BannerText, "$", "$$"))
 	}
 	if gw.Spec.ProxyProtocol != nil && gw.Spec.ProxyProtocol.Enabled {
-		for _, addr := range cfg.proxyAllowedAddrs {
-			args = append(args, "--allowed-proxy-addresses", addr)
-		}
+		args = append(args, "--proxy-protocol-allowed", strings.Join(cfg.proxyAllowedAddrs, ","))
 		if gw.Spec.ProxyProtocol.ReadHeaderTimeout != nil {
-			args = append(args, "--proxy-read-header-timeout", gw.Spec.ProxyProtocol.ReadHeaderTimeout.Duration.String())
-		}
-	}
-	if auditEnabled(gw) {
-		args = append(args,
-			"--screen-recording-dir", sshpiperRecordingsDir,
-			"--screen-recording-format", auditFormat(gw),
-		)
-		if auditUsernameAsSubdir(gw) {
-			args = append(args, "--username-as-recorddir")
-		}
-	}
-	// Plugin 1: pure-publickey Lua router MUST be first so NextAuthMethods only
-	// offers publickey and enforces gateway/per-route CIDR ACLs and wire-key
-	// matching in memory across pre-projected shard files.
-	args = append(args,
-		sshpiperLuaPluginPath,
-		"--script", sshpiperConfigDir+"/"+sshgateway.RouterScriptFileName,
-	)
-	if metricsEnabled(gw) {
-		args = append(args,
-			"--", sshpiperMetricsPluginPath,
-			"--port", strconv.Itoa(int(metricsPort(gw))),
-		)
-		if gw.Spec.Metrics.CollectPipeCreateErrors {
-			args = append(args, "--collect-pipe-create-errors")
-		}
-		if gw.Spec.Metrics.CollectUpstreamAuthFailures {
-			args = append(args, "--collect-upstream-auth-failures")
+			args = append(args, "--proxy-protocol-timeout", gw.Spec.ProxyProtocol.ReadHeaderTimeout.Duration.String())
 		}
 	}
 	if failToBanEnabled(gw) {
 		args = appendFailToBanArgs(args, gw.Spec.FailToBan, cfg.failToBanIgnores)
+	}
+	if auditEnabled(gw) {
+		args = append(args,
+			"--audit-dir", proxyRecordingsDir,
+			"--audit-format", auditFormat(gw),
+		)
+		if auditUsernameAsSubdir(gw) {
+			args = append(args, "--audit-username-subdir")
+		}
 	}
 	return args
 }
@@ -1297,61 +1282,53 @@ func appendFailToBanArgs(args []string, ftb *v1.SSHGatewayFailToBanSpec, ignoreI
 		banDur = ftb.BanDuration.Duration
 	}
 	args = append(args,
-		"--", sshpiperFailToBanPluginPath,
-		"--max-failures", strconv.Itoa(int(maxFailures)),
-		"--ban-duration", banDur.String(),
+		"--failtoban-enabled",
+		"--failtoban-max-failures", strconv.Itoa(int(maxFailures)),
+		"--failtoban-ban-duration", banDur.String(),
 	)
 	if ftb.LogOnly {
-		args = append(args, "--log-only")
+		args = append(args, "--failtoban-log-only")
 	}
-	args = append(args,
-		ignoreIPFlag, loopbackIPv4CIDR,
-		ignoreIPFlag, loopbackIPv6CIDR,
-		ignoreIPFlag, "$(HOST_IP)",
-	)
-	for _, ip := range ignoreIPs {
-		if ip == loopbackIPv4CIDR || ip == "127.0.0.1" || ip == loopbackIPv6CIDR || ip == "::1" {
-			continue
-		}
-		args = append(args, ignoreIPFlag, ip)
+	if len(ignoreIPs) > 0 {
+		args = append(args, "--failtoban-ignore-cidrs", strings.Join(ignoreIPs, ","))
 	}
 	return args
 }
 
-func sshpiperVolumeMounts(gw *v1.SSHGateway) []corev1.VolumeMount {
+func proxyVolumeMounts(gw *v1.SSHGateway) []corev1.VolumeMount {
 	mounts := []corev1.VolumeMount{
-		{Name: sshpiperServerKeyVolume, MountPath: sshpiperServerKeyDir, ReadOnly: true},
-		{Name: sshpiperConfigVolume, MountPath: sshpiperConfigDir, ReadOnly: true},
-		{Name: sshpiperIdentityVolume, MountPath: sshpiperIdentityDir, ReadOnly: true},
-		{Name: sshpiperTmpVolume, MountPath: sshpiperTmpDir},
+		{Name: proxyServerKeyVolume, MountPath: proxyHostKeyDir, ReadOnly: true},
+		{Name: proxyConfigVolume, MountPath: proxyConfigDir, ReadOnly: true},
+		{Name: proxyIdentityVolume, MountPath: proxyIdentityDir, ReadOnly: true},
+		{Name: proxyTmpVolume, MountPath: proxyTmpDir},
 	}
 	if auditEnabled(gw) {
 		mounts = append(mounts, corev1.VolumeMount{
-			Name:      sshpiperRecordingsVolume,
-			MountPath: sshpiperRecordingsDir,
+			Name:      proxyRecordingsVolume,
+			MountPath: proxyRecordingsDir,
 		})
 	}
 	return mounts
 }
 
-func sshpiperVolumes(gw *v1.SSHGateway, hostKeySecret, extraHostKeyDataKey string) []corev1.Volume {
+func proxyVolumes(gw *v1.SSHGateway, hostKeySecret, extraHostKeyDataKey string) []corev1.Volume {
 	tmpLimit := resource.MustParse("16Mi")
 	vols := []corev1.Volume{
-		sshpiperHostKeyVolume(gw, hostKeySecret, extraHostKeyDataKey),
-		sshpiperConfigVolumeSpec(gw),
+		proxyHostKeyVolume(gw, hostKeySecret, extraHostKeyDataKey),
+		proxyConfigVolumeSpec(gw),
 		{
-			Name: sshpiperIdentityVolume,
+			Name: proxyIdentityVolume,
 			VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
 				SecretName:  naming.SSHIdentitySecretName,
 				DefaultMode: new(int32(0o440)),
 				Items: []corev1.KeyToPath{{
 					Key:  sshgateway.SSHIdentityPrivateKeyKey,
-					Path: sshpiperIdentityFile,
+					Path: proxyIdentityFile,
 				}},
 			}},
 		},
 		{
-			Name: sshpiperTmpVolume,
+			Name: proxyTmpVolume,
 			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
 				Medium:    corev1.StorageMediumMemory,
 				SizeLimit: &tmpLimit,
@@ -1359,15 +1336,15 @@ func sshpiperVolumes(gw *v1.SSHGateway, hostKeySecret, extraHostKeyDataKey strin
 		},
 	}
 	if auditEnabled(gw) {
-		vols = append(vols, sshpiperRecordingsVolumeSpec(gw))
+		vols = append(vols, proxyRecordingsVolumeSpec(gw))
 	}
 	return vols
 }
 
-func sshpiperHostKeyVolume(gw *v1.SSHGateway, hostKeySecret, extraHostKeyDataKey string) corev1.Volume {
+func proxyHostKeyVolume(gw *v1.SSHGateway, hostKeySecret, extraHostKeyDataKey string) corev1.Volume {
 	if gw.Spec.ExtraHostKeySecretName == "" {
 		return corev1.Volume{
-			Name: sshpiperServerKeyVolume,
+			Name: proxyServerKeyVolume,
 			VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
 				SecretName:  hostKeySecret,
 				DefaultMode: new(int32(0o440)),
@@ -1379,7 +1356,7 @@ func sshpiperHostKeyVolume(gw *v1.SSHGateway, hostKeySecret, extraHostKeyDataKey
 		extraKey = sshgateway.SSHHostKeyKey
 	}
 	return corev1.Volume{
-		Name: sshpiperServerKeyVolume,
+		Name: proxyServerKeyVolume,
 		VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
 			DefaultMode: new(int32(0o440)),
 			Sources: []corev1.VolumeProjection{
@@ -1397,7 +1374,7 @@ func sshpiperHostKeyVolume(gw *v1.SSHGateway, hostKeySecret, extraHostKeyDataKey
 						LocalObjectReference: corev1.LocalObjectReference{Name: gw.Spec.ExtraHostKeySecretName},
 						Items: []corev1.KeyToPath{{
 							Key:  extraKey,
-							Path: sshpiperExtraHostKeyFile,
+							Path: proxyExtraHostKeyFile,
 						}},
 					},
 				},
@@ -1406,10 +1383,10 @@ func sshpiperHostKeyVolume(gw *v1.SSHGateway, hostKeySecret, extraHostKeyDataKey
 	}
 }
 
-// sshpiperConfigVolumeSpec pre-projects shard 0 (required: router.lua,
-// routes-00.dat) plus optional shard slots 1..MaxConfigShards-1 (routes-NN.dat)
-// so scaling shard count up or down never mutates the Deployment pod template.
-func sshpiperConfigVolumeSpec(gw *v1.SSHGateway) corev1.Volume {
+// proxyConfigVolumeSpec pre-projects shard 0 (required: routes-00.dat) plus
+// optional shard slots 1..MaxConfigShards-1 (routes-NN.dat) so scaling shard
+// count up or down never mutates the Deployment pod template.
+func proxyConfigVolumeSpec(gw *v1.SSHGateway) corev1.Volume {
 	shard0File := sshgateway.RouteShardFileName(0)
 	sources := make([]corev1.VolumeProjection, 0, sshgateway.MaxConfigShards)
 	sources = append(sources, corev1.VolumeProjection{
@@ -1418,7 +1395,6 @@ func sshpiperConfigVolumeSpec(gw *v1.SSHGateway) corev1.Volume {
 				Name: naming.SSHGatewayConfigShardName(gw.Name, 0),
 			},
 			Items: []corev1.KeyToPath{
-				{Key: sshgateway.RouterScriptFileName, Path: sshgateway.RouterScriptFileName},
 				{Key: shard0File, Path: shard0File},
 			},
 		},
@@ -1439,7 +1415,7 @@ func sshpiperConfigVolumeSpec(gw *v1.SSHGateway) corev1.Volume {
 		})
 	}
 	return corev1.Volume{
-		Name: sshpiperConfigVolume,
+		Name: proxyConfigVolume,
 		VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
 			DefaultMode: new(int32(0o440)),
 			Sources:     sources,
@@ -1447,10 +1423,10 @@ func sshpiperConfigVolumeSpec(gw *v1.SSHGateway) corev1.Volume {
 	}
 }
 
-func sshpiperRecordingsVolumeSpec(gw *v1.SSHGateway) corev1.Volume {
+func proxyRecordingsVolumeSpec(gw *v1.SSHGateway) corev1.Volume {
 	if auditUsesPVC(gw) {
 		return corev1.Volume{
-			Name: sshpiperRecordingsVolume,
+			Name: proxyRecordingsVolume,
 			VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 				ClaimName: gw.Spec.Audit.PersistentVolumeClaimName,
 			}},
@@ -1461,16 +1437,16 @@ func sshpiperRecordingsVolumeSpec(gw *v1.SSHGateway) corev1.Volume {
 		limit = gw.Spec.Audit.EmptyDirSizeLimit.DeepCopy()
 	}
 	return corev1.Volume{
-		Name: sshpiperRecordingsVolume,
+		Name: proxyRecordingsVolume,
 		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
 			SizeLimit: &limit,
 		}},
 	}
 }
 
-func sshpiperPDB(gw *v1.SSHGateway, name string) *policyv1.PodDisruptionBudget {
+func proxyPDB(gw *v1.SSHGateway, name string) *policyv1.PodDisruptionBudget {
 	spec := policyv1.PodDisruptionBudgetSpec{
-		Selector: &metav1.LabelSelector{MatchLabels: sshpiperLabels(gw)},
+		Selector: &metav1.LabelSelector{MatchLabels: proxyLabels(gw)},
 	}
 	if pdb := gw.Spec.PodDisruptionBudget; pdb != nil && pdb.MinAvailable != nil {
 		spec.MinAvailable = new(*pdb.MinAvailable)
@@ -1479,7 +1455,7 @@ func sshpiperPDB(gw *v1.SSHGateway, name string) *policyv1.PodDisruptionBudget {
 	} else {
 		spec.MinAvailable = new(intstr.FromInt32(1))
 	}
-	objMeta := sshpiperMeta(gw, name)
+	objMeta := proxyMeta(gw, name)
 	stampSpecHash(&objMeta, struct {
 		Labels map[string]string
 		Spec   policyv1.PodDisruptionBudgetSpec
@@ -1490,20 +1466,30 @@ func sshpiperPDB(gw *v1.SSHGateway, name string) *policyv1.PodDisruptionBudget {
 	}
 }
 
-func sshpiperNetworkPolicy(
+func proxyNetworkPolicy(
 	gw *v1.SSHGateway,
 	name string,
 	listener v1.SSHListener,
 	backendNamespaces []string,
 ) *networkingv1.NetworkPolicy {
 	np := gw.Spec.NetworkPolicy
-	ingress := []networkingv1.NetworkPolicyIngressRule{{
-		From: cloneNetworkPolicyPeers(np.IngressFrom),
-		Ports: []networkingv1.NetworkPolicyPort{{
-			Protocol: new(corev1.ProtocolTCP),
-			Port:     new(intstr.FromInt32(listener.Port)),
-		}},
-	}}
+	pPort := proxyProbePort(gw, listener.Port)
+	ingress := []networkingv1.NetworkPolicyIngressRule{
+		{
+			From: cloneNetworkPolicyPeers(np.IngressFrom),
+			Ports: []networkingv1.NetworkPolicyPort{{
+				Protocol: new(corev1.ProtocolTCP),
+				Port:     new(intstr.FromInt32(listener.Port)),
+			}},
+		},
+		{
+			// Allow kubelet HTTP /healthz and /readyz checks on the dedicated probe port.
+			Ports: []networkingv1.NetworkPolicyPort{{
+				Protocol: new(corev1.ProtocolTCP),
+				Port:     new(intstr.FromInt32(pPort)),
+			}},
+		},
+	}
 	if metricsEnabled(gw) {
 		metricsFrom := cloneNetworkPolicyPeers(np.MetricsIngressFrom)
 		if len(metricsFrom) == 0 {
@@ -1543,9 +1529,9 @@ func sshpiperNetworkPolicy(
 		egress = append(egress, backendRule)
 	}
 
-	objMeta := sshpiperMeta(gw, name)
+	objMeta := proxyMeta(gw, name)
 	spec := networkingv1.NetworkPolicySpec{
-		PodSelector: metav1.LabelSelector{MatchLabels: sshpiperLabels(gw)},
+		PodSelector: metav1.LabelSelector{MatchLabels: proxyLabels(gw)},
 		PolicyTypes: []networkingv1.PolicyType{
 			networkingv1.PolicyTypeIngress,
 			networkingv1.PolicyTypeEgress,

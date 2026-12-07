@@ -111,11 +111,11 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 
 .PHONY: build
 build: manifests generate fmt vet ## Build manager binary.
-	go build -o bin/manager cmd/main.go
+	go build -o bin/manager ./cmd
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
-	go run ./cmd/main.go
+	go run ./cmd
 
 # If you wish to build the manager image targeting other platforms you can use the --platform flag.
 # (i.e. docker build --platform linux/arm64). However, you must enable docker buildKit for it.
@@ -153,7 +153,9 @@ build-installer: manifests generate kustomize ## Generate a consolidated YAML wi
 	@orig="$$(mktemp)"; \
 	cp config/manager/kustomization.yaml "$$orig"; \
 	trap 'mv -f "$$orig" config/manager/kustomization.yaml' EXIT; \
-	(cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}); \
+	(cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG} && \
+		"$(KUSTOMIZE)" edit add patch --kind Deployment --name controller-manager \
+			--patch '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--gateway-image=${IMG}"}]'); \
 	"$(KUSTOMIZE)" build config/default > dist/install.yaml
 
 ##@ Deployment
@@ -177,7 +179,9 @@ deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in
 	@orig="$$(mktemp)"; \
 	cp config/manager/kustomization.yaml "$$orig"; \
 	trap 'mv -f "$$orig" config/manager/kustomization.yaml' EXIT; \
-	(cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}); \
+	(cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG} && \
+		"$(KUSTOMIZE)" edit add patch --kind Deployment --name controller-manager \
+			--patch '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--gateway-image=${IMG}"}]'); \
 	"$(KUSTOMIZE)" build config/default | "$(KUBECTL)" $(KUBECTL_CONTEXT_ARG) apply -f -
 
 .PHONY: undeploy

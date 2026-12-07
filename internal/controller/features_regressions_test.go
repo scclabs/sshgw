@@ -22,7 +22,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"encoding/hex"
+	"encoding/base64"
 	"encoding/pem"
 	"fmt"
 	"math"
@@ -40,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -474,9 +475,9 @@ func TestReg_CrossTenantUsernameReservationSemantics(t *testing.T) {
 			acc := meta.FindStatusCondition(gotYounger.Status.Parents[0].Conditions, v1.SSHConditionAccepted)
 
 			if tc.wantReserved {
-				if planRes.plan.AcceptedRoutes != 0 || len(planRes.plan.Config.Pipes) != 0 {
-					t.Fatalf("plan accepted younger despite older reservation: accepted=%d pipes=%d",
-						planRes.plan.AcceptedRoutes, len(planRes.plan.Config.Pipes))
+				if planRes.plan.AcceptedRoutes != 0 || len(planRes.plan.Routes) != 0 {
+					t.Fatalf("plan accepted younger despite older reservation: accepted=%d routes=%d",
+						planRes.plan.AcceptedRoutes, len(planRes.plan.Routes))
 				}
 				if p := planRes.plan.Problems[otherTenantNS+"/younger"]; p.Reason != sshgateway.ReasonUsernameConflict {
 					t.Fatalf("plan problem for younger = %+v, want UsernameConflict", p)
@@ -485,9 +486,9 @@ func TestReg_CrossTenantUsernameReservationSemantics(t *testing.T) {
 					t.Fatalf("route reconciler younger Accepted = %+v, want False/UsernameConflict", acc)
 				}
 			} else {
-				if planRes.plan.AcceptedRoutes != 1 || len(planRes.plan.Config.Pipes) != 1 {
-					t.Fatalf("plan blocked younger when older should not reserve: accepted=%d pipes=%d problems=%+v",
-						planRes.plan.AcceptedRoutes, len(planRes.plan.Config.Pipes), planRes.plan.Problems)
+				if planRes.plan.AcceptedRoutes != 1 || len(planRes.plan.Routes) != 1 {
+					t.Fatalf("plan blocked younger when older should not reserve: accepted=%d routes=%d problems=%+v",
+						planRes.plan.AcceptedRoutes, len(planRes.plan.Routes), planRes.plan.Problems)
 				}
 				if acc == nil || acc.Status != metav1.ConditionTrue {
 					t.Fatalf("route reconciler younger Accepted = %+v, want True", acc)
@@ -792,19 +793,19 @@ func TestReg_CacheOptionsSingleNamespaceAndConfigMapHashMatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	shard0File := sshgateway.RouteShardFileName(0)
-	shard0Data, err := sshgateway.MarshalLuaShard(0, 1, nil, nil, []sshgateway.LuaRouteEntry{{
-		Usernames:      []string{testAliceUser},
-		Backend:        "sshd.tenant-a.svc:22",
-		BackendUser:    testBackendUser,
-		WireKeysHex:    []string{hex.EncodeToString(pubKey.Marshal())},
-		KnownHostsLine: "[sshd.tenant-a.svc]:22 " + pubLine,
-		AllowedCIDRs:   []string{testCIDR10},
+	shard0Data, err := sshgateway.MarshalShard(0, 1, sshgateway.ShardOptions{}, []sshgateway.RouteEntry{{
+		Usernames:    []string{testAliceUser},
+		Backend:      "sshd.tenant-a.svc:22",
+		BackendUser:  testBackendUser,
+		WireKeysB64:  []string{base64.StdEncoding.EncodeToString(pubKey.Marshal())},
+		HostKeyLine:  pubLine,
+		AllowedCIDRs: []string{testCIDR10},
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	gw := makeUnitGateway("hash-cm-gw")
-	desired := sshpiperConfigShardMap(gw, sshgateway.ConfigShard{
+	desired := proxyConfigShardMap(gw, sshgateway.ConfigShard{
 		Index:    0,
 		FileName: shard0File,
 		Data:     shard0Data,
@@ -817,21 +818,18 @@ func TestReg_CacheOptionsSingleNamespaceAndConfigMapHashMatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	cached := cachedObj.(*corev1.ConfigMap)
-	for _, key := range []string{sshgateway.RouterScriptFileName, shard0File} {
-		v := cached.Data[key]
-		if len(v) != configMapDigestLen || !strings.HasPrefix(v, configMapDigestPrefix) {
-			t.Fatalf("cached.Data[%q] = %q, want %d-char sha256 digest", key, v, configMapDigestLen)
-		}
+	if v := cached.Data[shard0File]; len(v) != configMapDigestLen || !strings.HasPrefix(v, configMapDigestPrefix) {
+		t.Fatalf("cached.Data[%q] = %q, want %d-char sha256 digest", shard0File, v, configMapDigestLen)
 	}
 	if !configMapMatches(gw, cached, desired) {
 		t.Fatal("configMapMatches() = false for hashed cached ConfigMap matching desired")
 	}
 
-	emptyShardData, err := sshgateway.MarshalLuaShard(0, 1, nil, nil, nil)
+	emptyShardData, err := sshgateway.MarshalShard(0, 1, sshgateway.ShardOptions{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	driftedShard := sshpiperConfigShardMap(gw, sshgateway.ConfigShard{
+	driftedShard := proxyConfigShardMap(gw, sshgateway.ConfigShard{
 		Index:    0,
 		FileName: shard0File,
 		Data:     emptyShardData,
@@ -979,8 +977,8 @@ func TestReg_SingleNamespaceRejectsCrossNamespaceRefsWithoutCacheErrors(t *testi
 	if err != nil {
 		t.Fatalf("planSSHGatewayWithCache(single-ns) error = %v", err)
 	}
-	if planRes.plan.AcceptedRoutes != 1 || len(planRes.plan.LuaRoutes) != 1 {
-		t.Fatalf("plan accepted=%d luaRoutes=%d, want 1", planRes.plan.AcceptedRoutes, len(planRes.plan.LuaRoutes))
+	if planRes.plan.AcceptedRoutes != 1 || len(planRes.plan.Routes) != 1 {
+		t.Fatalf("plan accepted=%d routes=%d, want 1", planRes.plan.AcceptedRoutes, len(planRes.plan.Routes))
 	}
 	if p := planRes.plan.Problems[testTenantNS+"/bad-backend"]; p.Reason != sshgateway.ReasonRefNotPermitted {
 		t.Fatalf("bad-backend problem = %+v, want RefNotPermitted", p)
@@ -1015,11 +1013,11 @@ func TestReg_ReconcileConfigMapRefusesForeignOwnership(t *testing.T) {
 	cl := newTestFakeClient(t, gw, unmanagedCM, otherOwnedCM)
 	r := &SSHGatewayReconciler{Client: cl, Scheme: cl.Scheme(), GatewayNamespace: configNamespace}
 
-	shard0Data, err := sshgateway.MarshalLuaShard(0, 2, nil, nil, nil)
+	shard0Data, err := sshgateway.MarshalShard(0, 2, sshgateway.ShardOptions{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	desired0 := sshpiperConfigShardMap(gw, sshgateway.ConfigShard{
+	desired0 := proxyConfigShardMap(gw, sshgateway.ConfigShard{
 		Index: 0, FileName: sshgateway.RouteShardFileName(0), Data: shard0Data,
 	})
 	if err := r.reconcileConfigMap(t.Context(), gw, desired0); err == nil {
@@ -1033,11 +1031,11 @@ func TestReg_ReconcileConfigMapRefusesForeignOwnership(t *testing.T) {
 		t.Fatalf("unmanaged ConfigMap was mutated: data=%v owners=%v", got0.Data, got0.OwnerReferences)
 	}
 
-	shard1Data, err := sshgateway.MarshalLuaShard(1, 2, nil, nil, nil)
+	shard1Data, err := sshgateway.MarshalShard(1, 2, sshgateway.ShardOptions{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	desired1 := sshpiperConfigShardMap(gw, sshgateway.ConfigShard{
+	desired1 := proxyConfigShardMap(gw, sshgateway.ConfigShard{
 		Index: 1, FileName: sshgateway.RouteShardFileName(1), Data: shard1Data,
 	})
 	if err := r.reconcileConfigMap(t.Context(), gw, desired1); err == nil {
@@ -1138,5 +1136,193 @@ func TestReg_ForeignNamespaceGatewayDoesNotEvictStateCache(t *testing.T) {
 	stateCache.mu.Unlock()
 	if !hasPlan {
 		t.Fatalf("foreign-namespace SSHGateway evicted serving gateway %q from GatewayStateCache", gwName)
+	}
+}
+
+func TestReg_TransitiveMultiHopUsernameConflictBFS(t *testing.T) {
+	const ns = testTenantNS
+	r1 := &v1.SSHRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "r1", Namespace: ns},
+		Spec: v1.SSHRouteSpec{
+			ParentRefs: []v1.ParentReference{{Name: sshGatewayName}},
+			Rules:      []v1.SSHRouteRule{{Matches: []v1.SSHRouteMatch{{Username: "u1"}}}},
+		},
+	}
+	r2 := &v1.SSHRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "r2", Namespace: ns},
+		Spec: v1.SSHRouteSpec{
+			ParentRefs: []v1.ParentReference{{Name: sshGatewayName}},
+			Rules: []v1.SSHRouteRule{{
+				Matches: []v1.SSHRouteMatch{{Username: "u1"}, {Username: "u2"}},
+			}},
+		},
+	}
+	r3 := &v1.SSHRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "r3", Namespace: ns},
+		Spec: v1.SSHRouteSpec{
+			ParentRefs: []v1.ParentReference{{Name: sshGatewayName}},
+			Rules:      []v1.SSHRouteRule{{Matches: []v1.SSHRouteMatch{{Username: "u2"}}}},
+		},
+	}
+	cl := newTestFakeClient(t, r1, r2, r3)
+
+	reqs := conflictingRoutes(t.Context(), cl, r1)
+	wantR2 := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "r2"}}
+	wantR3 := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "r3"}}
+	if !slices.Contains(reqs, wantR2) || !slices.Contains(reqs, wantR3) {
+		t.Fatalf("conflictingRoutes(r1) = %v, want both r2 and 2-hop transitive r3", reqs)
+	}
+}
+
+func TestReg_MultiRuleRefNotPermittedAndInvalidInlineHostKeyDoNotReserve(t *testing.T) {
+	priv, pub := mustGenEd25519(t)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	const otherNS = "other-ns"
+
+	cases := []struct {
+		name       string
+		olderRules []v1.SSHRouteRule
+	}{
+		{
+			name: "rule1_missing_backend_rule2_ref_not_permitted",
+			olderRules: []v1.SSHRouteRule{
+				{
+					Matches:        []v1.SSHRouteMatch{{Username: testUserContested}},
+					AuthorizedKeys: []string{pub},
+					BackendRefs:    []v1.SSHBackendRef{{Name: "missing-svc", Username: testBackendUser}},
+				},
+				{
+					Matches:        []v1.SSHRouteMatch{{Username: "other-u"}},
+					AuthorizedKeys: []string{pub},
+					BackendRefs:    []v1.SSHBackendRef{{Name: testBackendSvc, Namespace: new(otherNS), Username: testBackendUser}},
+				},
+			},
+		},
+		{
+			name: "invalid_inline_hostkey",
+			olderRules: []v1.SSHRouteRule{
+				{
+					Matches:        []v1.SSHRouteMatch{{Username: testUserContested}},
+					AuthorizedKeys: []string{pub},
+					BackendRefs:    []v1.SSHBackendRef{{Name: testBackendSvc, Username: testBackendUser, HostKey: "not-a-key"}},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := makeUnitGateway("reserve-gw")
+			older := &v1.SSHRoute{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "older", Namespace: testTenantNS,
+					CreationTimestamp: metav1.NewTime(now.Add(-time.Minute)),
+				},
+				Spec: v1.SSHRouteSpec{
+					ParentRefs: []v1.ParentReference{{Name: gw.Name}},
+					Rules:      tc.olderRules,
+				},
+			}
+			younger := &v1.SSHRoute{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "younger", Namespace: otherNS,
+					CreationTimestamp: metav1.NewTime(now),
+				},
+				Spec: v1.SSHRouteSpec{
+					ParentRefs: []v1.ParentReference{{Name: gw.Name}},
+					Rules: []v1.SSHRouteRule{{
+						Matches:        []v1.SSHRouteMatch{{Username: testUserContested}},
+						AuthorizedKeys: []string{pub},
+						BackendRefs:    []v1.SSHBackendRef{{Name: testBackendSvc, Username: testBackendUser}},
+					}},
+				},
+			}
+			cl := newTestFakeClient(t,
+				gw, older, younger,
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: otherNS}},
+				&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS}},
+				&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: otherNS}},
+				&corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: otherNS},
+					Type:       corev1.SecretTypeOpaque,
+					Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+				},
+			)
+
+			planRes, err := planSSHGateway(t.Context(), cl, configNamespace, gw, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if planRes.plan.AcceptedRoutes != 1 || len(planRes.plan.Routes) != 1 {
+				t.Fatalf("plan blocked younger: accepted=%d routes=%d problems=%+v",
+					planRes.plan.AcceptedRoutes, len(planRes.plan.Routes), planRes.plan.Problems)
+			}
+
+			r := &SSHRouteReconciler{Client: cl, Scheme: cl.Scheme(), GatewayNamespace: configNamespace, Now: func() time.Time { return now }}
+			if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(younger)}); err != nil {
+				t.Fatal(err)
+			}
+			gotYounger := &v1.SSHRoute{}
+			if err := cl.Get(t.Context(), client.ObjectKeyFromObject(younger), gotYounger); err != nil {
+				t.Fatal(err)
+			}
+			acc := meta.FindStatusCondition(gotYounger.Status.Parents[0].Conditions, v1.SSHConditionAccepted)
+			if acc == nil || acc.Status != metav1.ConditionTrue {
+				t.Fatalf("route reconciler younger Accepted = %+v, want True", acc)
+			}
+		})
+	}
+}
+
+func TestReg_SingleNamespaceModeDoesNotHijackForeignGatewayClass(t *testing.T) {
+	cl := newTestFakeClient(t)
+	ok, err := ownsClassScoped(t.Context(), cl, testTenantNS, "")
+	if err != nil || !ok {
+		t.Fatalf("ownsClassScoped(watchNS, '') = (%v, %v), want (true, nil)", ok, err)
+	}
+	ok, err = ownsClassScoped(t.Context(), cl, testTenantNS, "foreign-class")
+	if err != nil || ok {
+		t.Fatalf("ownsClassScoped(watchNS, 'foreign-class') = (%v, %v), want (false, nil)", ok, err)
+	}
+}
+
+func TestReg_ResourceReconcileErrorSurfacesProgrammedFalseStatus(t *testing.T) {
+	gw := makeUnitGateway("err-status-gw")
+	defer clearGatewayMetrics(gw.Name)
+
+	// Pre-create an unmanaged ConfigMap with the gateway's shard-0 name to force a reconcile error.
+	unmanagedCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: configNamespace,
+			Name:      naming.SSHGatewayConfigShardName(gw.Name, 0),
+		},
+		Data: map[string]string{"foreign": "keep"},
+	}
+	cl := newTestFakeClient(t, gw, unmanagedCM)
+	rec := events.NewFakeRecorder(16)
+	r := &SSHGatewayReconciler{
+		Client:           cl,
+		Scheme:           cl.Scheme(),
+		GatewayNamespace: configNamespace,
+		GatewayImage:     testGatewayImage,
+		Recorder:         rec,
+	}
+
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gw)})
+	if err == nil {
+		t.Fatal("Reconcile() succeeded despite unmanaged ConfigMap collision, want error")
+	}
+
+	got := &v1.SSHGateway{}
+	if getErr := cl.Get(t.Context(), client.ObjectKeyFromObject(gw), got); getErr != nil {
+		t.Fatal(getErr)
+	}
+	prog := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionProgrammed)
+	if prog == nil || prog.Status != metav1.ConditionFalse || !strings.Contains(prog.Message, "failed to reconcile gateway resources") {
+		t.Fatalf("Programmed condition = %+v, want False with resource reconcile error", prog)
+	}
+	if evs := drainEvents(rec); !hasEvent(evs, corev1.EventTypeWarning, v1.SSHReasonInvalid) {
+		t.Fatalf("events = %v, want Warning Invalid", evs)
 	}
 }
