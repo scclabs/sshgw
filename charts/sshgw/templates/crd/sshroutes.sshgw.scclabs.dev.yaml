@@ -28,6 +28,10 @@ spec:
     - jsonPath: .status.parents[0].conditions[?(@.type=='Accepted')].status
       name: Accepted
       type: string
+    - jsonPath: .status.parents[0].conditions[?(@.type=='ResolvedRefs')].status
+      name: ResolvedRefs
+      priority: 1
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -111,6 +115,7 @@ spec:
                         fail-closed by the sshgw proxy. Empty allows all sources not matched by
                         deniedCIDRs.
                       items:
+                        maxLength: 64
                         type: string
                       maxItems: 64
                       type: array
@@ -151,6 +156,7 @@ spec:
                                   same namespace as the SSHRoute.
                                 maxLength: 253
                                 minLength: 1
+                                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                                 type: string
                             required:
                             - name
@@ -171,6 +177,7 @@ spec:
                                   same namespace as the SSHRoute.
                                 maxLength: 253
                                 minLength: 1
+                                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                                 type: string
                             required:
                             - name
@@ -202,6 +209,7 @@ spec:
                               that sshd and the gateway pins it.
                             maxLength: 63
                             minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                             type: string
                           namespace:
                             description: |-
@@ -238,6 +246,7 @@ spec:
                         deniedCIDRs blocks incoming client source IPv4/IPv6 CIDRs, enforced
                         fail-closed by the sshgw proxy (takes precedence over allowedCIDRs).
                       items:
+                        maxLength: 64
                         type: string
                       maxItems: 64
                       type: array

@@ -120,6 +120,7 @@ func gatewayOwnedConfigMapPredicate() predicate.Predicate {
 	return updatePredicate(func(oldCM, newCM *corev1.ConfigMap) bool {
 		return !maps.Equal(oldCM.Data, newCM.Data) ||
 			!maps.Equal(oldCM.Labels, newCM.Labels) ||
+			!equality.Semantic.DeepEqual(oldCM.OwnerReferences, newCM.OwnerReferences) ||
 			oldCM.Annotations[naming.AnnotationConfigHash] != newCM.Annotations[naming.AnnotationConfigHash]
 	})
 }
@@ -192,7 +193,9 @@ func gatewaySecretPredicate(gwNS string) predicate.Predicate {
 			if !isRelevant(oldSec) && !isRelevant(newSec) {
 				return false
 			}
-			if deletionChanged(oldSec, newSec) || !maps.EqualFunc(oldSec.Data, newSec.Data, bytes.Equal) {
+			if deletionChanged(oldSec, newSec) ||
+				!maps.EqualFunc(oldSec.Data, newSec.Data, bytes.Equal) ||
+				hasAuthorizedKeysLabel(oldSec.Labels) != hasAuthorizedKeysLabel(newSec.Labels) {
 				return true
 			}
 			if isIdentitySecret(newSec, gwNS) {
@@ -222,7 +225,9 @@ func secretForRoutesPredicate() predicate.Predicate {
 			if !isRelevant(oldSec) && !isRelevant(newSec) {
 				return false
 			}
-			return deletionChanged(oldSec, newSec) || !maps.EqualFunc(oldSec.Data, newSec.Data, bytes.Equal)
+			return deletionChanged(oldSec, newSec) ||
+				!maps.EqualFunc(oldSec.Data, newSec.Data, bytes.Equal) ||
+				hasAuthorizedKeysLabel(oldSec.Labels) != hasAuthorizedKeysLabel(newSec.Labels)
 		},
 		GenericFunc: func(e event.GenericEvent) bool { return isRelevant(e.Object) },
 	}
@@ -232,7 +237,8 @@ func isGatewayConfigMap(cm *corev1.ConfigMap, gwNS string) bool {
 	return cm != nil &&
 		(gwNS == "" || cm.Namespace == gwNS) &&
 		strings.HasPrefix(cm.Name, sshgwNamePrefix) &&
-		cm.Labels[naming.LabelManagedBy] == naming.ManagedBy
+		cm.Labels[naming.LabelManagedBy] == naming.ManagedBy &&
+		cm.Labels[naming.LabelSSHGateway] != ""
 }
 
 func authorizedKeysConfigMapPredicate(gwNS string) predicate.Predicate {
@@ -258,18 +264,20 @@ func authorizedKeysConfigMapPredicate(gwNS string) predicate.Predicate {
 			if !isRelevant(oldCM) && !isRelevant(newCM) {
 				return false
 			}
-			return deletionChanged(oldCM, newCM) || !maps.Equal(oldCM.Data, newCM.Data)
+			return deletionChanged(oldCM, newCM) ||
+				!maps.Equal(oldCM.Data, newCM.Data) ||
+				hasAuthorizedKeysLabel(oldCM.Labels) != hasAuthorizedKeysLabel(newCM.Labels)
 		},
 		GenericFunc: func(e event.GenericEvent) bool { return isRelevant(e.Object) },
 	}
 }
 
-func gatewayAcceptedKey(gw *v1.SSHGateway) (metav1.ConditionStatus, string) {
+func gatewayAcceptedKey(gw *v1.SSHGateway) (metav1.ConditionStatus, string, string) {
 	c := meta.FindStatusCondition(gw.Status.Conditions, v1.SSHConditionAccepted)
 	if c == nil {
-		return "", ""
+		return "", "", ""
 	}
-	return c.Status, c.Reason
+	return c.Status, c.Reason, c.Message
 }
 
 // routeRelevantGatewayPredicate triggers SSHRoute reconciliation ONLY on
@@ -297,10 +305,11 @@ func routeRelevantGatewayPredicate(gwNS string) predicate.Predicate {
 			if !inGWNS(newGW) {
 				return false
 			}
-			oldAcc, oldReason := gatewayAcceptedKey(oldGW)
-			newAcc, newReason := gatewayAcceptedKey(newGW)
+			oldAcc, oldReason, oldMsg := gatewayAcceptedKey(oldGW)
+			newAcc, newReason, newMsg := gatewayAcceptedKey(newGW)
 			return oldAcc != newAcc ||
 				oldReason != newReason ||
+				oldMsg != newMsg ||
 				!slices.Equal(oldGW.Status.Addresses, newGW.Status.Addresses) ||
 				!equality.Semantic.DeepEqual(oldGW.Spec.Listeners, newGW.Spec.Listeners)
 		},

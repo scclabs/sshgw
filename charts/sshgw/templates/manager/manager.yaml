@@ -1,4 +1,4 @@
-{{- if or (not (hasKey .Values.manager "enabled")) (.Values.manager.enabled) }}
+{{- if include "sshgw.managerEnabled" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -53,6 +53,7 @@ spec:
         {{- end }}
         {{- end }}
     spec:
+      enableServiceLinks: false
       {{- with .Values.manager.topologySpreadConstraints }}
       topologySpreadConstraints: {{ toYaml . | nindent 10 }}
       {{- end }}
@@ -91,6 +92,15 @@ spec:
         {{- if .Values.manager.gatewayMaxConcurrentReconciles }}
         - --gateway-max-concurrent-reconciles={{ .Values.manager.gatewayMaxConcurrentReconciles }}
         {{- end }}
+        {{- if .Values.manager.maxConcurrentReconciles }}
+        - --max-concurrent-reconciles={{ .Values.manager.maxConcurrentReconciles }}
+        {{- end }}
+        {{- if .Values.manager.kubeAPIQPS }}
+        - --kube-api-qps={{ .Values.manager.kubeAPIQPS }}
+        {{- end }}
+        {{- if .Values.manager.kubeAPIBurst }}
+        - --kube-api-burst={{ .Values.manager.kubeAPIBurst }}
+        {{- end }}
         {{- if .Values.rbac.namespaced }}
         - --watch-namespace={{ include "sshgw.gatewayNamespace" . }}
         {{- end }}
@@ -112,6 +122,11 @@ spec:
         - containerPort: {{ .Values.manager.healthProbe.port }}
           name: health
           protocol: TCP
+        {{- if .Values.metrics.enabled }}
+        - containerPort: {{ .Values.metrics.port }}
+          name: {{ if .Values.metrics.secure }}https{{ else }}http{{ end }}
+          protocol: TCP
+        {{- end }}
         readinessProbe:
           httpGet:
             path: /readyz

@@ -6,8 +6,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,28 +25,58 @@ const (
 	defaultConfigPollInterval   = time.Second
 	defaultSecretPollInterval   = 2 * time.Second
 	defaultShardSyncGraceWindow = 90 * time.Second
+	defaultSecretSyncGrace      = 15 * time.Second
+	statRacilyCleanThreshold    = 2 * time.Second
 	hostKeyFilePrefix           = "ssh_host_"
+	maxShardFileBytes           = 4 * 1024 * 1024
 )
 
 // RouteSnapshot is an immutable, lock-free snapshot of all compiled gateway
 // routes, gateway-level CIDR ACLs, and rate-limit configuration.
 type RouteSnapshot struct {
-	ShardCount int
-	RouteCount int
-	GWAllow    []netip.Prefix
-	GWDeny     []netip.Prefix
-	RateLimit  *sshgateway.ParsedRateLimit
-	Users      map[string]*sshgateway.ParsedRoute
+	ShardCount      int
+	RouteCount      int
+	UserCount       int
+	GWAllow         sshgateway.CIDRSet
+	GWDeny          sshgateway.CIDRSet
+	RateLimit       *sshgateway.CompiledRateLimit
+	ShardUsers      []map[string]*sshgateway.CompiledRoute
+	CrossShardUsers map[string]*sshgateway.CompiledRoute
+}
+
+// LookupUser resolves username in O(1) via deterministic shard routing, falling
+// back to CrossShardUsers only for secondary aliases whose hash differs from
+// their shard index.
+func (s *RouteSnapshot) LookupUser(username string) (*sshgateway.CompiledRoute, bool) {
+	if s == nil || len(s.ShardUsers) == 0 {
+		return nil, false
+	}
+	idx := sshgateway.ShardIndexForKey(username, len(s.ShardUsers))
+	if r, ok := s.ShardUsers[idx][username]; ok {
+		return r, true
+	}
+	if len(s.CrossShardUsers) > 0 {
+		r, ok := s.CrossShardUsers[username]
+		return r, ok
+	}
+	return nil, false
 }
 
 type hostKeysHolder struct {
 	digest  [32]byte
 	signers []ssh.Signer
+	baseCfg ssh.ServerConfig
 }
 
 type identityHolder struct {
 	digest [32]byte
 	signer ssh.Signer
+}
+
+type fileStatStamp struct {
+	name        string
+	size        int64
+	modTimeNano int64
 }
 
 // StoreConfig configures file paths and reload behavior for the hot-reloading Store.
@@ -57,6 +87,7 @@ type StoreConfig struct {
 	ConfigPollInterval time.Duration
 	SecretPollInterval time.Duration
 	ShardSyncGrace     time.Duration
+	SecretSyncGrace    time.Duration
 	RateLimiter        *RateLimiter
 	Metrics            *Metrics
 	Logger             *slog.Logger
@@ -74,14 +105,20 @@ type Store struct {
 	hostKeys atomic.Pointer[hostKeysHolder]
 	identity atomic.Pointer[identityHolder]
 
-	// Reload loop state (guarded by reloadMu so ReloadOnce is also safe in tests).
-	reloadMu        sync.Mutex
-	cachedShards    map[int]*sshgateway.ParsedShard
-	shardCount      int
-	shardMismatchAt time.Time
-	lastConfigErr   atomic.Pointer[string]
-	lastIdentityErr atomic.Pointer[string]
-	lastHostKeyErr  atomic.Pointer[string]
+	// Reload loop state (guarded by reloadMu so Reload* calls are safe concurrently).
+	reloadMu         sync.Mutex
+	cachedShards     map[int]*sshgateway.CompiledShard
+	pendingShard0    *sshgateway.CompiledShard
+	shardCount       int
+	shardMismatchAt  time.Time
+	hostKeyStamps    []fileStatStamp
+	hostKeyErrAt     time.Time
+	identityStamp    fileStatStamp
+	hasIdentityStamp bool
+	identityErrAt    time.Time
+	lastConfigErr    atomic.Pointer[string]
+	lastIdentityErr  atomic.Pointer[string]
+	lastHostKeyErr   atomic.Pointer[string]
 }
 
 // NewStore creates a Store ready for LoadAll / Run.
@@ -95,6 +132,9 @@ func NewStore(cfg StoreConfig) *Store {
 	if cfg.ShardSyncGrace <= 0 {
 		cfg.ShardSyncGrace = defaultShardSyncGraceWindow
 	}
+	if cfg.SecretSyncGrace <= 0 {
+		cfg.SecretSyncGrace = defaultSecretSyncGrace
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -103,7 +143,7 @@ func NewStore(cfg StoreConfig) *Store {
 	}
 	return &Store{
 		cfg:          cfg,
-		cachedShards: make(map[int]*sshgateway.ParsedShard),
+		cachedShards: make(map[int]*sshgateway.CompiledShard),
 	}
 }
 
@@ -120,6 +160,10 @@ func (s *Store) HostKeys() []ssh.Signer {
 		return nil
 	}
 	return h.signers
+}
+
+func (s *Store) hostKeysState() *hostKeysHolder {
+	return s.hostKeys.Load()
 }
 
 // Identity returns the currently loaded backend identity SSH signer.
@@ -197,10 +241,10 @@ func (s *Store) syncReadyMetric() {
 	}
 }
 
-// ReloadConfig incrementally reloads any modified route shards in ConfigDir.
-// During multi-ConfigMap shard-count transitions, transient missing or
-// mismatched-shardCount shards preserve the last-known-good snapshot up to
-// ShardSyncGrace before failing closed.
+// ReloadConfig incrementally reloads any modified route shards in ConfigDir
+// using a 65-byte revision header peek (zero heap allocations for unchanged
+// shards) and O(N/S) per-shard map reuse. Cross-shard duplicate usernames fail
+// closed, and transient shard-count skew preserves LKG up to ShardSyncGrace.
 func (s *Store) ReloadConfig() {
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
@@ -212,18 +256,24 @@ func (s *Store) ReloadConfig() {
 	}
 
 	targetCount := shard0.ShardCount
-	nextShards := make(map[int]*sshgateway.ParsedShard, targetCount)
+	nextShards := make(map[int]*sshgateway.CompiledShard, targetCount)
 	nextShards[0] = shard0
 	anyChanged := changed0 || targetCount != s.shardCount || s.snapshot.Load() == nil
 
 	for idx := 1; idx < targetCount; idx++ {
 		sh, changed, shardErr := s.readOrReuseShard(idx)
 		if shardErr != nil {
-			// Transient kubelet sync skew when scaling shards: preserve LKG within grace window.
+			// Cache changed shard 0 while waiting for sibling shards to sync.
+			if changed0 {
+				s.pendingShard0 = shard0
+			}
 			s.handleConfigFailure(shardErr, true)
 			return
 		}
 		if sh.ShardCount != targetCount {
+			if changed0 {
+				s.pendingShard0 = shard0
+			}
 			s.handleConfigFailure(
 				fmt.Errorf("shard %d reports shardCount=%d, expected %d (sync in progress)",
 					idx, sh.ShardCount, targetCount),
@@ -237,33 +287,60 @@ func (s *Store) ReloadConfig() {
 		}
 	}
 
-	s.shardMismatchAt = time.Time{}
-	s.lastConfigErr.Store(nil)
 	if !anyChanged {
+		s.shardMismatchAt = time.Time{}
+		s.pendingShard0 = nil
+		s.lastConfigErr.Store(nil)
 		return
 	}
 
+	shardUsers := make([]map[string]*sshgateway.CompiledRoute, targetCount)
 	totalRoutes := 0
+	totalUsers := 0
+	crossCount := 0
 	for idx := range targetCount {
-		totalRoutes += len(nextShards[idx].Routes)
+		sh := nextShards[idx]
+		shardUsers[idx] = sh.PrimaryUsers
+		totalRoutes += sh.RouteCount
+		totalUsers += sh.UserCount
+		crossCount += len(sh.CrossShardUsers)
 	}
-	users := make(map[string]*sshgateway.ParsedRoute, totalRoutes)
-	for idx := range targetCount {
-		for _, r := range nextShards[idx].Routes {
-			for _, u := range r.Usernames {
-				users[u] = r
+
+	// PrimaryUsers across distinct shards are mathematically disjoint by
+	// ShardIndexForKey, so cross-shard duplicate usernames can only appear
+	// when a shard holds CrossShardUsers entries.
+	var crossShardUsers map[string]*sshgateway.CompiledRoute
+	if crossCount > 0 {
+		crossShardUsers = make(map[string]*sshgateway.CompiledRoute, crossCount)
+		for idx := range targetCount {
+			for u, r := range nextShards[idx].CrossShardUsers {
+				primaryIdx := sshgateway.ShardIndexForKey(u, targetCount)
+				if _, dupPrimary := shardUsers[primaryIdx][u]; dupPrimary {
+					s.handleConfigFailure(fmt.Errorf("duplicate username %q across route shards", u), true)
+					return
+				}
+				if _, dupCross := crossShardUsers[u]; dupCross {
+					s.handleConfigFailure(fmt.Errorf("duplicate username %q across route shards", u), true)
+					return
+				}
+				crossShardUsers[u] = r
 			}
 		}
 	}
 
 	snap := &RouteSnapshot{
-		ShardCount: targetCount,
-		RouteCount: totalRoutes,
-		GWAllow:    shard0.GatewayAllowed,
-		GWDeny:     shard0.GatewayDenied,
-		RateLimit:  shard0.RateLimit,
-		Users:      users,
+		ShardCount:      targetCount,
+		RouteCount:      totalRoutes,
+		UserCount:       totalUsers,
+		GWAllow:         shard0.GatewayAllowed,
+		GWDeny:          shard0.GatewayDenied,
+		RateLimit:       shard0.RateLimit,
+		ShardUsers:      shardUsers,
+		CrossShardUsers: crossShardUsers,
 	}
+	s.shardMismatchAt = time.Time{}
+	s.pendingShard0 = nil
+	s.lastConfigErr.Store(nil)
 	s.cachedShards = nextShards
 	s.shardCount = targetCount
 	s.snapshot.Store(snap)
@@ -275,27 +352,93 @@ func (s *Store) ReloadConfig() {
 		s.cfg.Metrics.ConfigShards.Set(float64(targetCount))
 	}
 	s.cfg.Logger.Info("Reloaded gateway route snapshot",
-		"shards", targetCount, "routes", totalRoutes, "users", len(users))
+		"shards", targetCount, "routes", totalRoutes, "users", totalUsers)
 }
 
-func (s *Store) readOrReuseShard(idx int) (*sshgateway.ParsedShard, bool, error) {
+func (s *Store) readOrReuseShard(idx int) (*sshgateway.CompiledShard, bool, error) {
 	path := filepath.Join(s.cfg.ConfigDir, sshgateway.RouteShardFileName(idx))
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, false, err
 	}
-	rev, err := sshgateway.ReadShardRevision(data)
-	if err != nil {
-		return nil, false, fmt.Errorf("shard %d revision: %w", idx, err)
+	defer func() { _ = f.Close() }()
+
+	// Fast-path: read only the 65-byte revision header into a stack buffer.
+	var hdr [66]byte
+	n, readErr := io.ReadFull(f, hdr[:65])
+	if readErr != nil && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return nil, false, readErr
 	}
-	if prev, ok := s.cachedShards[idx]; ok && prev.Revision == rev {
+	if n == 65 && hdr[64] == '\r' {
+		if m, err2 := io.ReadFull(f, hdr[65:66]); err2 == nil && m == 1 {
+			n = 66
+		}
+	}
+
+	revLine, _, hasNL := bytes.Cut(hdr[:n], []byte{'\n'})
+	if !hasNL {
+		return nil, false, fmt.Errorf("shard %d revision: missing revision header newline", idx)
+	}
+	revBytes := bytes.TrimSuffix(revLine, []byte{'\r'})
+	if len(revBytes) != 64 {
+		return nil, false, fmt.Errorf("shard %d revision: malformed revision header", idx)
+	}
+
+	if prev, ok := s.cachedShards[idx]; ok && prev.Revision == string(revBytes) {
 		return prev, false, nil
 	}
-	parsed, err := sshgateway.ParseShard(data, idx)
+	if idx == 0 && s.pendingShard0 != nil && s.pendingShard0.Revision == string(revBytes) {
+		return s.pendingShard0, true, nil
+	}
+
+	// Revision changed: read remainder of the file and compile shard.
+	data, err := readRemainingShardBytes(f, hdr[:n])
 	if err != nil {
 		return nil, false, err
 	}
-	return parsed, true, nil
+	compiled, err := sshgateway.CompileShard(data, idx)
+	if err != nil {
+		return nil, false, err
+	}
+	return compiled, true, nil
+}
+
+func readRemainingShardBytes(f *os.File, prefix []byte) ([]byte, error) {
+	info, statErr := f.Stat()
+	if statErr == nil && info.Size() >= int64(len(prefix)) && info.Size() <= maxShardFileBytes {
+		size := int(info.Size())
+		buf := make([]byte, size)
+		copy(buf, prefix)
+		n, err := io.ReadFull(f, buf[len(prefix):])
+		if err == nil {
+			// Verify no extra bytes were appended concurrently.
+			var extra [1]byte
+			if m, eofErr := f.Read(extra[:]); m == 0 && errors.Is(eofErr, io.EOF) {
+				return buf, nil
+			} else if m > 0 {
+				rest, rErr := io.ReadAll(io.LimitReader(f, maxShardFileBytes))
+				if rErr != nil {
+					return nil, rErr
+				}
+				buf = append(buf, extra[0])
+				return append(buf, rest...), nil
+			}
+		}
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return buf[:len(prefix)+n], nil
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+	}
+	rest, err := io.ReadAll(io.LimitReader(f, maxShardFileBytes))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(prefix)+len(rest))
+	copy(out, prefix)
+	copy(out[len(prefix):], rest)
+	return out, nil
 }
 
 func (s *Store) handleConfigFailure(err error, allowGrace bool) {
@@ -319,7 +462,8 @@ func (s *Store) handleConfigFailure(err error, allowGrace bool) {
 
 	s.cfg.Logger.Error("Route config load failed; failing closed", "error", err)
 	s.snapshot.Store(nil)
-	s.cachedShards = make(map[int]*sshgateway.ParsedShard)
+	s.cachedShards = make(map[int]*sshgateway.CompiledShard)
+	s.pendingShard0 = nil
 	s.shardCount = 0
 	if s.cfg.Metrics != nil {
 		s.cfg.Metrics.ConfigRoutes.Set(0)
@@ -327,21 +471,41 @@ func (s *Store) handleConfigFailure(err error, allowGrace bool) {
 	}
 }
 
-// ReloadHostKeys scans HostKeyDir for ssh_host_* private keys and atomically
-// swaps the active ssh.Signer list when files change.
+func isRacilyCleanModTime(modTimeNano, realNowNano int64) bool {
+	diff := realNowNano - modTimeNano
+	return diff >= int64(statRacilyCleanThreshold)
+}
+
+func stampsCleanlyMatch(prev, cur []fileStatStamp, realNowNano int64) bool {
+	if len(prev) == 0 || len(prev) != len(cur) {
+		return false
+	}
+	for i := range cur {
+		if prev[i] != cur[i] || !isRacilyCleanModTime(cur[i].modTimeNano, realNowNano) {
+			return false
+		}
+	}
+	return true
+}
+
+// ReloadHostKeys scans HostKeyDir for ssh_host_* private keys (ignoring *.pub
+// companion files) and atomically swaps the active ssh.Signer list and
+// pre-built ssh.ServerConfig template when files change.
 func (s *Store) ReloadHostKeys() {
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
 
 	entries, err := os.ReadDir(s.cfg.HostKeyDir)
 	if err != nil {
-		s.failHostKeys(fmt.Errorf("read host key dir: %w", err))
+		s.failHostKeys(fmt.Errorf("read host key dir: %w", err), true)
 		return
 	}
-	var files []string
+	stamps := make([]fileStatStamp, 0, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
-		if !strings.HasPrefix(name, hostKeyFilePrefix) || strings.HasPrefix(name, ".") {
+		if !strings.HasPrefix(name, hostKeyFilePrefix) ||
+			strings.HasPrefix(name, ".") ||
+			strings.HasSuffix(name, ".pub") {
 			continue
 		}
 		fullPath := filepath.Join(s.cfg.HostKeyDir, name)
@@ -349,27 +513,43 @@ func (s *Store) ReloadHostKeys() {
 		if statErr != nil || info.IsDir() {
 			continue
 		}
-		files = append(files, name)
+		stamps = append(stamps, fileStatStamp{
+			name:        name,
+			size:        info.Size(),
+			modTimeNano: info.ModTime().UnixNano(),
+		})
 	}
-	slices.Sort(files)
-	if len(files) == 0 {
-		s.failHostKeys(errors.New("no ssh_host_* files found in host key directory"))
+	slices.SortFunc(stamps, func(a, b fileStatStamp) int {
+		return strings.Compare(a.name, b.name)
+	})
+	if len(stamps) == 0 {
+		s.failHostKeys(errors.New("no ssh_host_* private key files found in host key directory"), true)
+		return
+	}
+
+	if cur := s.hostKeys.Load(); cur != nil && stampsCleanlyMatch(s.hostKeyStamps, stamps, time.Now().UnixNano()) {
+		s.hostKeyErrAt = time.Time{}
+		s.lastHostKeyErr.Store(nil)
 		return
 	}
 
 	hasher := sha256.New()
-	rawKeys := make([][]byte, 0, len(files))
-	for _, name := range files {
-		raw, readErr := os.ReadFile(filepath.Join(s.cfg.HostKeyDir, name))
+	rawKeys := make([][]byte, 0, len(stamps))
+	for _, st := range stamps {
+		if st.size <= 0 || st.size > sshgateway.MaxPrivateKeyPEMBytes {
+			s.failHostKeys(fmt.Errorf("host key %q has invalid size %d", st.name, st.size), false)
+			return
+		}
+		raw, readErr := readBoundedKeyFile(filepath.Join(s.cfg.HostKeyDir, st.name))
 		if readErr != nil {
-			s.failHostKeys(fmt.Errorf("read host key %q: %w", name, readErr))
+			s.failHostKeys(fmt.Errorf("read host key %q: %w", st.name, readErr), true)
 			return
 		}
 		if len(raw) == 0 || len(raw) > sshgateway.MaxPrivateKeyPEMBytes {
-			s.failHostKeys(fmt.Errorf("host key %q has invalid size %d", name, len(raw)))
+			s.failHostKeys(fmt.Errorf("host key %q has invalid size %d", st.name, len(raw)), false)
 			return
 		}
-		_, _ = hasher.Write([]byte(name))
+		_, _ = hasher.Write([]byte(st.name))
 		_, _ = hasher.Write([]byte{0})
 		_, _ = hasher.Write(raw)
 		_, _ = hasher.Write([]byte{0})
@@ -379,83 +559,154 @@ func (s *Store) ReloadHostKeys() {
 	hasher.Sum(dig[:0])
 
 	if cur := s.hostKeys.Load(); cur != nil && cur.digest == dig {
+		s.hostKeyStamps = stamps
+		s.hostKeyErrAt = time.Time{}
 		s.lastHostKeyErr.Store(nil)
 		return
 	}
 
 	signers := make([]ssh.Signer, 0, len(rawKeys))
 	seenAlgo := make(map[string]struct{}, len(rawKeys))
+	baseCfg := ssh.ServerConfig{
+		ServerVersion: proxySSHVersion,
+		MaxAuthTries:  defaultMaxAuthTries,
+	}
+	baseCfg.SetDefaults()
+
 	for i, raw := range rawKeys {
-		if _, valErr := sshgateway.PublicKeyOf(raw); valErr != nil {
-			s.failHostKeys(fmt.Errorf("validate host key %q: %w", files[i], valErr))
-			return
-		}
-		signer, parseErr := ssh.ParsePrivateKey(raw)
+		signer, parseErr := sshgateway.ParsePrivateKey(raw)
 		if parseErr != nil {
-			s.failHostKeys(fmt.Errorf("parse host key %q: %w", files[i], parseErr))
+			s.failHostKeys(fmt.Errorf("parse host key %q: %w", stamps[i].name, parseErr), false)
 			return
 		}
 		algo := signer.PublicKey().Type()
 		if _, dup := seenAlgo[algo]; dup {
-			s.failHostKeys(fmt.Errorf("duplicate host key algorithm %q in %q", algo, files[i]))
+			s.failHostKeys(fmt.Errorf("duplicate host key algorithm %q in %q", algo, stamps[i].name), false)
 			return
 		}
 		seenAlgo[algo] = struct{}{}
 		signers = append(signers, signer)
+		baseCfg.AddHostKey(signer)
 	}
 
-	s.hostKeys.Store(&hostKeysHolder{digest: dig, signers: signers})
+	s.hostKeys.Store(&hostKeysHolder{
+		digest:  dig,
+		signers: signers,
+		baseCfg: baseCfg,
+	})
+	s.hostKeyStamps = stamps
+	s.hostKeyErrAt = time.Time{}
 	s.lastHostKeyErr.Store(nil)
 	s.cfg.Logger.Info("Loaded gateway SSH host keys", "count", len(signers))
 }
 
-func (s *Store) failHostKeys(err error) {
+func (s *Store) failHostKeys(err error, transient bool) {
 	msg := err.Error()
 	s.lastHostKeyErr.Store(&msg)
+
+	if transient && s.hostKeys.Load() != nil {
+		now := s.cfg.Now()
+		if s.hostKeyErrAt.IsZero() {
+			s.hostKeyErrAt = now
+			s.cfg.Logger.Warn("Transient host key read error; preserving active host keys", "error", err)
+			return
+		}
+		if now.Sub(s.hostKeyErrAt) < s.cfg.SecretSyncGrace {
+			return
+		}
+	}
+
+	s.hostKeyStamps = nil
 	s.hostKeys.Store(nil)
 	s.cfg.Logger.Error("Gateway host key load failed; failing closed", "error", err)
 }
 
-// ReloadIdentity reads and pre-parses the backend identity private key, swapping
-// the active ssh.Signer atomically on rotation with zero Pod restart.
+// ReloadIdentity reads and parses the backend identity private key in a single
+// pass, swapping the active ssh.Signer atomically on rotation with zero restart.
 func (s *Store) ReloadIdentity() {
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
 
-	raw, err := os.ReadFile(s.cfg.IdentityKeyPath)
+	info, statErr := os.Stat(s.cfg.IdentityKeyPath)
+	if statErr != nil {
+		s.failIdentity(fmt.Errorf("stat identity key: %w", statErr), true)
+		return
+	}
+	stamp := fileStatStamp{
+		name:        s.cfg.IdentityKeyPath,
+		size:        info.Size(),
+		modTimeNano: info.ModTime().UnixNano(),
+	}
+	if cur := s.identity.Load(); cur != nil && s.hasIdentityStamp &&
+		stamp == s.identityStamp && isRacilyCleanModTime(stamp.modTimeNano, time.Now().UnixNano()) {
+		s.identityErrAt = time.Time{}
+		s.lastIdentityErr.Store(nil)
+		return
+	}
+
+	if stamp.size <= 0 || stamp.size > sshgateway.MaxPrivateKeyPEMBytes {
+		s.failIdentity(errors.New("invalid identity key PEM data"), false)
+		return
+	}
+	raw, err := readBoundedKeyFile(s.cfg.IdentityKeyPath)
 	if err != nil {
-		s.failIdentity(fmt.Errorf("read identity key: %w", err))
+		s.failIdentity(fmt.Errorf("read identity key: %w", err), true)
 		return
 	}
 	if len(raw) == 0 || len(raw) > sshgateway.MaxPrivateKeyPEMBytes ||
-		!bytes.Contains(raw, []byte("-----BEGIN ")) ||
+		!bytes.HasPrefix(bytes.TrimSpace(raw), []byte("-----BEGIN ")) ||
 		!bytes.Contains(raw, []byte("PRIVATE KEY-----")) {
-		s.failIdentity(errors.New("invalid identity key PEM data"))
+		s.failIdentity(errors.New("invalid identity key PEM data"), false)
 		return
 	}
 	dig := sha256.Sum256(raw)
 	if cur := s.identity.Load(); cur != nil && cur.digest == dig {
+		s.identityStamp = stamp
+		s.hasIdentityStamp = true
+		s.identityErrAt = time.Time{}
 		s.lastIdentityErr.Store(nil)
 		return
 	}
-	if _, valErr := sshgateway.PublicKeyOf(raw); valErr != nil {
-		s.failIdentity(fmt.Errorf("validate identity key: %w", valErr))
-		return
-	}
-	signer, err := ssh.ParsePrivateKey(raw)
+	signer, err := sshgateway.ParsePrivateKey(raw)
 	if err != nil {
-		s.failIdentity(fmt.Errorf("parse identity key: %w", err))
+		s.failIdentity(fmt.Errorf("parse identity key: %w", err), false)
 		return
 	}
 	s.identity.Store(&identityHolder{digest: dig, signer: signer})
+	s.identityStamp = stamp
+	s.hasIdentityStamp = true
+	s.identityErrAt = time.Time{}
 	s.lastIdentityErr.Store(nil)
 	s.cfg.Logger.Info("Loaded gateway identity key",
 		"fingerprint", sshgateway.FingerprintSHA256(signer.PublicKey()))
 }
 
-func (s *Store) failIdentity(err error) {
+func (s *Store) failIdentity(err error, transient bool) {
 	msg := err.Error()
 	s.lastIdentityErr.Store(&msg)
+
+	if transient && s.identity.Load() != nil {
+		now := s.cfg.Now()
+		if s.identityErrAt.IsZero() {
+			s.identityErrAt = now
+			s.cfg.Logger.Warn("Transient identity key read error; preserving active identity key", "error", err)
+			return
+		}
+		if now.Sub(s.identityErrAt) < s.cfg.SecretSyncGrace {
+			return
+		}
+	}
+
+	s.hasIdentityStamp = false
 	s.identity.Store(nil)
 	s.cfg.Logger.Error("Gateway identity key load failed; failing closed", "error", err)
+}
+
+func readBoundedKeyFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(io.LimitReader(f, sshgateway.MaxPrivateKeyPEMBytes+1))
 }

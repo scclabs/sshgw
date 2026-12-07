@@ -31,6 +31,15 @@ manager:
   ##
   gatewayMaxConcurrentReconciles: 4
 
+  ## Maximum concurrent reconciles for the SSHRoute controller
+  ##
+  maxConcurrentReconciles: 8
+
+  ## Kubernetes API client QPS and burst limits
+  ##
+  kubeAPIQPS: 50
+  kubeAPIBurst: 100
+
   ## Health probes.
   ## The manager serves the liveness (/healthz) and readiness (/readyz) endpoints on this port.
   ##
@@ -47,6 +56,8 @@ manager:
   ##
   podSecurityContext:
     runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
     seccompProfile:
       type: RuntimeDefault
 
@@ -68,6 +79,15 @@ manager:
     requests:
       cpu: 10m
       memory: 64Mi
+
+  ## Optional PodDisruptionBudget for the controller manager (recommended when manager.replicas > 1)
+  ##
+  pdb:
+    enabled: false
+    ## Specify at most one of minAvailable or maxUnavailable (defaults to minAvailable: 1 when both are unset)
+    ##
+    # minAvailable: 1
+    # maxUnavailable: 1
 
   ## Manager pod's affinity
   ##
@@ -137,8 +157,9 @@ gateway:
 ## Optional default SSHGatewayClass created by the chart.
 ## Disabled by default because CRDs live in templates/crd/ and a fresh Helm
 ## install validates CRs before applying CRDs; SSHGateway.spec.gatewayClassName
-## is optional and defaults to this controller. Enable on upgrade or when CRDs
-## are pre-installed.
+## is optional and defaults to this controller. Automatically skipped when
+## rbac.namespaced=true (cluster-scoped SSHGatewayClass watches are disabled).
+## Enable on upgrade or when CRDs are pre-installed.
 ##
 gatewayClass:
   create: false
@@ -150,8 +171,10 @@ gatewayClass:
 rbac:
   ## RBAC resource scope
   ## - false (default): read-only ClusterRole + gateway.namespace Role for data-plane writes
+  ##   (Secrets grant create/get/list/patch/update/watch without delete)
   ## - true: single-namespace Role in gateway.namespace (passes --watch-namespace; disables
-  ##   cluster-scoped SSHGatewayClass and Namespace watches)
+  ##   cluster-scoped SSHGatewayClass and Namespace watches; SSHGateways must omit
+  ##   spec.gatewayClassName and cannot use allowedRoutes.namespaces.from=Selector)
   ##
   namespaced: false
 
@@ -207,9 +230,15 @@ metrics:
 
 ## Prometheus ServiceMonitor for metrics scraping.
 ## Requires prometheus-operator to be installed in the cluster.
+## When metrics.secure=true, bind Prometheus's ServiceAccount to the release's
+## metrics-reader ClusterRole so scrapes are authorized.
 ##
 prometheus:
   enabled: false
+
+  ## Scrape interval (optional; Prometheus default applies when unset)
+  ##
+  # interval: 30s
 
   ## Custom ServiceMonitor labels
   ##

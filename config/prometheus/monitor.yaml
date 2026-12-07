@@ -15,11 +15,9 @@ spec:
       scheme: https
       bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
       tlsConfig:
-        # TODO(user): The option insecureSkipVerify: true is not recommended for production since it disables
-        # certificate verification, exposing the system to potential man-in-the-middle attacks.
-        # For production environments, it is recommended to use cert-manager for automatic TLS certificate management.
-        # To apply this configuration, enable cert-manager and use the patch located at config/prometheus/monitor_tls_patch.yaml,
-        # which securely verifies the CA certificate from the 'metrics-server-cert' secret.
+        # For production, avoid insecureSkipVerify: true and enable config/prometheus/monitor_tls_patch.yaml
+        # together with config/default/cert_metrics_manager_patch.yaml so Prometheus verifies the server CA
+        # from the 'metrics-server-cert' Secret.
         insecureSkipVerify: true
   selector:
     matchLabels:

@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"strings"
+	"unsafe"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -48,8 +49,13 @@ const (
 	// InvalidAuthorizedKeys rather than AuthorizedKeysSourceNotFound without
 	// caching private key material or oversized blobs in controller memory.
 	invalidCachedAuthKeysSentinel = "invalid-authorized-keys-exceeds-limit-or-private-key"
-	configMapDigestPrefix         = "sha256:"
-	configMapDigestLen            = len(configMapDigestPrefix) + 64
+	// invalidCachedHostKeySentinel replaces oversized or corrupt host-key values
+	// on non-gateway *-hostkey Secrets so routes fail closed with HostKeyNotFound
+	// without caching private keys or oversized blobs in informer memory.
+	invalidCachedHostKeySentinel = "invalid-host-key"
+	configMapDigestPrefix        = "sha256:"
+	configMapDigestLen           = len(configMapDigestPrefix) + 64
+	boolTrueString               = "true"
 )
 
 var (
@@ -75,10 +81,22 @@ var (
 	}()
 )
 
-// configMapDataDigest returns "sha256:<64-char-lowercase-hex>" for raw.
+// configMapDataDigest returns "sha256:<64-char-lowercase-hex>" for raw without
+// copying raw into a temporary byte slice.
 func configMapDataDigest(raw string) string {
-	sum := sha256.Sum256([]byte(raw))
-	return configMapDigestPrefix + hex.EncodeToString(sum[:])
+	if len(raw) == 0 {
+		return configMapDataDigestBytes(nil)
+	}
+	return configMapDataDigestBytes(unsafe.Slice(unsafe.StringData(raw), len(raw)))
+}
+
+// configMapDataDigestBytes returns "sha256:<64-char-lowercase-hex>" for raw.
+func configMapDataDigestBytes(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	var buf [configMapDigestLen]byte
+	copy(buf[:len(configMapDigestPrefix)], configMapDigestPrefix)
+	hex.Encode(buf[len(configMapDigestPrefix):], sum[:])
+	return string(buf[:])
 }
 
 func isConfigMapDataDigest(v string) bool {
@@ -92,6 +110,16 @@ func isConfigMapDataDigest(v string) bool {
 		}
 	}
 	return true
+}
+
+// configMapDataMatchesDigest compares a ConfigMap data entry (either a cached
+// "sha256:<hex>" digest or an uncached raw payload) against a precomputed
+// "sha256:<hex>" digest without allocating or materializing desired bytes.
+func configMapDataMatchesDigest(existingVal, desiredDigest string) bool {
+	if isConfigMapDataDigest(existingVal) {
+		return existingVal == desiredDigest
+	}
+	return configMapDataDigest(existingVal) == desiredDigest
 }
 
 // configMapDataMatches compares a ConfigMap data entry from cache (which may
@@ -251,10 +279,11 @@ func transformConfigMap(gatewayNamespace string) toolscache.TransformFunc {
 			return obj, nil
 		}
 		cm.BinaryData = nil
-		isGWCM := gatewayNamespace != "" &&
-			cm.Namespace == gatewayNamespace &&
+		inGWNS := gatewayNamespace != "" && cm.Namespace == gatewayNamespace
+		isGWCM := inGWNS &&
 			strings.HasPrefix(cm.Name, sshgwNamePrefix) &&
-			cm.Labels[naming.LabelManagedBy] == naming.ManagedBy
+			cm.Labels[naming.LabelManagedBy] == naming.ManagedBy &&
+			cm.Labels[naming.LabelSSHGateway] != ""
 		stripMeta(cm, !isGWCM)
 		if isGWCM {
 			if len(cm.Data) > 0 {
@@ -271,7 +300,12 @@ func transformConfigMap(gatewayNamespace string) toolscache.TransformFunc {
 			return cm, nil
 		}
 		cm.Finalizers = nil
-		cm.Data = filterConfigMapKeys(cm.Data, hasAuthorizedKeysLabel(cm.Labels))
+		labeled := hasAuthorizedKeysLabel(cm.Labels)
+		if !inGWNS {
+			cm.OwnerReferences = nil
+			cm.Labels = keepAuthorizedKeysLabel(cm.Labels, labeled)
+		}
+		cm.Data = filterConfigMapKeys(cm.Data, labeled)
 		return cm, nil
 	}
 }
@@ -302,9 +336,10 @@ func transformService(gatewayNamespace string) toolscache.TransformFunc {
 				LoadBalancer: svc.Status.LoadBalancer,
 			}
 		} else {
+			svc.Labels = nil
+			svc.OwnerReferences = nil
 			svc.Spec = corev1.ServiceSpec{
-				Type:      svc.Spec.Type,
-				ClusterIP: svc.Spec.ClusterIP,
+				Type: svc.Spec.Type,
 			}
 			svc.Status = corev1.ServiceStatus{}
 		}
@@ -328,15 +363,27 @@ func transformSecret(gatewayNamespace string) toolscache.TransformFunc {
 		}
 		stripMeta(sec, true)
 		sec.Finalizers = nil
+		sec.OwnerReferences = nil
 		isHostKey := strings.HasSuffix(sec.Name, hostKeySecretSuffix)
 		labeled := hasAuthorizedKeysLabel(sec.Labels)
+		sec.Labels = keepAuthorizedKeysLabel(sec.Labels, labeled)
 		sec.Data = filterSecretKeys(sec.Data, isHostKey, labeled)
 		return sec, nil
 	}
 }
 
+func keepAuthorizedKeysLabel(lbls map[string]string, labeled bool) map[string]string {
+	if !labeled {
+		return nil
+	}
+	if len(lbls) == 1 {
+		return lbls
+	}
+	return map[string]string{naming.LabelAuthorizedKeys: boolTrueString}
+}
+
 func hasAuthorizedKeysLabel(lbls map[string]string) bool {
-	return lbls[naming.LabelAuthorizedKeys] == "true"
+	return lbls[naming.LabelAuthorizedKeys] == boolTrueString
 }
 
 func filterConfigMapKeys(data map[string]string, labeled bool) map[string]string {
@@ -346,7 +393,7 @@ func filterConfigMapKeys(data map[string]string, labeled bool) map[string]string
 	var keep map[string]string
 	for k, v := range data {
 		if len(v) > maxCachedAuthKeysBytes || hasPrivateKeyPEMString(v) {
-			if labeled {
+			if labeled || k == sshgateway.DefaultAuthorizedKeysDataKey {
 				if keep == nil {
 					keep = make(map[string]string, 2)
 				}
@@ -374,7 +421,7 @@ func filterSecretKeys(data map[string][]byte, isHostKey, labeled bool) map[strin
 			if keep == nil {
 				keep = make(map[string][]byte, 2)
 			}
-			keep[k] = v
+			keep[k] = compactCachedHostKey(v)
 			continue
 		}
 		if len(v) > maxCachedAuthKeysBytes || hasPrivateKeyPEMBytes(v) {
@@ -394,6 +441,29 @@ func filterSecretKeys(data map[string][]byte, isHostKey, labeled bool) map[strin
 		}
 	}
 	return keep
+}
+
+// compactCachedHostKey bounds memory retained for backend <service>-hostkey
+// Secrets and strips private key material by extracting only the canonical
+// OpenSSH public key line (~70 bytes) when a PEM private key is stored.
+func compactCachedHostKey(raw []byte) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	if len(raw) > sshgateway.MaxPrivateKeyPEMBytes {
+		return []byte(invalidCachedHostKeySentinel)
+	}
+	if hasPrivateKeyPEMBytes(raw) {
+		pub, err := sshgateway.PublicKeyOf(raw)
+		if err != nil {
+			return []byte(invalidCachedHostKeySentinel)
+		}
+		return []byte(sshgateway.AuthorizedKeyLine(pub))
+	}
+	if len(raw) > sshgateway.MaxAuthorizedKeyLineBytes {
+		return []byte(invalidCachedHostKeySentinel)
+	}
+	return raw
 }
 
 func hasPrivateKeyPEMString(s string) bool {

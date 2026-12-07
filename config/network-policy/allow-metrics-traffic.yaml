@@ -1,4 +1,4 @@
-# Allow metrics traffic from pods in namespaces labeled 'metrics: enabled'.
+# Allow health probe traffic on :8081 and metrics traffic from pods in namespaces labeled 'metrics: enabled'.
 # Add this label to namespaces whose pods should scrape metrics.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -16,6 +16,10 @@ spec:
   policyTypes:
     - Ingress
   ingress:
+    # Allow kubelet / cluster health probes on the manager health probe port.
+    - ports:
+        - port: 8081
+          protocol: TCP
     # Allow pods in namespaces labeled 'metrics: enabled' to scrape metrics.
     - from:
       - namespaceSelector:

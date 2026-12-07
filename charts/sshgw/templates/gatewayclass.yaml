@@ -1,4 +1,4 @@
-{{- if .Values.gatewayClass.create }}
+{{- if and .Values.gatewayClass.create (not .Values.rbac.namespaced) }}
 apiVersion: sshgw.scclabs.dev/v1alpha1
 kind: SSHGatewayClass
 metadata:

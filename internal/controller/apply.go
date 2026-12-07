@@ -32,25 +32,20 @@ import (
 // fieldOwner is the field manager of the objects this operator applies.
 const fieldOwner = client.FieldOwner("sshgw")
 
-// apply server-side applies obj (typed or unstructured) as the operator's field
-// owner and decodes the server-returned state directly back into obj, avoiding
-// a follow-up cached Get that can observe stale or NotFound state.
+// apply server-side applies a typed obj as the operator's field owner and
+// decodes the server-returned state directly back into obj, avoiding a
+// follow-up cached Get that can observe stale or NotFound state.
 func apply(ctx context.Context, c client.Client, obj client.Object) error {
-	u := &unstructured.Unstructured{}
-	if uo, ok := obj.(*unstructured.Unstructured); ok {
-		u = uo.DeepCopy()
-	} else {
-		m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
-		if err != nil {
-			return err
-		}
-		u.Object = m
-		gvk, err := c.GroupVersionKindFor(obj)
-		if err != nil {
-			return err
-		}
-		u.SetGroupVersionKind(gvk)
+	m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+	if err != nil {
+		return err
 	}
+	gvk, err := c.GroupVersionKindFor(obj)
+	if err != nil {
+		return err
+	}
+	u := &unstructured.Unstructured{Object: m}
+	u.SetGroupVersionKind(gvk)
 	unstructured.RemoveNestedField(u.Object, "metadata", "creationTimestamp")
 	unstructured.RemoveNestedField(u.Object, "status")
 	data, err := json.Marshal(u.Object)

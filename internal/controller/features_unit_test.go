@@ -87,6 +87,8 @@ const (
 	testMetricConfigBytes = "sshgw_gateway_config_bytes"
 	testMetricShards      = "sshgw_gateway_config_shards"
 	testMetricPlanDur     = "sshgw_gateway_plan_duration_seconds"
+	testTeamPlatform      = "platform"
+	testDropValue         = "drop"
 )
 
 func mustGenEd25519(t *testing.T) ([]byte, string) {
@@ -531,7 +533,7 @@ func TestP0_HAAndSchedulingBuilders(t *testing.T) {
 		WhenUnsatisfiable: corev1.ScheduleAnyway,
 	}}
 	gw.Spec.PodLabels = map[string]string{
-		"team":                 "platform",
+		"team":                 testTeamPlatform,
 		naming.LabelSSHGateway: "attempt-override",
 	}
 	gw.Spec.PodAnnotations = map[string]string{"custom.io/pod": "annotated"}
@@ -560,7 +562,7 @@ func TestP0_HAAndSchedulingBuilders(t *testing.T) {
 		ps.Affinity == nil || len(ps.TopologySpreadConstraints) != 1 {
 		t.Fatalf("scheduling fields not applied: %+v", ps)
 	}
-	if deploy.Spec.Template.Labels[naming.LabelSSHGateway] != gw.Name || deploy.Spec.Template.Labels["team"] != "platform" {
+	if deploy.Spec.Template.Labels[naming.LabelSSHGateway] != gw.Name || deploy.Spec.Template.Labels["team"] != testTeamPlatform {
 		t.Fatalf("podLabels = %v, selector label must not be overridden", deploy.Spec.Template.Labels)
 	}
 	if deploy.Spec.Template.Annotations["custom.io/pod"] != "annotated" ||
@@ -1613,10 +1615,13 @@ func assertConfigMapCacheTransform(t *testing.T, priv []byte, pub string) {
 	gwCMObj, err := cmTransform(&corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "sshgw-main-shard-1", Namespace: configNamespace,
-			Labels: map[string]string{naming.LabelManagedBy: naming.ManagedBy},
+			Labels: map[string]string{
+				naming.LabelManagedBy:  naming.ManagedBy,
+				naming.LabelSSHGateway: sshGatewayName,
+			},
 			Annotations: map[string]string{
 				naming.AnnotationConfigHash: "h1",
-				lastAppliedAnnotation:       "drop",
+				lastAppliedAnnotation:       testDropValue,
 			},
 		},
 		Data:       map[string]string{shard1Key: shard1Body},
@@ -1730,7 +1735,7 @@ func assertServiceCacheTransform(t *testing.T) {
 	gwSvcObj, err := svcTransform(&corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: naming.SSHGatewayName(sshGatewayName), Namespace: configNamespace,
-			Annotations: map[string]string{testForeignLBAnn: testForeignLBPool, lastAppliedAnnotation: "drop"},
+			Annotations: map[string]string{testForeignLBAnn: testForeignLBPool, lastAppliedAnnotation: testDropValue},
 		},
 		Spec: corev1.ServiceSpec{
 			Type:              corev1.ServiceTypeLoadBalancer,
@@ -1757,8 +1762,11 @@ func assertServiceCacheTransform(t *testing.T) {
 
 	extSvcObj, err := svcTransform(&corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: testBackendSvc, Namespace: testTenantNS,
-			Annotations: map[string]string{"a": "b"},
+			Name:            testBackendSvc,
+			Namespace:       testTenantNS,
+			Labels:          map[string]string{"team": testTeamPlatform},
+			Annotations:     map[string]string{"a": "b"},
+			OwnerReferences: []metav1.OwnerReference{{Name: "owner"}},
 		},
 		Spec: corev1.ServiceSpec{
 			Type:      corev1.ServiceTypeClusterIP,
@@ -1772,9 +1780,11 @@ func assertServiceCacheTransform(t *testing.T) {
 	}
 	extSvc := extSvcObj.(*corev1.Service)
 	if extSvc.Spec.Type != corev1.ServiceTypeClusterIP ||
-		extSvc.Spec.ClusterIP != "10.96.0.1" ||
+		extSvc.Spec.ClusterIP != "" ||
 		extSvc.Spec.Ports != nil ||
 		extSvc.Spec.Selector != nil ||
+		extSvc.Labels != nil ||
+		extSvc.OwnerReferences != nil ||
 		extSvc.Annotations != nil {
 		t.Fatalf("outside gwNS Service transform invalid: %+v", extSvc)
 	}

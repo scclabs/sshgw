@@ -51,6 +51,7 @@ type SSHReferenceGrantTo struct {
 	// name optionally restricts the grant to a single Service name. When
 	// omitted or empty, all Services in the grant's namespace are permitted.
 	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	// +optional
 	Name *string `json:"name,omitempty"`
 	// usernames optionally restricts the grant to specific backend login usernames

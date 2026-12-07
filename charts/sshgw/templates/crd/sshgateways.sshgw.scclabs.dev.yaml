@@ -28,9 +28,17 @@ spec:
     - jsonPath: .status.addresses[0]
       name: Address
       type: string
+    - jsonPath: .status.conditions[?(@.type=='Programmed')].status
+      name: Programmed
+      priority: 1
+      type: string
     - jsonPath: .status.conditions[?(@.type=='Ready')].status
       name: Ready
       type: string
+    - jsonPath: .status.configShards
+      name: Shards
+      priority: 1
+      type: integer
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -986,6 +994,7 @@ spec:
                   authentication (works with LoadBalancer, NodePort, and ClusterIP + PROXY
                   protocol). Empty allows all sources not matched by deniedCIDRs.
                 items:
+                  maxLength: 64
                   type: string
                 maxItems: 64
                 type: array
@@ -1025,6 +1034,7 @@ spec:
                       persistentVolumeClaimName names an existing PersistentVolumeClaim in the
                       gateway namespace to store recordings. Mutually exclusive with emptyDir.
                     maxLength: 253
+                    pattern: ^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                     type: string
                   usernameAsSubdir:
                     default: true
@@ -1050,6 +1060,7 @@ spec:
                   level, enforced fail-closed by the sshgw proxy before authentication
                   (takes precedence over allowedCIDRs).
                 items:
+                  maxLength: 64
                   type: string
                 maxItems: 64
                 type: array
@@ -1081,6 +1092,7 @@ spec:
                   to serve alongside the primary Ed25519 host key. Ed25519 keys are rejected
                   to prevent overwriting the primary host key.
                 maxLength: 253
+                pattern: ^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                 type: string
               failToBan:
                 description: failToBan configures built-in brute-force protection
@@ -1102,6 +1114,7 @@ spec:
                       ignoreIPs lists client IPs or CIDRs exempt from banning. Loopback
                       addresses are always ignored automatically.
                     items:
+                      maxLength: 64
                       type: string
                     maxItems: 64
                     type: array
@@ -1292,6 +1305,7 @@ spec:
                   loadBalancerSourceRanges restricts client IP CIDRs permitted to reach a
                   LoadBalancer Service.
                 items:
+                  maxLength: 64
                   type: string
                 maxItems: 64
                 type: array
@@ -1314,18 +1328,6 @@ spec:
                   metrics configures the sshgw proxy Prometheus metrics endpoint and its
                   internal ClusterIP Service.
                 properties:
-                  collectPipeCreateErrors:
-                    description: |-
-                      collectPipeCreateErrors is retained for API compatibility; the native
-                      sshgw proxy always exposes low-cardinality route and connection metrics
-                      when metrics are enabled.
-                    type: boolean
-                  collectUpstreamAuthFailures:
-                    description: |-
-                      collectUpstreamAuthFailures is retained for API compatibility; the native
-                      sshgw proxy always exposes low-cardinality upstream authentication
-                      failure metrics when metrics are enabled.
-                    type: boolean
                   enabled:
                     description: |-
                       enabled enables the sshgw proxy Prometheus metrics endpoint and exposes
@@ -1779,12 +1781,14 @@ spec:
                   type: string
                 description: nodeSelector constrains gateway pods to nodes with matching
                   labels.
+                maxProperties: 64
                 type: object
               podAnnotations:
                 additionalProperties:
                   type: string
                 description: podAnnotations adds custom annotations to the gateway
                   pod template metadata.
+                maxProperties: 64
                 type: object
               podDisruptionBudget:
                 description: podDisruptionBudget configures a PodDisruptionBudget
@@ -1820,6 +1824,7 @@ spec:
                   type: string
                 description: podLabels adds custom labels to the gateway pod template
                   metadata.
+                maxProperties: 64
                 type: object
               priorityClassName:
                 description: priorityClassName assigns a PriorityClass to the gateway
@@ -1836,6 +1841,7 @@ spec:
                       allowedAddresses lists the trusted proxy IPs or CIDRs permitted to send
                       PROXY protocol headers. Required when enabled is true.
                     items:
+                      maxLength: 64
                       type: string
                     maxItems: 64
                     type: array
@@ -1869,6 +1875,7 @@ spec:
                       ignoreIPs lists client IPs or CIDRs exempt from rate limiting. Loopback
                       addresses (127.0.0.1/32, ::1/128) are always ignored automatically.
                     items:
+                      maxLength: 64
                       type: string
                     maxItems: 64
                     type: array
@@ -1971,6 +1978,7 @@ spec:
                 description: |-
                   serviceAnnotations sets extra annotations on the materialized gateway Service
                   (e.g. cloud load-balancer parameters).
+                maxProperties: 64
                 type: object
               serviceType:
                 default: LoadBalancer

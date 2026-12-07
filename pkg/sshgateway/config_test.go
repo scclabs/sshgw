@@ -48,6 +48,9 @@ const (
 	testDenyCIDR16  = "10.1.0.0/16"
 	testShard0File  = "routes-00.dat"
 	testOfficeCIDR  = "203.0.113.0/24"
+	testBackendRef  = "ns/svc"
+	testNSProd      = "prod"
+	testNSEvil      = "evil"
 )
 
 func TestBuildPlanForRule(t *testing.T) {
@@ -412,5 +415,240 @@ func TestIsValidUsernameAndParsePort(t *testing.T) {
 		if _, ok := ParsePort(bad); ok {
 			t.Errorf("ParsePort(%q) = true, want false", bad)
 		}
+	}
+}
+
+func TestBuildDisabledReservationAntiSquatting(t *testing.T) {
+	key := clientKey(t)
+	hk := hostKey(t)
+
+	// Valid controller-style disabled route (Backend == "", HostKey == nil, BackendRef != "")
+	// MUST reserve its username against newer routes.
+	validDisabled := route("ns", "valid-disabled", time.Unix(1, 0), Rule{
+		Usernames:      []string{"keep-disabled"},
+		AuthorizedKeys: []string{key},
+		BackendRef:     testBackendRef,
+		BackendUser:    testBackendUser,
+	})
+	validDisabled.Disabled = true
+
+	// Invalid disabled routes MUST NOT reserve usernames (blocks squatting).
+	squatCases := []struct {
+		name string
+		user string
+		rule Rule
+	}{
+		{
+			name: "disabled-ref-not-permitted",
+			user: "sq-ref",
+			rule: Rule{
+				Usernames:       []string{"sq-ref"},
+				AuthorizedKeys:  []string{key},
+				RefNotPermitted: true,
+				BackendRef:      "prod/db",
+				BackendUser:     testBackendUser,
+			},
+		},
+		{
+			name: "disabled-bad-key",
+			user: "sq-key",
+			rule: Rule{
+				Usernames:      []string{"sq-key"},
+				AuthorizedKeys: []string{"not-a-key"},
+				BackendRef:     testBackendRef,
+				BackendUser:    testBackendUser,
+			},
+		},
+		{
+			name: "disabled-empty-keys",
+			user: "sq-emptykey",
+			rule: Rule{
+				Usernames:   []string{"sq-emptykey"},
+				BackendRef:  testBackendRef,
+				BackendUser: testBackendUser,
+			},
+		},
+		{
+			name: "disabled-bad-cidr",
+			user: "sq-cidr",
+			rule: Rule{
+				Usernames:      []string{"sq-cidr"},
+				AuthorizedKeys: []string{key},
+				AllowedCIDRs:   []string{"999.0.0.0/8"},
+				BackendRef:     testBackendRef,
+				BackendUser:    testBackendUser,
+			},
+		},
+		{
+			name: "disabled-no-backend-ref",
+			user: "sq-nobackend",
+			rule: Rule{
+				Usernames:      []string{"sq-nobackend"},
+				AuthorizedKeys: []string{key},
+				BackendUser:    testBackendUser,
+			},
+		},
+		{
+			name: "disabled-bad-backend-user",
+			user: "sq-baduser",
+			rule: Rule{
+				Usernames:      []string{"sq-baduser"},
+				AuthorizedKeys: []string{key},
+				BackendRef:     testBackendRef,
+				BackendUser:    "Bad User!",
+			},
+		},
+		{
+			name: "disabled-invalid-inline-hostkey",
+			user: "sq-badhk",
+			rule: Rule{
+				Usernames:            []string{"sq-badhk"},
+				AuthorizedKeys:       []string{key},
+				BackendRef:           testBackendRef,
+				BackendUser:          testBackendUser,
+				HostKeyInlineInvalid: true,
+			},
+		},
+	}
+
+	// Mixed active-transient + invalid-disabled rule: active rule reserves, invalid disabled does not.
+	mixed := route("ns", "mixed", time.Unix(1, 0),
+		Rule{
+			Usernames:      []string{"mix-active"},
+			AuthorizedKeys: []string{key},
+			BackendRef:     "ns/missing-svc",
+			BackendUser:    testBackendUser,
+		},
+		Rule{
+			Disabled:        true,
+			Usernames:       []string{"mix-squat"},
+			AuthorizedKeys:  []string{key},
+			RefNotPermitted: true,
+			BackendRef:      "other/svc",
+			BackendUser:     testBackendUser,
+		},
+	)
+
+	routes := make([]Route, 0, 2+2*len(squatCases)+3)
+	routes = append(routes, validDisabled, mixed)
+	for _, sc := range squatCases {
+		r := route(testNSEvil, sc.name, time.Unix(1, 0), sc.rule)
+		r.Disabled = true
+		routes = append(routes, r)
+		routes = append(routes, route(testNSProd, "legit-"+sc.user, time.Unix(2, 0), Rule{
+			Usernames:      []string{sc.user},
+			AuthorizedKeys: []string{key},
+			Backend:        testBackend,
+			BackendUser:    testBackendUser,
+			HostKey:        hk,
+		}))
+	}
+	routes = append(routes,
+		route(testNSProd, "hijack-disabled", time.Unix(2, 0), Rule{
+			Usernames:      []string{"keep-disabled"},
+			AuthorizedKeys: []string{key},
+			Backend:        testBackend,
+			BackendUser:    testBackendUser,
+			HostKey:        hk,
+		}),
+		route(testNSProd, "hijack-mix-active", time.Unix(2, 0), Rule{
+			Usernames:      []string{"mix-active"},
+			AuthorizedKeys: []string{key},
+			Backend:        testBackend,
+			BackendUser:    testBackendUser,
+			HostKey:        hk,
+		}),
+		route(testNSProd, "legit-mix-squat", time.Unix(2, 0), Rule{
+			Usernames:      []string{"mix-squat"},
+			AuthorizedKeys: []string{key},
+			Backend:        testBackend,
+			BackendUser:    testBackendUser,
+			HostKey:        hk,
+		}),
+	)
+
+	plan := Build(routes)
+	if plan.Problems["prod/hijack-disabled"].Reason != ReasonUsernameConflict {
+		t.Fatalf("hijack-disabled = %+v, want UsernameConflict", plan.Problems["prod/hijack-disabled"])
+	}
+	if plan.Problems["prod/hijack-mix-active"].Reason != ReasonUsernameConflict {
+		t.Fatalf("hijack-mix-active = %+v, want UsernameConflict", plan.Problems["prod/hijack-mix-active"])
+	}
+	if p, rejected := plan.Problems["prod/legit-mix-squat"]; rejected {
+		t.Fatalf("legit-mix-squat rejected (%+v), invalid disabled rule must not reserve", p)
+	}
+	for _, sc := range squatCases {
+		rk := "prod/legit-" + sc.user
+		if p, rejected := plan.Problems[rk]; rejected {
+			t.Fatalf("%s rejected (%+v), want accepted (invalid disabled route %s must not reserve)", rk, p, sc.name)
+		}
+	}
+}
+
+func TestBuildTransientRefReservationValidatesInlineKeysAndPolicies(t *testing.T) {
+	key := clientKey(t)
+	hk := hostKey(t)
+
+	// Missing authorizedKeysFrom WITH malformed inline authorizedKeys must NOT reserve.
+	badInline := route(testNSEvil, "bad-inline-with-src-err", time.Unix(1, 0), Rule{
+		Usernames:           []string{"u-bad-inline"},
+		AuthorizedKeys:      []string{"command=\"id\" " + key},
+		AuthKeysSourceError: "ConfigMap ns/keys not found",
+		Backend:             testBackend,
+		BackendUser:         testBackendUser,
+		HostKey:             hk,
+	})
+	// Missing authorizedKeysFrom WITH NO inline keys IS transient and MUST reserve.
+	transientSrc := route(testNSProd, "transient-src", time.Unix(1, 0), Rule{
+		Usernames:           []string{"u-transient-src"},
+		AuthKeysSourceError: "ConfigMap prod/keys not found",
+		Backend:             testBackend,
+		BackendUser:         testBackendUser,
+		HostKey:             hk,
+	})
+	// Missing backend WITH invalid AccessPolicy CIDR must NOT reserve.
+	badPol := route(testNSEvil, "bad-pol-with-missing-backend", time.Unix(1, 0), Rule{
+		Usernames:      []string{"u-bad-pol"},
+		AuthorizedKeys: []string{key},
+		BackendRef:     "evil/missing",
+		BackendUser:    testBackendUser,
+		AccessPolicies: []AccessPolicy{{AllowListMode: true, AllowedCIDRs: []string{"bad-cidr"}}},
+	})
+
+	plan := Build([]Route{
+		badInline,
+		transientSrc,
+		badPol,
+		route(testNSProd, "claim-bad-inline", time.Unix(2, 0), Rule{
+			Usernames:      []string{"u-bad-inline"},
+			AuthorizedKeys: []string{key},
+			Backend:        testBackend,
+			BackendUser:    testBackendUser,
+			HostKey:        hk,
+		}),
+		route(testNSEvil, "hijack-transient-src", time.Unix(2, 0), Rule{
+			Usernames:      []string{"u-transient-src"},
+			AuthorizedKeys: []string{key},
+			Backend:        testBackend,
+			BackendUser:    testBackendUser,
+			HostKey:        hk,
+		}),
+		route(testNSProd, "claim-bad-pol", time.Unix(2, 0), Rule{
+			Usernames:      []string{"u-bad-pol"},
+			AuthorizedKeys: []string{key},
+			Backend:        testBackend,
+			BackendUser:    testBackendUser,
+			HostKey:        hk,
+		}),
+	})
+
+	if p, rejected := plan.Problems["prod/claim-bad-inline"]; rejected {
+		t.Fatalf("claim-bad-inline rejected (%+v), want accepted", p)
+	}
+	if plan.Problems["evil/hijack-transient-src"].Reason != ReasonUsernameConflict {
+		t.Fatalf("hijack-transient-src = %+v, want UsernameConflict", plan.Problems["evil/hijack-transient-src"])
+	}
+	if p, rejected := plan.Problems["prod/claim-bad-pol"]; rejected {
+		t.Fatalf("claim-bad-pol rejected (%+v), want accepted", p)
 	}
 }

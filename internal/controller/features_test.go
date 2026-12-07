@@ -424,7 +424,12 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 		Expect(k8sClient.Get(ctx, gwSvcKey, svc)).To(Succeed())
 		stableRV := svc.ResourceVersion
 
-		// Adding a second accepted route reconciles the gateway; Service must not be rewritten.
+		deploy := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, gwSvcKey, deploy)).To(Succeed())
+		stableDeployRV := deploy.ResourceVersion
+
+		// Adding a second accepted route reconciles the gateway; neither Service
+		// nor Deployment should be rewritten when only routing shards change.
 		mkRoute("bf-ok-2", "bf-u2", svcName, false)
 		Eventually(func(g Gomega) {
 			gotGW := &v1.SSHGateway{}
@@ -436,6 +441,8 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 		Expect(k8sClient.Get(ctx, gwSvcKey, svc)).To(Succeed())
 		Expect(svc.ResourceVersion).To(Equal(stableRV))
 		Expect(svc.Annotations).To(HaveKeyWithValue(testForeignLBAnn, testForeignLBPool))
+		Expect(k8sClient.Get(ctx, gwSvcKey, deploy)).To(Succeed())
+		Expect(deploy.ResourceVersion).To(Equal(stableDeployRV))
 
 		// Updating serviceAnnotations updates managed keys while still preserving foreign annotation.
 		updateGatewaySpec(gwName, func(s *v1.SSHGatewaySpec) {
@@ -531,10 +538,8 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 		gw.Spec.IPFamilyPolicy = new(corev1.IPFamilyPolicySingleStack)
 		gw.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol}
 		gw.Spec.Metrics = &v1.SSHGatewayMetricsSpec{
-			Enabled:                     true,
-			Port:                        9105,
-			CollectPipeCreateErrors:     true,
-			CollectUpstreamAuthFailures: true,
+			Enabled: true,
+			Port:    9105,
 		}
 		gw.Spec.FailToBan = &v1.SSHGatewayFailToBanSpec{
 			Enabled:     true,
@@ -1311,6 +1316,44 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 			g.Expect(sec.Annotations).NotTo(HaveKey(naming.AnnotationIdentityRotationPhase))
 			g.Expect(sec.Data).NotTo(HaveKey(sshgateway.SSHIdentityPrevPrivateKeyKey))
 			g.Expect(string(sec.Data[sshgateway.SSHIdentityAuthorizedKeysKey])).To(Equal(nextPubLine + "\n"))
+		}, timeout, interval).Should(Succeed())
+	})
+
+	It("transitions gateway Service cleanly from LoadBalancer (Local) to ClusterIP", func() {
+		const gwName = "feat-lb-to-cip"
+		gw := sshGatewayObject(gwName)
+		gw.Spec.ServiceType = corev1.ServiceTypeLoadBalancer
+		gw.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyLocal
+		Expect(k8sClient.Create(ctx, gw)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, gw))).To(Succeed())
+		})
+
+		svcKey := client.ObjectKey{Namespace: configNamespace, Name: naming.SSHGatewayName(gwName)}
+		Eventually(func(g Gomega) {
+			svc := &corev1.Service{}
+			g.Expect(k8sClient.Get(ctx, svcKey, svc)).To(Succeed())
+			g.Expect(svc.Spec.Type).To(Equal(corev1.ServiceTypeLoadBalancer))
+			g.Expect(svc.Spec.ExternalTrafficPolicy).To(Equal(corev1.ServiceExternalTrafficPolicyLocal))
+			g.Expect(svc.Spec.Ports[0].NodePort).To(BeNumerically(">", 0))
+			g.Expect(svc.Spec.HealthCheckNodePort).To(BeNumerically(">", 0))
+		}, timeout, interval).Should(Succeed())
+
+		updateGatewaySpec(gwName, func(s *v1.SSHGatewaySpec) {
+			s.ServiceType = corev1.ServiceTypeClusterIP
+			s.ExternalTrafficPolicy = ""
+		})
+
+		Eventually(func(g Gomega) {
+			svc := &corev1.Service{}
+			g.Expect(k8sClient.Get(ctx, svcKey, svc)).To(Succeed())
+			g.Expect(svc.Spec.Type).To(Equal(corev1.ServiceTypeClusterIP))
+			g.Expect(svc.Spec.ExternalTrafficPolicy).To(BeEmpty())
+			g.Expect(svc.Spec.HealthCheckNodePort).To(Equal(int32(0)))
+			g.Expect(svc.Spec.Ports[0].NodePort).To(Equal(int32(0)))
+			prog := gatewayCondition(gwName, v1.SSHConditionProgrammed)
+			g.Expect(prog).NotTo(BeNil())
+			g.Expect(prog.Status).To(Equal(metav1.ConditionTrue))
 		}, timeout, interval).Should(Succeed())
 	})
 })

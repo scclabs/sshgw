@@ -55,6 +55,7 @@ type SSHObjectKeySelector struct {
 	// name of the ConfigMap or Secret in the same namespace as the SSHRoute.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	Name string `json:"name"`
 	// key in the ConfigMap or Secret data holding an authorized_keys block.
 	// Defaults to "authorized_keys".
@@ -83,6 +84,7 @@ type SSHBackendRef struct {
 	// that sshd and the gateway pins it.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Name string `json:"name"`
 	// namespace of the backend Service. Defaults to the SSHRoute's namespace.
 	// Cross-namespace references require a matching SSHReferenceGrant in the
@@ -137,11 +139,13 @@ type SSHRouteRule struct {
 	// deniedCIDRs.
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=64
 	AllowedCIDRs []string `json:"allowedCIDRs,omitempty"`
 	// deniedCIDRs blocks incoming client source IPv4/IPv6 CIDRs, enforced
 	// fail-closed by the sshgw proxy (takes precedence over allowedCIDRs).
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=64
 	DeniedCIDRs []string `json:"deniedCIDRs,omitempty"`
 	// backendRefs is the backend. Exactly one is supported.
 	// +kubebuilder:validation:MinItems=1
@@ -205,6 +209,7 @@ type SSHRouteStatus struct {
 // +kubebuilder:resource:shortName=sroute,categories=sshgw
 // +kubebuilder:printcolumn:name="Endpoint",type=string,JSONPath=`.status.endpoint`
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.parents[0].conditions[?(@.type=='Accepted')].status`
+// +kubebuilder:printcolumn:name="ResolvedRefs",type=string,JSONPath=`.status.parents[0].conditions[?(@.type=='ResolvedRefs')].status`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // SSHRoute attaches SSH connections to a backend Service (in its namespace, or

@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1 "github.com/scclabs/sshgw/api/v1alpha1"
 	"github.com/scclabs/sshgw/pkg/sshgateway"
@@ -59,6 +60,9 @@ type SSHRouteReconciler struct {
 	WatchNamespace string
 	// MaxConcurrentReconciles bounds parallel SSHRoute reconciles.
 	MaxConcurrentReconciles int
+	// StateCache is shared with SSHGatewayReconciler so gateway-level
+	// MaxTotalConfigBytes rejections surface on SSHRoute status. Optional.
+	StateCache *GatewayStateCache
 	// Recorder emits Kubernetes Events on condition transitions.
 	Recorder events.EventRecorder
 	// Now returns the current time; defaults to time.Now when nil.
@@ -131,6 +135,11 @@ func (r *SSHRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		)
 		if err != nil {
 			return ctrl.Result{}, err
+		}
+		if acceptProblem.Reason == "" && r.StateCache != nil {
+			if sizeProb, overflow := r.StateCache.ConfigTooLargeProblem(verdict.gw.Name, req.NamespacedName); overflow {
+				acceptProblem = sizeProb
+			}
 		}
 		trackExpiry(nextExpiry)
 		routeConditionsDetailed(&ps.Conditions, route.Generation, acceptProblem, refProblem)
@@ -312,6 +321,52 @@ func mergeParents(existing, ours []v1.RouteParentStatus) []v1.RouteParentStatus 
 	return append(out, ours...)
 }
 
+func routeMultiObjectHandler(
+	mapFn func(context.Context, ...client.Object) []reconcile.Request,
+) handler.EventHandler {
+	enqueue := func(q workqueue.TypedRateLimitingInterface[reconcile.Request], reqs []reconcile.Request) {
+		for _, req := range reqs {
+			q.Add(req)
+		}
+	}
+	return handler.Funcs{
+		CreateFunc: func(ctx context.Context, ev event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(q, mapFn(ctx, ev.Object))
+		},
+		UpdateFunc: func(ctx context.Context, ev event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(q, mapFn(ctx, ev.ObjectOld, ev.ObjectNew))
+		},
+		DeleteFunc: func(ctx context.Context, ev event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(q, mapFn(ctx, ev.Object))
+		},
+		GenericFunc: func(ctx context.Context, ev event.GenericEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(q, mapFn(ctx, ev.Object))
+		},
+	}
+}
+
+func routeNamespaceWatchHandler(c client.Reader, gwNS string) handler.EventHandler {
+	enqueue := func(q workqueue.TypedRateLimitingInterface[reconcile.Request], reqs []reconcile.Request) {
+		for _, req := range reqs {
+			q.Add(req)
+		}
+	}
+	return handler.Funcs{
+		CreateFunc: func(ctx context.Context, ev event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(q, routesForNamespaceUpdate(ctx, c, gwNS, nil, ev.Object))
+		},
+		UpdateFunc: func(ctx context.Context, ev event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(q, routesForNamespaceUpdate(ctx, c, gwNS, ev.ObjectOld, ev.ObjectNew))
+		},
+		DeleteFunc: func(ctx context.Context, ev event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(q, routesForNamespaceUpdate(ctx, c, gwNS, ev.Object, nil))
+		},
+		GenericFunc: func(ctx context.Context, ev event.GenericEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(q, routesForNamespaceUpdate(ctx, c, gwNS, nil, ev.Object))
+		},
+	}
+}
+
 // SetupWithManager watches the routes and everything they are planned from:
 // gateways, classes, namespaces (for selectors), conflicting username siblings,
 // backend Services and host key Secrets, authorizedKeysFrom ConfigMaps and
@@ -328,56 +383,21 @@ func (r *SSHRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	forClass := func(ctx context.Context, obj client.Object) []reconcile.Request {
 		return routesForClass(ctx, c, r.GatewayNamespace, obj)
 	}
-	inNamespace := func(ctx context.Context, obj client.Object) []reconcile.Request {
-		return routesInNamespace(ctx, c, obj)
-	}
-	enqueue := func(q workqueue.TypedRateLimitingInterface[reconcile.Request], reqs []reconcile.Request) {
-		for _, req := range reqs {
-			q.Add(req)
-		}
-	}
-	conflicts := handler.Funcs{
-		CreateFunc: func(
-			ctx context.Context,
-			ev event.CreateEvent,
-			q workqueue.TypedRateLimitingInterface[reconcile.Request],
-		) {
-			enqueue(q, conflictingRoutes(ctx, c, ev.Object))
-		},
-		UpdateFunc: func(
-			ctx context.Context,
-			ev event.UpdateEvent,
-			q workqueue.TypedRateLimitingInterface[reconcile.Request],
-		) {
-			enqueue(q, conflictingRoutes(ctx, c, ev.ObjectOld, ev.ObjectNew))
-		},
-		DeleteFunc: func(
-			ctx context.Context,
-			ev event.DeleteEvent,
-			q workqueue.TypedRateLimitingInterface[reconcile.Request],
-		) {
-			enqueue(q, conflictingRoutes(ctx, c, ev.Object))
-		},
-		GenericFunc: func(
-			ctx context.Context,
-			ev event.GenericEvent,
-			q workqueue.TypedRateLimitingInterface[reconcile.Request],
-		) {
-			enqueue(q, conflictingRoutes(ctx, c, ev.Object))
-		},
-	}
+	conflicts := routeMultiObjectHandler(func(ctx context.Context, objs ...client.Object) []reconcile.Request {
+		return conflictingRoutesForGatewayNS(ctx, c, r.GatewayNamespace, objs...)
+	})
 	backend := func(ctx context.Context, obj client.Object) []reconcile.Request {
-		return backendRequests(ctx, c, obj)
+		return backendRequestsForGatewayNS(ctx, c, r.GatewayNamespace, obj)
 	}
 	secretRoutes := func(ctx context.Context, obj client.Object) []reconcile.Request {
-		return secretRouteRequests(ctx, c, obj)
+		return secretRouteRequests(ctx, c, r.GatewayNamespace, obj)
 	}
 	authKeysCM := func(ctx context.Context, obj client.Object) []reconcile.Request {
-		return authorizedKeysSourceRequests(ctx, c, obj)
+		return authorizedKeysSourceRequests(ctx, c, r.GatewayNamespace, obj)
 	}
-	refGrant := func(ctx context.Context, obj client.Object) []reconcile.Request {
-		return referenceGrantRequests(ctx, c, obj)
-	}
+	refGrant := routeMultiObjectHandler(func(ctx context.Context, objs ...client.Object) []reconcile.Request {
+		return referenceGrantRequestsObjects(ctx, c, r.GatewayNamespace, objs...)
+	})
 
 	b := ctrl.NewControllerManagedBy(mgr).
 		Named("sshroute").
@@ -393,13 +413,16 @@ func (r *SSHRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(secretForRoutesPredicate())).
 		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(authKeysCM),
 			builder.WithPredicates(authorizedKeysConfigMapPredicate(r.GatewayNamespace))).
-		Watches(&v1.SSHReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(refGrant),
+		Watches(&v1.SSHReferenceGrant{}, refGrant,
 			builder.WithPredicates(referenceGrantSpecChangedPredicate()))
+	if r.StateCache != nil && r.StateCache.RouteEvents() != nil {
+		b = b.WatchesRawSource(source.Channel(r.StateCache.RouteEvents(), &handler.EnqueueRequestForObject{}))
+	}
 	if r.WatchNamespace == "" {
 		b = b.
 			Watches(&v1.SSHGatewayClass{}, handler.EnqueueRequestsFromMapFunc(forClass),
 				builder.WithPredicates(generationOrDeletionPredicate())).
-			Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(inNamespace),
+			Watches(&corev1.Namespace{}, routeNamespaceWatchHandler(c, r.GatewayNamespace),
 				builder.WithPredicates(namespaceLabelsChangedPredicate()))
 	}
 	return b.Complete(r)

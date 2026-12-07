@@ -41,7 +41,6 @@ import (
 
 const (
 	testAliceUser      = "alice"
-	kindSSHGateway     = "SSHGateway"
 	testOlderRouteName = "older"
 )
 

@@ -396,12 +396,25 @@ func (r *SSHGatewayReconciler) validateExtraHostKey(
 	if secretName == naming.SSHHostKeySecret(naming.SSHGatewayName(gw.Name)) {
 		return nil, "", v1.SSHReasonInvalid, "extraHostKeySecretName must not reference the gateway primary host key Secret", nil
 	}
+	if strings.HasPrefix(secretName, sshgwNamePrefix) && strings.HasSuffix(secretName, hostKeySecretSuffix) {
+		return nil, "", v1.SSHReasonInvalid,
+			"extraHostKeySecretName must not reference another SSHGateway primary host key Secret", nil
+	}
 	sec, found, err := r.fetchGatewaySecret(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: secretName})
 	if err != nil {
 		return nil, "", "", "", err
 	}
 	if !found {
 		return nil, "", v1.SSHReasonInvalid, fmt.Sprintf("extraHostKeySecretName Secret %q not found", secretName), nil
+	}
+	if ctrlRef := metav1.GetControllerOf(sec); ctrlRef != nil &&
+		ctrlRef.Kind == kindSSHGateway && ctrlRef.UID != gw.UID {
+		return nil, "", v1.SSHReasonInvalid,
+			fmt.Sprintf("extraHostKeySecretName Secret %q is owned by another SSHGateway", secretName), nil
+	}
+	if ownerGW := sec.Labels[naming.LabelSSHGateway]; ownerGW != "" && ownerGW != gw.Name {
+		return nil, "", v1.SSHReasonInvalid,
+			fmt.Sprintf("extraHostKeySecretName Secret %q belongs to another SSHGateway", secretName), nil
 	}
 	if sec.Type != "" && sec.Type != corev1.SecretTypeOpaque {
 		return nil, "", v1.SSHReasonInvalid,
@@ -541,6 +554,89 @@ func hashConfigMapData(data map[string]string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// checkResourceOwnership prevents an SSHGateway from hijacking or overwriting
+// an existing resource owned by another controller/SSHGateway or an unmanaged
+// pre-existing resource (e.g. a naming collision between gateway "a" and "a-metrics").
+func checkResourceOwnership(gw *v1.SSHGateway, existing client.Object, kind string) error {
+	if metav1.IsControlledBy(existing, gw) {
+		return nil
+	}
+	if metav1.GetControllerOf(existing) != nil {
+		return fmt.Errorf("%s %q in namespace %q is owned by another controller",
+			kind, existing.GetName(), existing.GetNamespace())
+	}
+	if existing.GetLabels()[naming.LabelManagedBy] != naming.ManagedBy {
+		return fmt.Errorf("%s %q in namespace %q is not owned by SSHGateway %q",
+			kind, existing.GetName(), existing.GetNamespace(), gw.Name)
+	}
+	if ownerGW := existing.GetLabels()[naming.LabelSSHGateway]; ownerGW != "" && ownerGW != gw.Name {
+		return fmt.Errorf("%s %q in namespace %q belongs to another SSHGateway %q",
+			kind, existing.GetName(), existing.GetNamespace(), ownerGW)
+	}
+	return nil
+}
+
+// prepareServiceTypeTransition clears server-defaulted LoadBalancer/NodePort
+// fields (such as allocated nodePort, healthCheckNodePort, and
+// allocateLoadBalancerNodePorts owned by kube-apiserver) via JSON Merge Patch
+// before Server-Side Apply so transitions to ClusterIP, NodePort, or
+// ExternalTrafficPolicy=Cluster succeed cleanly.
+func prepareServiceTypeTransition(
+	ctx context.Context,
+	c client.Client,
+	existing, desired *corev1.Service,
+) error {
+	const (
+		fieldExternalTrafficPolicy = "externalTrafficPolicy"
+		fieldHealthCheckNodePort   = "healthCheckNodePort"
+	)
+	var specPatch map[string]any
+	switch {
+	case existing.Spec.Type != corev1.ServiceTypeClusterIP && desired.Spec.Type == corev1.ServiceTypeClusterIP:
+		specPatch = map[string]any{
+			"type":                          corev1.ServiceTypeClusterIP,
+			fieldExternalTrafficPolicy:      nil,
+			fieldHealthCheckNodePort:        nil,
+			"allocateLoadBalancerNodePorts": nil,
+			"loadBalancerSourceRanges":      nil,
+			"loadBalancerClass":             nil,
+			"loadBalancerIP":                nil,
+			"ports":                         desired.Spec.Ports,
+		}
+	case existing.Spec.Type == corev1.ServiceTypeLoadBalancer && desired.Spec.Type == corev1.ServiceTypeNodePort:
+		specPatch = map[string]any{
+			"type":                          corev1.ServiceTypeNodePort,
+			fieldExternalTrafficPolicy:      desired.Spec.ExternalTrafficPolicy,
+			fieldHealthCheckNodePort:        nil,
+			"allocateLoadBalancerNodePorts": nil,
+			"loadBalancerSourceRanges":      nil,
+			"loadBalancerClass":             nil,
+			"loadBalancerIP":                nil,
+		}
+	case existing.Spec.Type == corev1.ServiceTypeLoadBalancer &&
+		desired.Spec.Type == corev1.ServiceTypeLoadBalancer &&
+		existing.Spec.ExternalTrafficPolicy == corev1.ServiceExternalTrafficPolicyLocal &&
+		desired.Spec.ExternalTrafficPolicy == corev1.ServiceExternalTrafficPolicyCluster:
+		specPatch = map[string]any{
+			fieldExternalTrafficPolicy: corev1.ServiceExternalTrafficPolicyCluster,
+			fieldHealthCheckNodePort:   nil,
+		}
+	default:
+		return nil
+	}
+	data, err := json.Marshal(map[string]any{"spec": specPatch})
+	if err != nil {
+		return err
+	}
+	target := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: existing.Namespace,
+			Name:      existing.Name,
+		},
+	}
+	return c.Patch(ctx, target, client.RawPatch(types.MergePatchType, data))
+}
+
 func (r *SSHGatewayReconciler) reconcileService(
 	ctx context.Context,
 	gw *v1.SSHGateway,
@@ -555,13 +651,24 @@ func (r *SSHGatewayReconciler) reconcileService(
 	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, err
 	}
-	if err := controllerutil.SetControllerReference(gw, desired, r.Scheme); err != nil {
+	if err == nil {
+		if ownErr := checkResourceOwnership(gw, existing, kindService); ownErr != nil {
+			return nil, ownErr
+		}
+	}
+	desiredCopy := desired.DeepCopy()
+	if err := controllerutil.SetControllerReference(gw, desiredCopy, r.Scheme); err != nil {
 		return nil, err
 	}
-	if err := apply(ctx, r.Client, desired); err != nil {
+	if err == nil {
+		if transErr := prepareServiceTypeTransition(ctx, r.Client, existing, desiredCopy); transErr != nil {
+			return nil, transErr
+		}
+	}
+	if err := apply(ctx, r.Client, desiredCopy); err != nil {
 		return nil, err
 	}
-	return desired, nil
+	return desiredCopy, nil
 }
 
 func (r *SSHGatewayReconciler) reconcileMetricsService(ctx context.Context, gw *v1.SSHGateway) error {
@@ -571,7 +678,9 @@ func (r *SSHGatewayReconciler) reconcileMetricsService(ctx context.Context, gw *
 			ObjectMeta: metav1.ObjectMeta{Namespace: gw.Namespace, Name: name},
 		})
 	}
-	desired := proxyMetricsService(gw, name)
+	desired := r.StateCache.desiredMetricsService(gw, func() *corev1.Service {
+		return proxyMetricsService(gw, name)
+	})
 	_, err := r.reconcileService(ctx, gw, desired)
 	return err
 }
@@ -581,29 +690,57 @@ func (r *SSHGatewayReconciler) reconcileConfigShards(
 	gw *v1.SSHGateway,
 	shards []sshgateway.ConfigShard,
 ) error {
+	planned := make([]plannedShard, len(shards))
+	for i, s := range shards {
+		fileName := s.FileName
+		if fileName == "" {
+			fileName = sshgateway.RouteShardFileName(s.Index)
+		}
+		planned[i] = plannedShard{
+			Index:      s.Index,
+			FileName:   fileName,
+			ConfigHash: hashSingleConfigMapEntry(fileName, s.Data),
+			DataDigest: configMapDataDigestBytes(s.Data),
+			SizeBytes:  len(s.Data),
+			Data:       s.Data,
+			shardCount: len(shards),
+		}
+	}
+	return r.reconcilePlannedConfigShards(ctx, gw, planned)
+}
+
+func (r *SSHGatewayReconciler) reconcilePlannedConfigShards(
+	ctx context.Context,
+	gw *v1.SSHGateway,
+	shards []plannedShard,
+) error {
 	keep := make(map[string]struct{}, len(shards))
 	// Upsert non-zero shards before shard 0 so scaling up creates new shard
 	// ConfigMaps before shard 0 shrinks, while scaling down updates shard 0
 	// before stale shards are deleted below.
-	for _, shard := range shards {
-		if shard.Index == 0 {
+	for i := range shards {
+		if shards[i].Index == 0 {
 			continue
 		}
-		cm := proxyConfigShardMap(gw, shard)
-		keep[cm.Name] = struct{}{}
-		if err := r.reconcileConfigMap(ctx, gw, cm); err != nil {
+		cmName := naming.SSHGatewayConfigShardName(gw.Name, shards[i].Index)
+		keep[cmName] = struct{}{}
+		if err := r.reconcilePlannedConfigShard(ctx, gw, cmName, &shards[i]); err != nil {
 			return err
 		}
 	}
-	for _, shard := range shards {
-		if shard.Index != 0 {
+	for i := range shards {
+		if shards[i].Index != 0 {
 			continue
 		}
-		cm := proxyConfigShardMap(gw, shard)
-		keep[cm.Name] = struct{}{}
-		if err := r.reconcileConfigMap(ctx, gw, cm); err != nil {
+		cmName := naming.SSHGatewayConfigShardName(gw.Name, shards[i].Index)
+		keep[cmName] = struct{}{}
+		if err := r.reconcilePlannedConfigShard(ctx, gw, cmName, &shards[i]); err != nil {
 			return err
 		}
+	}
+
+	if r.StateCache != nil && r.StateCache.CanSkipOrphanShardList(gw.Name, len(shards)) {
+		return nil
 	}
 
 	list := &corev1.ConfigMapList{}
@@ -627,7 +764,86 @@ func (r *SSHGatewayReconciler) reconcileConfigShards(
 			return err
 		}
 	}
+	if r.StateCache != nil {
+		r.StateCache.MarkShardsApplied(gw.Name, len(shards))
+	}
 	return nil
+}
+
+func (r *SSHGatewayReconciler) reconcilePlannedConfigShard(
+	ctx context.Context,
+	gw *v1.SSHGateway,
+	cmName string,
+	shard *plannedShard,
+) error {
+	key := types.NamespacedName{Namespace: gw.Namespace, Name: cmName}
+	existing := &corev1.ConfigMap{}
+	err := r.Get(ctx, key, existing)
+	exists := err == nil
+	if exists && plannedConfigMapMatches(gw, existing, shard) {
+		return nil
+	}
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	if exists {
+		if ownErr := checkResourceOwnership(gw, existing, kindConfigMap); ownErr != nil {
+			return ownErr
+		}
+	}
+	data, err := shard.Materialize()
+	if err != nil {
+		return err
+	}
+	desired := proxyPlannedConfigShardMap(gw, cmName, shard, data)
+	if err := controllerutil.SetControllerReference(gw, desired, r.Scheme); err != nil {
+		return err
+	}
+	var current *corev1.ConfigMap
+	if exists {
+		current = existing
+	} else if r.StateCache != nil {
+		// Mark dirty before creating a new shard so partial-failure scale-ups
+		// cannot skip orphan cleanup on a subsequent reconcile.
+		r.StateCache.MarkShardsDirty(gw.Name)
+	}
+	return upsertConfigMap(ctx, r.Client, current, desired)
+}
+
+func plannedConfigMapMatches(gw *v1.SSHGateway, existing *corev1.ConfigMap, shard *plannedShard) bool {
+	if !metav1.IsControlledBy(existing, gw) ||
+		len(existing.Labels) != 4 ||
+		existing.Labels[naming.LabelManagedBy] != naming.ManagedBy ||
+		existing.Labels[naming.LabelComponent] != naming.ComponentSSHGateway ||
+		existing.Labels[naming.LabelSSHGateway] != gw.Name ||
+		existing.Labels[naming.LabelConfigShard] != strconv.Itoa(shard.Index) ||
+		existing.Annotations[naming.AnnotationConfigHash] != shard.ConfigHash ||
+		len(existing.Data) != 1 {
+		return false
+	}
+	got, ok := existing.Data[shard.FileName]
+	return ok && configMapDataMatchesDigest(got, shard.DataDigest)
+}
+
+func proxyPlannedConfigShardMap(
+	gw *v1.SSHGateway,
+	cmName string,
+	shard *plannedShard,
+	data []byte,
+) *corev1.ConfigMap {
+	lbls := proxyLabels(gw)
+	lbls[naming.LabelConfigShard] = strconv.Itoa(shard.Index)
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: gw.Namespace,
+			Name:      cmName,
+			Labels:    lbls,
+			Annotations: map[string]string{
+				naming.AnnotationConfigHash: shard.ConfigHash,
+			},
+		},
+		Data: map[string]string{shard.FileName: string(data)},
+	}
 }
 
 func (r *SSHGatewayReconciler) reconcileConfigMap(
@@ -643,20 +859,20 @@ func (r *SSHGatewayReconciler) reconcileConfigMap(
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
-	if err == nil &&
-		!metav1.IsControlledBy(existing, gw) &&
-		(metav1.GetControllerOf(existing) != nil || existing.Labels[naming.LabelManagedBy] != naming.ManagedBy) {
-		return fmt.Errorf("ConfigMap %q in namespace %q is not owned by SSHGateway %q",
-			desired.Name, desired.Namespace, gw.Name)
+	if err == nil {
+		if ownErr := checkResourceOwnership(gw, existing, kindConfigMap); ownErr != nil {
+			return ownErr
+		}
 	}
-	if err := controllerutil.SetControllerReference(gw, desired, r.Scheme); err != nil {
+	desiredCopy := desired.DeepCopy()
+	if err := controllerutil.SetControllerReference(gw, desiredCopy, r.Scheme); err != nil {
 		return err
 	}
 	var current *corev1.ConfigMap
 	if err == nil {
 		current = existing
 	}
-	return upsertConfigMap(ctx, r.Client, current, desired)
+	return upsertConfigMap(ctx, r.Client, current, desiredCopy)
 }
 
 func configMapMatches(gw *v1.SSHGateway, existing, desired *corev1.ConfigMap) bool {
@@ -689,13 +905,19 @@ func (r *SSHGatewayReconciler) reconcileDeployment(
 	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, err
 	}
-	if err := controllerutil.SetControllerReference(gw, desired, r.Scheme); err != nil {
+	if err == nil {
+		if ownErr := checkResourceOwnership(gw, existing, kindDeployment); ownErr != nil {
+			return nil, ownErr
+		}
+	}
+	desiredCopy := desired.DeepCopy()
+	if err := controllerutil.SetControllerReference(gw, desiredCopy, r.Scheme); err != nil {
 		return nil, err
 	}
-	if err := apply(ctx, r.Client, desired); err != nil {
+	if err := apply(ctx, r.Client, desiredCopy); err != nil {
 		return nil, err
 	}
-	return desired, nil
+	return desiredCopy, nil
 }
 
 func (r *SSHGatewayReconciler) reconcilePDB(ctx context.Context, gw *v1.SSHGateway, name string) error {
@@ -707,17 +929,25 @@ func (r *SSHGatewayReconciler) reconcilePDB(ctx context.Context, gw *v1.SSHGatew
 	key := types.NamespacedName{Namespace: gw.Namespace, Name: name}
 	existing := &policyv1.PodDisruptionBudget{}
 	err := r.Get(ctx, key, existing)
-	desired := proxyPDB(gw, name)
+	desired := r.StateCache.desiredPDB(gw, func() *policyv1.PodDisruptionBudget {
+		return proxyPDB(gw, name)
+	})
 	if err == nil && pdbMatches(gw, existing, desired) {
 		return nil
 	}
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
-	if err := controllerutil.SetControllerReference(gw, desired, r.Scheme); err != nil {
+	if err == nil {
+		if ownErr := checkResourceOwnership(gw, existing, kindPDB); ownErr != nil {
+			return ownErr
+		}
+	}
+	desiredCopy := desired.DeepCopy()
+	if err := controllerutil.SetControllerReference(gw, desiredCopy, r.Scheme); err != nil {
 		return err
 	}
-	return apply(ctx, r.Client, desired)
+	return apply(ctx, r.Client, desiredCopy)
 }
 
 func (r *SSHGatewayReconciler) reconcileNetworkPolicy(
@@ -735,17 +965,25 @@ func (r *SSHGatewayReconciler) reconcileNetworkPolicy(
 	key := types.NamespacedName{Namespace: gw.Namespace, Name: name}
 	existing := &networkingv1.NetworkPolicy{}
 	err := r.Get(ctx, key, existing)
-	desired := proxyNetworkPolicy(gw, name, listener, backendNamespaces)
+	desired := r.StateCache.desiredNetworkPolicy(gw, backendNamespaces, func() *networkingv1.NetworkPolicy {
+		return proxyNetworkPolicy(gw, name, listener, backendNamespaces)
+	})
 	if err == nil && networkPolicyMatches(gw, existing, desired) {
 		return nil
 	}
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
-	if err := controllerutil.SetControllerReference(gw, desired, r.Scheme); err != nil {
+	if err == nil {
+		if ownErr := checkResourceOwnership(gw, existing, kindNetworkPolicy); ownErr != nil {
+			return ownErr
+		}
+	}
+	desiredCopy := desired.DeepCopy()
+	if err := controllerutil.SetControllerReference(gw, desiredCopy, r.Scheme); err != nil {
 		return err
 	}
-	return apply(ctx, r.Client, desired)
+	return apply(ctx, r.Client, desiredCopy)
 }
 
 func serviceMatches(gw *v1.SSHGateway, existing, desired *corev1.Service) bool {
@@ -851,7 +1089,11 @@ func podTemplateAnnotationsMatch(existing, desired map[string]string) bool {
 // AnnotationSpecHash was left untouched.
 func podSecurityInvariantsMatch(existing, desired *corev1.PodSpec) bool {
 	if existing.HostNetwork || existing.HostPID || existing.HostIPC ||
+		!ptrEqual(existing.HostUsers, desired.HostUsers) ||
+		(existing.ShareProcessNamespace != nil && *existing.ShareProcessNamespace) ||
+		len(existing.HostAliases) != 0 ||
 		existing.ServiceAccountName != "" ||
+		existing.DeprecatedServiceAccount != "" ||
 		existing.AutomountServiceAccountToken == nil || *existing.AutomountServiceAccountToken ||
 		existing.EnableServiceLinks == nil || *existing.EnableServiceLinks ||
 		len(existing.InitContainers) != 0 || len(existing.EphemeralContainers) != 0 ||
@@ -1152,8 +1394,9 @@ func proxyDeployment(
 					ReadinessProbe: &corev1.Probe{
 						ProbeHandler: corev1.ProbeHandler{
 							HTTPGet: &corev1.HTTPGetAction{
-								Path: "/readyz",
-								Port: intstr.FromInt32(pPort),
+								Path:   "/readyz",
+								Port:   intstr.FromInt32(pPort),
+								Scheme: corev1.URISchemeHTTP,
 							},
 						},
 						InitialDelaySeconds: 1,
@@ -1165,8 +1408,9 @@ func proxyDeployment(
 					LivenessProbe: &corev1.Probe{
 						ProbeHandler: corev1.ProbeHandler{
 							HTTPGet: &corev1.HTTPGetAction{
-								Path: "/healthz",
-								Port: intstr.FromInt32(pPort),
+								Path:   "/healthz",
+								Port:   intstr.FromInt32(pPort),
+								Scheme: corev1.URISchemeHTTP,
 							},
 						},
 						InitialDelaySeconds: 5,
@@ -1200,7 +1444,7 @@ func proxyPodAnnotations(gw *v1.SSHGateway, hostKeyHash string) map[string]strin
 	var out map[string]string
 	if metricsEnabled(gw) {
 		out = map[string]string{
-			"prometheus.io/scrape": "true",
+			"prometheus.io/scrape": boolTrueString,
 			"prometheus.io/port":   strconv.Itoa(int(metricsPort(gw))),
 			"prometheus.io/path":   "/metrics",
 		}
@@ -1348,6 +1592,10 @@ func proxyHostKeyVolume(gw *v1.SSHGateway, hostKeySecret, extraHostKeyDataKey st
 			VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
 				SecretName:  hostKeySecret,
 				DefaultMode: new(int32(0o440)),
+				Items: []corev1.KeyToPath{{
+					Key:  sshgateway.SSHHostKeyKey,
+					Path: sshgateway.SSHHostKeyKey,
+				}},
 			}},
 		}
 	}
@@ -1472,7 +1720,10 @@ func proxyNetworkPolicy(
 	listener v1.SSHListener,
 	backendNamespaces []string,
 ) *networkingv1.NetworkPolicy {
-	np := gw.Spec.NetworkPolicy
+	var np v1.SSHGatewayNetworkPolicySpec
+	if gw.Spec.NetworkPolicy != nil {
+		np = *gw.Spec.NetworkPolicy
+	}
 	pPort := proxyProbePort(gw, listener.Port)
 	ingress := []networkingv1.NetworkPolicyIngressRule{
 		{
@@ -1555,9 +1806,9 @@ func proxyNetworkPolicy(
 func defaultBackendEgressRule(
 	backendNamespaces []string,
 ) (networkingv1.NetworkPolicyEgressRule, bool) {
-	var cleanNS []string
+	cleanNS := make([]string, 0, len(backendNamespaces))
 	for _, ns := range backendNamespaces {
-		if ns != "" && !slices.Contains(cleanNS, ns) {
+		if ns != "" {
 			cleanNS = append(cleanNS, ns)
 		}
 	}
@@ -1565,6 +1816,7 @@ func defaultBackendEgressRule(
 		return networkingv1.NetworkPolicyEgressRule{}, false
 	}
 	slices.Sort(cleanNS)
+	cleanNS = slices.Compact(cleanNS)
 
 	var peers []networkingv1.NetworkPolicyPeer
 	if len(cleanNS) > maxExplicitEgressNamespacePeers {

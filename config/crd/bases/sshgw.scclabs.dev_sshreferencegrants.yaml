@@ -111,6 +111,7 @@ spec:
                         name optionally restricts the grant to a single Service name. When
                         omitted or empty, all Services in the grant's namespace are permitted.
                       maxLength: 63
+                      pattern: ^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                     ports:
                       description: |-

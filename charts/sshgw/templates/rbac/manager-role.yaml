@@ -1,3 +1,4 @@
+{{- if include "sshgw.managerEnabled" . }}
 apiVersion: rbac.authorization.k8s.io/v1
 {{- if .Values.rbac.namespaced }}
 kind: Role
@@ -8,6 +9,11 @@ metadata:
 {{- if .Values.rbac.namespaced }}
   namespace: {{ include "sshgw.gatewayNamespace" . }}
 {{- end }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "sshgw.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
   name: {{ include "sshgw.resourceName" (dict "suffix" "manager-role" "context" $) }}
 rules:
 {{- if .Values.rbac.namespaced }}
@@ -15,11 +21,21 @@ rules:
   - ""
   resources:
   - configmaps
-  - secrets
   - services
   verbs:
   - create
   - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
   - get
   - list
   - patch
@@ -121,17 +137,32 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   namespace: {{ include "sshgw.gatewayNamespace" . }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "sshgw.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
   name: {{ include "sshgw.resourceName" (dict "suffix" "gateway-role" "context" $) }}
 rules:
 - apiGroups:
   - ""
   resources:
   - configmaps
-  - secrets
   - services
   verbs:
   - create
   - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
   - get
   - list
   - patch
@@ -173,4 +204,5 @@ rules:
   - patch
   - update
   - watch
+{{- end }}
 {{- end }}

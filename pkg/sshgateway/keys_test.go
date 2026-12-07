@@ -1,8 +1,11 @@
 package sshgateway
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"math/big"
 	"slices"
@@ -430,5 +433,114 @@ func TestParsePublicKeyAndParseHostKey(t *testing.T) {
 
 	if _, err := ParseHostKey(nil); err == nil {
 		t.Fatal("ParseHostKey(nil) succeeded, want error")
+	}
+
+	// Comment containing "-----BEGIN PRIVATE KEY-----" must still parse as public key.
+	fromPubBeginComment, err := ParseHostKey([]byte(pubLine + " -----BEGIN PRIVATE KEY-----\n"))
+	if err != nil {
+		t.Fatalf("ParseHostKey(pubLine with BEGIN comment) error = %v", err)
+	}
+	if got := AuthorizedKeyLine(fromPubBeginComment); got != pubLine {
+		t.Fatalf("ParseHostKey(BEGIN comment) = %q, want %q", got, pubLine)
+	}
+}
+
+func TestParsePrivateKeyAndValidation(t *testing.T) {
+	privPEM, pubLine, err := GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ParsePrivateKey(privPEM)
+	if err != nil {
+		t.Fatalf("ParsePrivateKey(ed25519) error = %v", err)
+	}
+	if got := AuthorizedKeyLine(signer.PublicKey()); got != pubLine {
+		t.Fatalf("ParsePrivateKey().PublicKey() = %q, want %q", got, pubLine)
+	}
+
+	if _, err := ParsePrivateKey(nil); err == nil {
+		t.Fatal("ParsePrivateKey(nil) succeeded, want error")
+	}
+	if _, err := ParsePrivateKey(bytes.Repeat([]byte("a"), MaxPrivateKeyPEMBytes+1)); err == nil {
+		t.Fatal("ParsePrivateKey(oversized) succeeded, want error")
+	}
+
+	weakRSA, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weakPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(weakRSA),
+	})
+	if _, err := ParsePrivateKey(weakPEM); err == nil || !strings.Contains(err.Error(), "at least 2048 bits") {
+		t.Fatalf("ParsePrivateKey(1024-bit RSA) error = %v, want weak RSA rejected", err)
+	}
+}
+
+func TestKeyCacheCommentSharingBoundsAndWireValidation(t *testing.T) {
+	_, pubLine, err := GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First insert warms canonical entry; 500 comment variants must reuse that single slot.
+	if _, err := NormalizeAuthorizedKey(pubLine); err != nil {
+		t.Fatal(err)
+	}
+	countCache := func(c *shardedKeyCache) int {
+		total := 0
+		for i := range c.shards {
+			c.shards[i].mu.RLock()
+			total += len(c.shards[i].items)
+			c.shards[i].mu.RUnlock()
+		}
+		return total
+	}
+	before := countCache(&authorizedKeyCache)
+	for i := range 500 {
+		if _, err := NormalizeAuthorizedKey(fmt.Sprintf("%s comment-variant-%d", pubLine, i)); err != nil {
+			t.Fatalf("variant %d failed: %v", i, err)
+		}
+	}
+	if after := countCache(&authorizedKeyCache); after != before {
+		t.Fatalf("authorizedKeyCache grew from %d to %d for comment variants, want shared entry", before, after)
+	}
+
+	if privateKeyCache.shardLimit != privateKeyCacheShardLimit ||
+		keyCacheShards*privateKeyCache.shardLimit != 4096 {
+		t.Fatalf("privateKeyCache cap = %d, want 4096", keyCacheShards*privateKeyCache.shardLimit)
+	}
+
+	// validateWireKeyCached accepts valid keys and rejects certs, weak RSA, and garbage.
+	pub, err := ParsePublicKey(pubLine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validateWireKeyCached(pub.Marshal()); err != nil {
+		t.Fatalf("validateWireKeyCached(ed25519) error = %v", err)
+	}
+	// Second call hits wireKeyValidCache fast path.
+	if _, err := validateWireKeyCached(pub.Marshal()); err != nil {
+		t.Fatalf("validateWireKeyCached(cached) error = %v", err)
+	}
+
+	cert := &ssh.Certificate{Key: pub, CertType: ssh.UserCert, ValidBefore: ssh.CertTimeInfinity}
+	if err := cert.SignCert(rand.Reader, mustSigner(t)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validateWireKeyCached(cert.Marshal()); err == nil {
+		t.Fatal("validateWireKeyCached accepted SSH certificate, want error")
+	}
+
+	weakN := new(big.Int).SetBit(big.NewInt(11), 1023, 1)
+	weakPub, err := ssh.NewPublicKey(&rsa.PublicKey{N: weakN, E: 65537})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validateWireKeyCached(weakPub.Marshal()); err == nil {
+		t.Fatal("validateWireKeyCached accepted 1024-bit RSA wire key, want error")
+	}
+	if _, err := validateWireKeyCached([]byte("corrupt-wire-key")); err == nil {
+		t.Fatal("validateWireKeyCached accepted corrupt wire bytes, want error")
 	}
 }

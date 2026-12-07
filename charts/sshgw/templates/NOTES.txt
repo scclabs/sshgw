@@ -1,15 +1,23 @@
 Thank you for installing {{ .Chart.Name }}.
 
-Your release is named {{ .Release.Name }}.
-
-The controller and CRDs have been installed in namespace {{ .Release.Namespace }}.
+Your release is named {{ .Release.Name }} in namespace {{ .Release.Namespace }}.
+{{- if include "sshgw.managerEnabled" . }}
+The controller manager serves SSHGateways in namespace {{ include "sshgw.gatewayNamespace" . }}{{- if .Values.rbac.namespaced }} (single-namespace mode; omit spec.gatewayClassName on SSHGateway){{- end }}.
+{{- else }}
+The controller manager Deployment and RBAC are disabled (manager.enabled=false).
+{{- end }}
+{{- if .Values.crd.enabled }}
+CRDs (sshgw.scclabs.dev) are managed by this release{{ if .Values.crd.keep }} and kept on uninstall (crd.keep=true){{ end }}.
+{{- else }}
+CRDs are not managed by this release (crd.enabled=false); ensure sshgw.scclabs.dev CRDs are installed.
+{{- end }}
 
 To verify the installation:
-
-  kubectl get pods -n {{ .Release.Namespace }}
-  kubectl get customresourcedefinitions
+{{- if include "sshgw.managerEnabled" . }}
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "sshgw.resourceName" (dict "suffix" "controller-manager" "context" $) }}
+{{- end }}
+  kubectl get crd | grep sshgw.scclabs.dev
 
 To learn more about the release, try:
-
-  $ helm status {{ .Release.Name }} -n {{ .Release.Namespace }}
-  $ helm get all {{ .Release.Name }} -n {{ .Release.Namespace }}
+  helm status {{ .Release.Name }} -n {{ .Release.Namespace }}
+  helm get all {{ .Release.Name }} -n {{ .Release.Namespace }}

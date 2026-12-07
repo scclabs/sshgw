@@ -11,17 +11,27 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
 
 const (
 	proxyV1MaxLineLen = 107
 	proxyV2MaxExtLen  = 4096
+	proxyReaderSize   = 256
 )
 
 var (
 	proxyV1Prefix = []byte("PROXY ")
 	proxyV2Sig    = []byte{0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A}
+
+	proxyBufReaderPool = sync.Pool{
+		New: func() any {
+			return bufio.NewReaderSize(nil, proxyReaderSize)
+		},
+	}
 )
 
 // ProxyProtocolConfig configures strict HAProxy PROXY protocol v1/v2 parsing.
@@ -32,46 +42,86 @@ type ProxyProtocolConfig struct {
 	ReadHeaderTimeout time.Duration
 }
 
-type bufferedConn struct {
+type compiledProxyProtocol struct {
+	enabled    bool
+	allowedSet sshgateway.CIDRSet
+	timeout    time.Duration
+}
+
+func compileProxyProtocol(cfg ProxyProtocolConfig) compiledProxyProtocol {
+	timeout := cfg.ReadHeaderTimeout
+	if timeout <= 0 {
+		timeout = 200 * time.Millisecond
+	}
+	return compiledProxyProtocol{
+		enabled:    cfg.Enabled,
+		allowedSet: sshgateway.NewCIDRSet(cfg.AllowedPrefixes),
+		timeout:    timeout,
+	}
+}
+
+type remoteAddrConn struct {
 	net.Conn
-	r          io.Reader
 	remoteAddr net.Addr
 }
 
-func (c *bufferedConn) Read(p []byte) (int, error) {
-	return c.r.Read(p)
+func (c *remoteAddrConn) RemoteAddr() net.Addr {
+	return c.remoteAddr
 }
 
-func (c *bufferedConn) RemoteAddr() net.Addr {
-	if c.remoteAddr != nil {
-		return c.remoteAddr
+type prefixedConn struct {
+	net.Conn
+	prefix     []byte
+	remoteAddr net.Addr
+}
+
+func (c *prefixedConn) Read(p []byte) (int, error) {
+	if len(c.prefix) > 0 {
+		n := copy(p, c.prefix)
+		c.prefix = c.prefix[n:]
+		if len(c.prefix) == 0 {
+			c.prefix = nil
+		}
+		return n, nil
 	}
-	return c.Conn.RemoteAddr()
+	return c.Conn.Read(p)
+}
+
+func (c *prefixedConn) RemoteAddr() net.Addr {
+	return c.remoteAddr
 }
 
 // unwrapProxyProtocol validates that conn's TCP peer is in cfg.AllowedPrefixes
 // and parses a strict PROXY protocol v1 or v2 header within ReadHeaderTimeout.
-// Untrusted peers and malformed/missing/timed-out headers are rejected fail-closed.
+// Untrusted peers, UNKNOWN/LOCAL/AF_UNSPEC/non-STREAM headers, and malformed
+// or timed-out headers are rejected fail-closed.
 func unwrapProxyProtocol(conn net.Conn, cfg ProxyProtocolConfig) (net.Conn, error) {
-	if !cfg.Enabled {
+	return unwrapProxyProtocolCompiled(conn, compileProxyProtocol(cfg))
+}
+
+func unwrapProxyProtocolCompiled(conn net.Conn, cfg compiledProxyProtocol) (net.Conn, error) {
+	if !cfg.enabled {
 		return conn, nil
 	}
 	peerIP, ok := extractRemoteAddrIP(conn.RemoteAddr())
 	if !ok {
 		return nil, errors.New("proxy protocol: invalid peer remote address")
 	}
-	if !matchAnyPrefix(peerIP, cfg.AllowedPrefixes) {
+	if cfg.allowedSet.Empty() || !cfg.allowedSet.Contains(peerIP) {
 		return nil, fmt.Errorf("proxy protocol: untrusted peer %s", peerIP)
 	}
 
-	timeout := cfg.ReadHeaderTimeout
-	if timeout <= 0 {
-		timeout = 200 * time.Millisecond
-	}
-	if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+	if err := conn.SetReadDeadline(time.Now().Add(cfg.timeout)); err != nil {
 		return nil, fmt.Errorf("proxy protocol: set read deadline: %w", err)
 	}
-	br := bufio.NewReaderSize(conn, 256)
+
+	br := proxyBufReaderPool.Get().(*bufio.Reader)
+	br.Reset(conn)
+	defer func() {
+		br.Reset(nil)
+		proxyBufReaderPool.Put(br)
+	}()
+
 	hdr, err := br.Peek(len(proxyV1Prefix))
 	if err != nil {
 		return nil, fmt.Errorf("proxy protocol: read header: %w", err)
@@ -80,9 +130,9 @@ func unwrapProxyProtocol(conn net.Conn, cfg ProxyProtocolConfig) (net.Conn, erro
 	var clientAddr net.Addr
 	switch {
 	case bytes.Equal(hdr, proxyV1Prefix):
-		clientAddr, err = parseProxyV1(br, conn.RemoteAddr())
+		clientAddr, err = parseProxyV1(br)
 	case bytes.Equal(hdr, proxyV2Sig[:len(proxyV1Prefix)]):
-		clientAddr, err = parseProxyV2(br, conn.RemoteAddr())
+		clientAddr, err = parseProxyV2(br)
 	default:
 		return nil, errors.New("proxy protocol: unrecognized header signature")
 	}
@@ -93,15 +143,26 @@ func unwrapProxyProtocol(conn net.Conn, cfg ProxyProtocolConfig) (net.Conn, erro
 		return nil, fmt.Errorf("proxy protocol: clear read deadline: %w", err)
 	}
 
-	return &bufferedConn{
+	if buffered := br.Buffered(); buffered > 0 {
+		tail := make([]byte, buffered)
+		if _, err := io.ReadFull(br, tail); err != nil {
+			return nil, fmt.Errorf("proxy protocol: drain buffered bytes: %w", err)
+		}
+		return &prefixedConn{
+			Conn:       conn,
+			prefix:     tail,
+			remoteAddr: clientAddr,
+		}, nil
+	}
+	return &remoteAddrConn{
 		Conn:       conn,
-		r:          br,
 		remoteAddr: clientAddr,
 	}, nil
 }
 
-func parseProxyV1(br *bufio.Reader, fallback net.Addr) (net.Addr, error) {
-	line, err := readCRLFLine(br, proxyV1MaxLineLen)
+func parseProxyV1(br *bufio.Reader) (net.Addr, error) {
+	var lineBuf [proxyV1MaxLineLen]byte
+	line, err := readCRLFLine(br, lineBuf[:])
 	if err != nil {
 		return nil, fmt.Errorf("proxy protocol v1: %w", err)
 	}
@@ -110,7 +171,7 @@ func parseProxyV1(br *bufio.Reader, fallback net.Addr) (net.Addr, error) {
 		return nil, errors.New("proxy protocol v1: malformed header")
 	}
 	if fields[1] == "UNKNOWN" {
-		return fallback, nil
+		return nil, errors.New("proxy protocol v1: UNKNOWN protocol is not permitted")
 	}
 	if len(fields) != 6 {
 		return nil, errors.New("proxy protocol v1: invalid field count")
@@ -141,19 +202,23 @@ func parseProxyV1(br *bufio.Reader, fallback net.Addr) (net.Addr, error) {
 	return net.TCPAddrFromAddrPort(netip.AddrPortFrom(srcIP.Unmap(), srcPort)), nil
 }
 
-func readCRLFLine(br *bufio.Reader, maxLen int) (string, error) {
-	buf := make([]byte, 0, 64)
-	for len(buf) < maxLen {
+func readCRLFLine(br *bufio.Reader, dst []byte) (string, error) {
+	n := 0
+	for n < len(dst) {
 		b, err := br.ReadByte()
 		if err != nil {
 			return "", err
 		}
-		buf = append(buf, b)
+		dst[n] = b
+		n++
 		if b == '\n' {
-			if len(buf) < 2 || buf[len(buf)-2] != '\r' {
+			if n < 2 || dst[n-2] != '\r' {
 				return "", errors.New("line must terminate with CRLF")
 			}
-			return string(buf[:len(buf)-2]), nil
+			if bytes.IndexByte(dst[:n-2], '\r') >= 0 {
+				return "", errors.New("unexpected bare CR in header")
+			}
+			return string(dst[:n-2]), nil
 		}
 	}
 	return "", errors.New("header exceeds maximum length")
@@ -175,7 +240,7 @@ func parseProxyPort(s string) (uint16, error) {
 	return uint16(p), nil
 }
 
-func parseProxyV2(br *bufio.Reader, fallback net.Addr) (net.Addr, error) {
+func parseProxyV2(br *bufio.Reader) (net.Addr, error) {
 	var hdr [16]byte
 	if _, err := io.ReadFull(br, hdr[:]); err != nil {
 		return nil, fmt.Errorf("proxy protocol v2: read fixed header: %w", err)
@@ -188,49 +253,57 @@ func parseProxyV2(br *bufio.Reader, fallback net.Addr) (net.Addr, error) {
 		return nil, errors.New("proxy protocol v2: unsupported version")
 	}
 	cmd := verCmd & 0x0F
-	if cmd != 0x00 && cmd != 0x01 {
+	if cmd == 0x00 {
+		return nil, errors.New("proxy protocol v2: LOCAL command is not permitted")
+	}
+	if cmd != 0x01 {
 		return nil, fmt.Errorf("proxy protocol v2: invalid command %d", cmd)
 	}
+
 	famProto := hdr[13]
+	af := famProto >> 4
+	proto := famProto & 0x0F
 	extLen := int(binary.BigEndian.Uint16(hdr[14:16]))
 	if extLen > proxyV2MaxExtLen {
 		return nil, fmt.Errorf("proxy protocol v2: payload length %d exceeds limit %d", extLen, proxyV2MaxExtLen)
 	}
-	payload := make([]byte, extLen)
-	if extLen > 0 {
-		if _, err := io.ReadFull(br, payload); err != nil {
-			return nil, fmt.Errorf("proxy protocol v2: read payload: %w", err)
-		}
-	}
-	if cmd == 0x00 {
-		// LOCAL command (e.g. proxy healthcheck): keep peer address.
-		return fallback, nil
-	}
 
-	af := famProto >> 4
+	var addrLen int
 	switch af {
 	case 0x00:
-		// AF_UNSPEC: keep peer address.
-		return fallback, nil
+		return nil, errors.New("proxy protocol v2: AF_UNSPEC is not permitted")
 	case 0x01:
-		// AF_INET: 4-byte src IP, 4-byte dst IP, 2-byte src port, 2-byte dst port.
-		if len(payload) < 12 {
-			return nil, errors.New("proxy protocol v2: truncated IPv4 address block")
+		addrLen = 12
+	case 0x02:
+		addrLen = 36
+	default:
+		return nil, fmt.Errorf("proxy protocol v2: unsupported address family 0x%x", af)
+	}
+	if proto != 0x01 {
+		return nil, fmt.Errorf("proxy protocol v2: unsupported transport protocol 0x%x", proto)
+	}
+	if extLen < addrLen {
+		return nil, fmt.Errorf("proxy protocol v2: truncated address block (%d < %d)", extLen, addrLen)
+	}
+
+	var payload [64]byte
+	if _, err := io.ReadFull(br, payload[:addrLen]); err != nil {
+		return nil, fmt.Errorf("proxy protocol v2: read address payload: %w", err)
+	}
+	if extra := extLen - addrLen; extra > 0 {
+		if _, err := io.CopyN(io.Discard, br, int64(extra)); err != nil {
+			return nil, fmt.Errorf("proxy protocol v2: read TLV payload: %w", err)
 		}
+	}
+
+	if af == 0x01 {
 		var ip [4]byte
 		copy(ip[:], payload[0:4])
 		srcPort := binary.BigEndian.Uint16(payload[8:10])
 		return net.TCPAddrFromAddrPort(netip.AddrPortFrom(netip.AddrFrom4(ip), srcPort)), nil
-	case 0x02:
-		// AF_INET6: 16-byte src IP, 16-byte dst IP, 2-byte src port, 2-byte dst port.
-		if len(payload) < 36 {
-			return nil, errors.New("proxy protocol v2: truncated IPv6 address block")
-		}
-		var ip [16]byte
-		copy(ip[:], payload[0:16])
-		srcPort := binary.BigEndian.Uint16(payload[32:34])
-		return net.TCPAddrFromAddrPort(netip.AddrPortFrom(netip.AddrFrom16(ip).Unmap(), srcPort)), nil
-	default:
-		return nil, fmt.Errorf("proxy protocol v2: unsupported address family 0x%x", af)
 	}
+	var ip [16]byte
+	copy(ip[:], payload[0:16])
+	srcPort := binary.BigEndian.Uint16(payload[32:34])
+	return net.TCPAddrFromAddrPort(netip.AddrPortFrom(netip.AddrFrom16(ip).Unmap(), srcPort)), nil
 }

@@ -46,7 +46,7 @@ kubectl -n sshgw-system get events --field-selector reportingComponent=sshgw --s
 
 ## 查看分片路由表
 
-分片 0（`sshgw-<gateway>`）包含主路由分片 `routes-00.dat`（含网关级 `G` 元数据、可选限流行 `L`、去重 Base64 公钥表 `K`、规范主机公钥表 `H`、访问策略表 `P` 与路由/CIDR 条目 `R`），后续分片（`sshgw-<gateway>-shard-1..N-1`）分别包含 `routes-01.dat..routes-31.dat`（含分片校验头 `S`）。所有分片槽位已通过 `optional: true` 预投影到 Deployment 卷中，原生 `sshgw-proxy` 每 2 秒按分片首行 SHA-256 修订哈希无锁增量热重载（带 90s 多分片同步漂移 LKG 宽限窗），分片数扩缩与路由变更均**不会重启 Pod**：
+分片 0（`sshgw-<gateway>`）包含主路由分片 `routes-00.dat`（含网关级 `G` 元数据、可选限流行 `L`、去重 Base64 公钥表 `K`、规范主机公钥表 `H`、访问策略表 `P` 与路由/CIDR 条目 `R`），后续分片（`sshgw-<gateway>-shard-1..N-1`）分别包含 `routes-01.dat..routes-31.dat`（含分片校验头 `S`）。所有分片槽位已通过 `optional: true` 预投影到 Deployment 卷中，原生 `sshgw-proxy` 每 1 秒仅读取各分片前 65 字节 SHA-256 修订哈希执行无锁增量热重载（带 90s 多分片同步漂移 LKG 宽限窗），分片数扩缩与路由变更均**不会重启 Pod**：
 
 ```bash
 # 查看主分片紧凑路由与 CIDR 数据表（routes-00.dat）
@@ -99,14 +99,18 @@ OpenSSH 与 Go `ssh.ServerConfig.AddHostKey` 为每种主机密钥算法仅保�
 
 - **`externalTrafficPolicy: Local`（来源 CIDR ACL、`SSHAccessPolicy`、`rateLimit` 与 `failToBan` 必需）**：网关级 `allowedCIDRs`/`deniedCIDRs`、目标命名空间 `SSHAccessPolicy`、`SSHRoute` 规则 CIDR（均由 `sshgw-proxy` fail-closed 强制执行）、`rateLimit` 以及 `failToBan` 均依赖真实客户端源 IP。对于 `LoadBalancer`/`NodePort` Service 必须保持 `externalTrafficPolicy: Local`（默认）；若设为 `Cluster`，kube-proxy 会将来源 IP SNAT 为节点 IP，导致 CIDR ACL 误拦截/误放行以及 `rateLimit`/`failToBan` 误封节点 IP。若网关位于 L4 负载均衡器或代理之后（如 `ClusterIP` 配合上游代理），请启用 `spec.proxyProtocol` 并配置可信代理网段 `allowedAddresses`。
 - **公网抗扫描基线（单公网入口推荐）**：公网暴露的 `SSHGateway` 建议开启 `spec.rateLimit`（例如 `maxConnections: 20, window: 1m, maxTrackedIPs: 8192`，按 IPv4 `/32`、IPv6 `/64` 聚合计数并自动豁免 `127.0.0.1/32` 与 `::1/128`）、`spec.failToBan`、`spec.networkPolicy.enabled: true`，将 `spec.loginGraceTime` 收紧至 `10s`–`15s`，并适当上调 `spec.resources`（如 `requests: 100m/64Mi`、`limits: 1000m/256Mi`）与 `replicas >= 2`；可随时通过 `SSHGateway.spec.deniedCIDRs` 在认证前秒级封禁恶意扫描网段；需按命名空间管控来源 IP 时，在目标后端命名空间创建 `SSHAccessPolicy`（支持 `expiresAt` 临时放行，全部过期后自动 fail-closed）。
-- **`failToBan`**：健康探针已独立至专用 HTTP `/healthz` & `/readyz` 端口（默认 `18081`），kubelet 探针不会触发任何 SSH 认证日志或封禁计数，`127.0.0.1/32` 与 `::1/128` 自动豁免；如前端存在共享 NAT 出口 IP，建议先开启 `logOnly: true` 观察日志或将其加入 `ignoreIPs`。
-- **`proxyProtocol`**：仅在上游四层代理（如 HAProxy、NLB、Nginx Stream）确实发送 PROXY protocol v1/v2 头时启用，并将代理源网段填入 `allowedAddresses`；启用后绕过代理或来自未授权源的直连握手会立即 fail-closed 拒绝。
-- **`audit` 会话录屏**：录屏通过 `os.Root` 沙箱隔离写入容器 `/var/log/sshgw/recordings`（`usernameAsSubdir: true` 时按用户名分子目录），`asciicast` v2 可用 `asciinema play` 回放，`typescript` 可用 `scriptreplay` 回放。生产持久化请使用 `persistentVolumeClaimName`（多副本需 `ReadWriteMany` PVC；单副本挂 PVC 时 Deployment 自动采用 `Recreate` 策略）。
+- **`failToBan`**：健康探针已独立至专用 HTTP `/healthz` & `/readyz` 端口（默认 `18081`），kubelet 探针不会触发任何 SSH 认证日志或封禁计数，`127.0.0.1/32` 与 `::1/128` 自动豁免；认证成功会自动清零该来源的连续失败计数，且网关侧 `config_not_ready`/优雅退出不会触发客户端封禁；如前端存在共享 NAT 出口 IP，建议先开启 `logOnly: true` 观察日志或将其加入 `ignoreIPs`。
+- **`proxyProtocol`**：仅在上游四层代理（如 HAProxy、NLB、Nginx Stream）确实发送 PROXY protocol v1/v2 头时启用，并将代理源网段填入 `allowedAddresses`；启用后绕过代理、来自未授权源的直连握手，以及 v1 `UNKNOWN`、v2 `LOCAL`/`AF_UNSPEC` 和非 `STREAM` 传输类型均会立即 fail-closed 拒绝（上游负载均衡健康检查请指向专用 HTTP `/healthz` 探针端口）。
+- **`audit` 会话录屏**：录屏通过 `os.Root` 沙箱隔离写入容器 `/var/log/sshgw/recordings`（`usernameAsSubdir: true` 时按用户名分子目录），同时采集会话的 `stdout` 与 `stderr`：
+  - `asciicast` v2（`.cast`）：带单调时间戳与终端窗口缩放事件，可用 `asciinema play` 回放；
+  - `typescript`（`.typescript`）：纯终端输出文本记录（不含 timing 时间戳文件，可用 `cat`/`less` 审阅，不支持 `scriptreplay`）。
+  - **Fail-Closed 保障**：若录屏文件无法创建或写入失败（例如 PVC 空间耗尽 `ENOSPC` 或挂载只读），代理会严格 fail-closed 拒绝或中止 SSH 会话并递增 `sshgw_proxy_audit_write_errors_total` 指标，绝不静默丢弃审计记录。生产持久化请使用 `persistentVolumeClaimName`（多副本需 `ReadWriteMany` PVC；单副本挂 PVC 时 Deployment 自动采用 `Recreate` 策略）并监控存储剩余容量及 `sshgw_proxy_audit_write_errors_total`。
 - **`networkPolicy`**：开启后自动放行 SSH 端口入站、专用 HTTP 探针端口入站（默认 `18081`）、指标端口入站（`metricsIngressFrom` 留空时默认仅放行网关自身命名空间）与 DNS 出站（TCP/UDP `53` 与 `5353`，兼容 CoreDNS 与 NodeLocal DNSCache）；未配置 `egressTo` 时仅放行当前已规划的后端命名空间（不按 Service 端口过滤，确保 Cilium/Calico 等 post-DNAT CNI 下非 22 Pod `targetPort` 正常连通），配置 `egressTo` 将替换默认后端出站目标（DNS 保持放行）。
-- **大规模集群并发与 API 限流调优**：当单集群路由数量达到数千至数万条或多网关并行时，可按需调高控制器参数：
-  - `--gateway-max-concurrent-reconciles`（Chart `manager.gatewayMaxConcurrentReconciles`，默认 `4`）控制多网关并发规划数；
-  - `--max-concurrent-reconciles`（默认 `8`）控制 `SSHRoute` 状态调谐并发数；
-  - `--kube-api-qps`（默认 `50`）与 `--kube-api-burst`（默认 `100`）控制访问 apiserver 的客户端限流（可在 Chart `manager.args` 中追加）。
+- **大规模集群并发、内存与 API 限流调优**：当单集群路由数量达到数千至数万条或多网关并行时，可按需通过 Helm Chart 参数或控制器标志调优：
+  - `manager.gatewayMaxConcurrentReconciles` / `--gateway-max-concurrent-reconciles`（默认 `4`）控制多网关并发规划数；
+  - `manager.maxConcurrentReconciles` / `--max-concurrent-reconciles`（默认 `8`）控制 `SSHRoute` 状态调谐并发数；
+  - `manager.kubeAPIQPS` / `--kube-api-qps`（默认 `50`）与 `manager.kubeAPIBurst` / `--kube-api-burst`（默认 `100`）控制访问 apiserver 的客户端限流；
+  - `manager.resources.limits.memory`：默认 `128Mi` 适合中小规模集群；当集群存在万级 `SSHRoute` 或大量外部公钥 `Secret`/`ConfigMap` 时，建议提升至 `256Mi`–`512Mi`（高可用多副本部署建议同时开启 `manager.pdb.enabled=true`）。
 
 ## 排障
 

@@ -186,16 +186,6 @@ type SSHGatewayMetricsSpec struct {
 	// +kubebuilder:default=9000
 	// +optional
 	Port int32 `json:"port,omitempty"`
-	// collectPipeCreateErrors is retained for API compatibility; the native
-	// sshgw proxy always exposes low-cardinality route and connection metrics
-	// when metrics are enabled.
-	// +optional
-	CollectPipeCreateErrors bool `json:"collectPipeCreateErrors,omitempty"`
-	// collectUpstreamAuthFailures is retained for API compatibility; the native
-	// sshgw proxy always exposes low-cardinality upstream authentication
-	// failure metrics when metrics are enabled.
-	// +optional
-	CollectUpstreamAuthFailures bool `json:"collectUpstreamAuthFailures,omitempty"`
 }
 
 // SSHGatewayFailToBanSpec configures built-in brute-force protection on the sshgw proxy.
@@ -222,6 +212,7 @@ type SSHGatewayFailToBanSpec struct {
 	// ignoreIPs lists client IPs or CIDRs exempt from banning. Loopback
 	// addresses are always ignored automatically.
 	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=64
 	// +optional
 	IgnoreIPs []string `json:"ignoreIPs,omitempty"`
 }
@@ -254,6 +245,7 @@ type SSHGatewayRateLimitSpec struct {
 	// ignoreIPs lists client IPs or CIDRs exempt from rate limiting. Loopback
 	// addresses (127.0.0.1/32, ::1/128) are always ignored automatically.
 	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=64
 	// +optional
 	IgnoreIPs []string `json:"ignoreIPs,omitempty"`
 }
@@ -268,6 +260,7 @@ type SSHGatewayProxyProtocolSpec struct {
 	// allowedAddresses lists the trusted proxy IPs or CIDRs permitted to send
 	// PROXY protocol headers. Required when enabled is true.
 	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=64
 	// +optional
 	AllowedAddresses []string `json:"allowedAddresses,omitempty"`
 	// readHeaderTimeout bounds how long the sshgw proxy waits to read the PROXY
@@ -321,6 +314,7 @@ type SSHGatewayAuditSpec struct {
 	// persistentVolumeClaimName names an existing PersistentVolumeClaim in the
 	// gateway namespace to store recordings. Mutually exclusive with emptyDir.
 	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	// +optional
 	PersistentVolumeClaimName string `json:"persistentVolumeClaimName,omitempty"`
 	// emptyDir stores recordings in a pod-local emptyDir volume when true.
@@ -377,9 +371,11 @@ type SSHGatewaySpec struct {
 	// LoadBalancer Service.
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=64
 	LoadBalancerSourceRanges []string `json:"loadBalancerSourceRanges,omitempty"`
 	// serviceAnnotations sets extra annotations on the materialized gateway Service
 	// (e.g. cloud load-balancer parameters).
+	// +kubebuilder:validation:MaxProperties=64
 	// +optional
 	ServiceAnnotations map[string]string `json:"serviceAnnotations,omitempty"`
 	// externalHost is the public hostname or host:port clients connect to
@@ -406,6 +402,7 @@ type SSHGatewaySpec struct {
 	// +optional
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 	// nodeSelector constrains gateway pods to nodes with matching labels.
+	// +kubebuilder:validation:MaxProperties=64
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 	// tolerations allow gateway pods to schedule onto nodes with matching taints.
@@ -425,9 +422,11 @@ type SSHGatewaySpec struct {
 	// +optional
 	PriorityClassName string `json:"priorityClassName,omitempty"`
 	// podLabels adds custom labels to the gateway pod template metadata.
+	// +kubebuilder:validation:MaxProperties=64
 	// +optional
 	PodLabels map[string]string `json:"podLabels,omitempty"`
 	// podAnnotations adds custom annotations to the gateway pod template metadata.
+	// +kubebuilder:validation:MaxProperties=64
 	// +optional
 	PodAnnotations map[string]string `json:"podAnnotations,omitempty"`
 
@@ -470,12 +469,14 @@ type SSHGatewaySpec struct {
 	// authentication (works with LoadBalancer, NodePort, and ClusterIP + PROXY
 	// protocol). Empty allows all sources not matched by deniedCIDRs.
 	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=64
 	// +optional
 	AllowedCIDRs []string `json:"allowedCIDRs,omitempty"`
 	// deniedCIDRs blocks incoming client source IPv4/IPv6 CIDRs at the gateway
 	// level, enforced fail-closed by the sshgw proxy before authentication
 	// (takes precedence over allowedCIDRs).
 	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=64
 	// +optional
 	DeniedCIDRs []string `json:"deniedCIDRs,omitempty"`
 	// rateLimit configures bounded-memory per-IP connection rate limiting on
@@ -506,6 +507,7 @@ type SSHGatewaySpec struct {
 	// to serve alongside the primary Ed25519 host key. Ed25519 keys are rejected
 	// to prevent overwriting the primary host key.
 	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	// +optional
 	ExtraHostKeySecretName string `json:"extraHostKeySecretName,omitempty"`
 	// audit configures sshgw proxy session screen recording.
@@ -565,7 +567,9 @@ type SSHGatewayStatus struct {
 // +kubebuilder:resource:shortName=sgw,categories=sshgw
 // +kubebuilder:printcolumn:name="Class",type=string,JSONPath=`.spec.gatewayClassName`
 // +kubebuilder:printcolumn:name="Address",type=string,JSONPath=`.status.addresses[0]`
+// +kubebuilder:printcolumn:name="Programmed",type=string,JSONPath=`.status.conditions[?(@.type=='Programmed')].status`,priority=1
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='Ready')].status`
+// +kubebuilder:printcolumn:name="Shards",type=integer,JSONPath=`.status.configShards`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:validation:XValidation:rule="!has(self.metadata.name) || size(self.metadata.name) == 0 || (size(self.metadata.name) <= 49 && self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'))",message="metadata.name must be a DNS label of at most 49 characters"
 

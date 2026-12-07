@@ -1,0 +1,200 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"io"
+	"net/netip"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/scclabs/sshgw/internal/proxy"
+)
+
+const (
+	testFlagProxyProtoAllowed = "--proxy-protocol-allowed"
+	testFlagFailToBanIgnore   = "--failtoban-ignore-cidrs"
+	testCIDR10                = "10.0.0.0/8"
+	testWantPositive          = "must be positive"
+)
+
+func TestParseProxyArgsDefaultsAndFlags(t *testing.T) {
+	cfg, logger, err := parseProxyArgs(nil, io.Discard)
+	if err != nil {
+		t.Fatalf("parseProxyArgs(nil) error = %v", err)
+	}
+	if logger == nil {
+		t.Fatal("parseProxyArgs(nil) returned nil logger")
+	}
+	if cfg.IdentityKeyPath != defaultIdentityKeyPath {
+		t.Fatalf("IdentityKeyPath = %q, want %q", cfg.IdentityKeyPath, defaultIdentityKeyPath)
+	}
+	if cfg.MaxConnections != 4096 || cfg.MaxUnauthConnections != 512 || cfg.MaxUnauthPerIP != 32 {
+		t.Fatalf("unexpected default connection caps: %+v", cfg)
+	}
+	if cfg.FailToBan.MaxTrackedIPs != defaultFailToBanMaxTrackedIPs || cfg.FailToBan.Enabled {
+		t.Fatalf("unexpected default FailToBan: %+v", cfg.FailToBan)
+	}
+	if cfg.ProxyProtocol.Enabled || cfg.Audit.Enabled {
+		t.Fatalf("expected proxy protocol and audit disabled by default")
+	}
+
+	args := []string{
+		"--listen-addr", ":2200",
+		"--probe-addr", ":18082",
+		"--metrics-addr", ":9090",
+		"--config-dir", "/tmp/cfg",
+		"--host-key-dir", "/tmp/hk",
+		"--identity-key", "/tmp/id",
+		"--login-grace-time", "15s",
+		"--upstream-dial-timeout", "5s",
+		"--shutdown-drain-timeout", "60s",
+		"--max-connections", "1024",
+		"--max-unauth-connections", "128",
+		"--max-unauth-per-ip", "16",
+		"--banner-text", "hello",
+		"--log-level", "debug",
+		"--log-format", "text",
+		testFlagProxyProtoAllowed, testCIDR10 + ", 192.0.2.1",
+		"--proxy-protocol-timeout", "500ms",
+		"--failtoban-enabled",
+		"--failtoban-max-failures", "3",
+		"--failtoban-ban-duration", "10m",
+		"--failtoban-max-tracked-ips", "4096",
+		"--failtoban-log-only",
+		testFlagFailToBanIgnore, "::ffff:10.0.0.1,2001:db8::/32",
+		"--audit-dir", "/var/log/rec",
+		"--audit-format", "typescript",
+		"--audit-username-subdir",
+	}
+	cfg, _, err = parseProxyArgs(args, io.Discard)
+	if err != nil {
+		t.Fatalf("parseProxyArgs(full) error = %v", err)
+	}
+	if cfg.ListenAddr != ":2200" || cfg.ProbeAddr != ":18082" || cfg.MetricsAddr != ":9090" {
+		t.Fatalf("unexpected listen addrs: %+v", cfg)
+	}
+	if cfg.MaxUnauthPerIP != 16 || cfg.FailToBan.MaxTrackedIPs != 4096 || !cfg.FailToBan.LogOnly {
+		t.Fatalf("unexpected limits/failtoban: maxUnauthPerIP=%d ftb=%+v", cfg.MaxUnauthPerIP, cfg.FailToBan)
+	}
+	wantPP := []netip.Prefix{netip.MustParsePrefix(testCIDR10), netip.MustParsePrefix("192.0.2.1/32")}
+	if !cfg.ProxyProtocol.Enabled || !slices.Equal(cfg.ProxyProtocol.AllowedPrefixes, wantPP) ||
+		cfg.ProxyProtocol.ReadHeaderTimeout != 500*time.Millisecond {
+		t.Fatalf("unexpected ProxyProtocol: %+v", cfg.ProxyProtocol)
+	}
+	wantIgnore := []netip.Prefix{netip.MustParsePrefix("10.0.0.1/32"), netip.MustParsePrefix("2001:db8::/32")}
+	if !slices.Equal(cfg.FailToBan.IgnoreCIDRs, wantIgnore) {
+		t.Fatalf("FailToBan.IgnoreCIDRs = %v, want %v", cfg.FailToBan.IgnoreCIDRs, wantIgnore)
+	}
+	if !cfg.Audit.Enabled || cfg.Audit.Dir != "/var/log/rec" ||
+		cfg.Audit.Format != proxy.AuditFormatTypescript || !cfg.Audit.UsernameAsSubdir {
+		t.Fatalf("unexpected Audit: %+v", cfg.Audit)
+	}
+}
+
+func TestParseProxyArgsRejectsInvalidInputs(t *testing.T) {
+	if _, _, err := parseProxyArgs([]string{"--help"}, io.Discard); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("parseProxyArgs(--help) error = %v, want flag.ErrHelp", err)
+	}
+
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{name: "extra positional arg", args: []string{"extra"}, wantErr: "positional"},
+		{name: "unknown flag", args: []string{"--no-such-flag"}, wantErr: "flag provided"},
+		{name: "invalid log level", args: []string{"--log-level", "trace"}, wantErr: "invalid --log-level"},
+		{name: "invalid log format", args: []string{"--log-format", "yaml"}, wantErr: "invalid --log-format"},
+		{name: "invalid audit format", args: []string{"--audit-format", "xml"}, wantErr: "invalid --audit-format"},
+		{name: "zero login grace", args: []string{"--login-grace-time", "0s"}, wantErr: testWantPositive},
+		{name: "negative dial timeout", args: []string{"--upstream-dial-timeout", "-1s"}, wantErr: testWantPositive},
+		{name: "zero drain timeout", args: []string{"--shutdown-drain-timeout", "0s"}, wantErr: testWantPositive},
+		{name: "zero proxy timeout", args: []string{"--proxy-protocol-timeout", "0s"}, wantErr: testWantPositive},
+		{name: "negative ban dur", args: []string{"--failtoban-ban-duration", "-1m"}, wantErr: testWantPositive},
+		{name: "zero max conns", args: []string{"--max-connections", "0"}, wantErr: testWantPositive},
+		{name: "negative unauth", args: []string{"--max-unauth-connections", "-1"}, wantErr: testWantPositive},
+		{name: "zero unauth per ip", args: []string{"--max-unauth-per-ip", "0"}, wantErr: testWantPositive},
+		{name: "zero max failures", args: []string{"--failtoban-max-failures", "0"}, wantErr: testWantPositive},
+		{name: "zero ftb tracked ips", args: []string{"--failtoban-max-tracked-ips", "0"}, wantErr: testWantPositive},
+		{
+			name:    "explicit empty proxy protocol allowed",
+			args:    []string{testFlagProxyProtoAllowed, ""},
+			wantErr: "at least one CIDR",
+		},
+		{
+			name:    "comma-only proxy protocol allowed",
+			args:    []string{testFlagProxyProtoAllowed, ","},
+			wantErr: "empty entry",
+		},
+		{
+			name:    "trailing comma failtoban ignore",
+			args:    []string{testFlagFailToBanIgnore, testCIDR10 + ","},
+			wantErr: "empty entry",
+		},
+		{
+			name:    "4in6 below 96",
+			args:    []string{testFlagProxyProtoAllowed, "::ffff:0:0/64"},
+			wantErr: "invalid --proxy-protocol-allowed",
+		},
+		{
+			name:    "ipv6 zone rejected",
+			args:    []string{testFlagFailToBanIgnore, "fe80::1%eth0"},
+			wantErr: "invalid --failtoban-ignore-cidrs",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := parseProxyArgs(tc.args, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("parseProxyArgs(%v) error = %v, want containing %q", tc.args, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestParseCgroupMemoryLimit(t *testing.T) {
+	tests := []struct {
+		name     string
+		raw      string
+		wantOK   bool
+		wantRaw  int64
+		wantSoft int64
+	}{
+		{
+			name:     "cgroup v2 512Mi",
+			raw:      "536870912\n",
+			wantOK:   true,
+			wantRaw:  536870912,
+			wantSoft: (536870912 * 85) / 100,
+		},
+		{name: "cgroup v2 max", raw: "max\n", wantOK: false},
+		{name: "cgroup v1 unlimited sentinel", raw: "9223372036854771712\n", wantOK: false},
+		{name: "too small", raw: "1048576\n", wantOK: false},
+		{name: "empty", raw: "  \n", wantOK: false},
+		{name: "garbage", raw: "abc\n", wantOK: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, soft, ok := parseCgroupMemoryLimit([]byte(tc.raw))
+			if ok != tc.wantOK || raw != tc.wantRaw || soft != tc.wantSoft {
+				t.Fatalf("parseCgroupMemoryLimit(%q) = (%d, %d, %v), want (%d, %d, %v)",
+					tc.raw, raw, soft, ok, tc.wantRaw, tc.wantSoft, tc.wantOK)
+			}
+		})
+	}
+}
+
+func BenchmarkParseCIDRCSVFlag(b *testing.B) {
+	raw := testCIDR10 + ", 172.16.0.0/12, 192.168.0.0/16, ::ffff:203.0.113.10, 2001:db8::/32"
+	b.ReportAllocs()
+	for b.Loop() {
+		pfxs, err := parseCIDRCSVFlag(raw)
+		if err != nil || len(pfxs) != 5 {
+			b.Fatalf("unexpected result: %v, %v", pfxs, err)
+		}
+	}
+}

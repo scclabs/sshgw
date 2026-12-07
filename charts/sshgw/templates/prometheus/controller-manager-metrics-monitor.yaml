@@ -1,4 +1,4 @@
-{{- if and .Values.prometheus.enabled .Values.metrics.enabled }}
+{{- if and (include "sshgw.managerEnabled" .) .Values.prometheus.enabled .Values.metrics.enabled }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -24,6 +24,9 @@ spec:
   - path: /metrics
     port: {{ if .Values.metrics.secure }}https{{ else }}http{{ end }}
     scheme: {{ if .Values.metrics.secure }}https{{ else }}http{{ end }}
+    {{- with .Values.prometheus.interval }}
+    interval: {{ . }}
+    {{- end }}
     {{- if .Values.metrics.secure }}
     bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
     tlsConfig:

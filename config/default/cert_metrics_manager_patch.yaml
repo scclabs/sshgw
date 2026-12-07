@@ -1,4 +1,5 @@
-# This patch adds the args, volumes, and ports to allow the manager to use the metrics-server certs.
+# This patch adds the args and volume mount to allow the manager to use the metrics-server certs.
+# Mounting the entire Secret avoids requiring ca.crt on the manager Pod when Prometheus is disabled.
 
 # Add the volumeMount for the metrics-server certs
 - op: add
@@ -21,10 +22,3 @@
     secret:
       secretName: metrics-server-cert
       optional: false
-      items:
-        - key: ca.crt
-          path: ca.crt
-        - key: tls.crt
-          path: tls.crt
-        - key: tls.key
-          path: tls.key
