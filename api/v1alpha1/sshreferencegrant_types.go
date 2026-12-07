@@ -53,6 +53,20 @@ type SSHReferenceGrantTo struct {
 	// +kubebuilder:validation:MaxLength=63
 	// +optional
 	Name *string `json:"name,omitempty"`
+	// usernames optionally restricts the grant to specific backend login usernames
+	// (SSHBackendRef.username). When omitted or empty, any username is permitted.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=32
+	// +kubebuilder:validation:items:Pattern=`^[a-z_][a-z0-9_-]{0,31}$`
+	// +optional
+	Usernames []string `json:"usernames,omitempty"`
+	// ports optionally restricts the grant to specific backend TCP ports
+	// (SSHBackendRef.port, defaulting to 22). When omitted or empty, any port is permitted.
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:Minimum=1
+	// +kubebuilder:validation:items:Maximum=65535
+	// +optional
+	Ports []int32 `json:"ports,omitempty"`
 }
 
 // SSHReferenceGrantSpec identifies the cross-namespace references permitted to

@@ -59,9 +59,11 @@ fmt: ## Run go fmt against code.
 vet: ## Run go vet against code.
 	go vet ./...
 
+TEST_ARGS ?=
+
 .PHONY: test
 test: manifests generate fmt vet setup-envtest ## Run tests.
-	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
+	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test $(TEST_ARGS) $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
 # The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
 # kubectl kuberc is disabled by default for test isolation; enable with:
@@ -84,8 +86,10 @@ setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
 
 .PHONY: test-e2e
 test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
-	KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) go test -tags=e2e ./test/e2e/ -v -ginkgo.v
-	$(MAKE) cleanup-test-e2e
+	@status=0; \
+	KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) go test -tags=e2e ./test/e2e/ -v -ginkgo.v || status=$$?; \
+	$(MAKE) cleanup-test-e2e; \
+	exit $$status
 
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
@@ -120,7 +124,7 @@ run: manifests generate fmt vet ## Run a controller from your host.
 # make docker-build IMG=<img> BASE_IMAGE=docker.io/library/golang:1.26
 .PHONY: docker-build
 docker-build: ## Build docker image with the manager.
-	$(CONTAINER_TOOL) build $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) -t ${IMG} .
+	$(CONTAINER_TOOL) build $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) $(if $(RUNTIME_IMAGE),--build-arg RUNTIME_IMAGE=$(RUNTIME_IMAGE)) -t ${IMG} .
 
 .PHONY: docker-push
 docker-push: ## Push docker image with the manager.
@@ -135,18 +139,21 @@ docker-push: ## Push docker image with the manager.
 PLATFORMS ?= linux/arm64,linux/amd64,linux/s390x,linux/ppc64le
 .PHONY: docker-buildx
 docker-buildx: ## Build and push docker image for the manager for cross-platform support
-	# copy existing Dockerfile and insert --platform=${BUILDPLATFORM} into Dockerfile.cross, and preserve the original Dockerfile
-	sed -e '1 s/\(^FROM\)/FROM --platform=\$$\{BUILDPLATFORM\}/; t' -e ' 1,// s//FROM --platform=\$$\{BUILDPLATFORM\}/' Dockerfile > Dockerfile.cross
 	- $(CONTAINER_TOOL) buildx create --name sshgw-builder
 	$(CONTAINER_TOOL) buildx use sshgw-builder
-	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} -f Dockerfile.cross .
+	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) $(if $(RUNTIME_IMAGE),--build-arg RUNTIME_IMAGE=$(RUNTIME_IMAGE)) --tag ${IMG} .
 	- $(CONTAINER_TOOL) buildx rm sshgw-builder
-	rm Dockerfile.cross
+
+KUBECONTEXT ?=
+KUBECTL_CONTEXT_ARG = $(if $(KUBECONTEXT),--context $(KUBECONTEXT))
 
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
 	mkdir -p dist
-	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
+	@orig="$$(mktemp)"; \
+	cp config/manager/kustomization.yaml "$$orig"; \
+	trap 'mv -f "$$orig" config/manager/kustomization.yaml' EXIT; \
+	(cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}); \
 	"$(KUSTOMIZE)" build config/default > dist/install.yaml
 
 ##@ Deployment
@@ -158,21 +165,24 @@ endif
 .PHONY: install
 install: manifests kustomize ## Install CRDs into the K8s cluster specified in ~/.kube/config.
 	@out="$$( "$(KUSTOMIZE)" build config/crd 2>/dev/null || true )"; \
-	if [ -n "$$out" ]; then echo "$$out" | "$(KUBECTL)" apply -f -; else echo "No CRDs to install; skipping."; fi
+	if [ -n "$$out" ]; then echo "$$out" | "$(KUBECTL)" $(KUBECTL_CONTEXT_ARG) apply -f -; else echo "No CRDs to install; skipping."; fi
 
 .PHONY: uninstall
 uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
 	@out="$$( "$(KUSTOMIZE)" build config/crd 2>/dev/null || true )"; \
-	if [ -n "$$out" ]; then echo "$$out" | "$(KUBECTL)" delete --ignore-not-found=$(ignore-not-found) -f -; else echo "No CRDs to delete; skipping."; fi
+	if [ -n "$$out" ]; then echo "$$out" | "$(KUBECTL)" $(KUBECTL_CONTEXT_ARG) delete --ignore-not-found=$(ignore-not-found) -f -; else echo "No CRDs to delete; skipping."; fi
 
 .PHONY: deploy
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
-	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
-	"$(KUSTOMIZE)" build config/default | "$(KUBECTL)" apply -f -
+	@orig="$$(mktemp)"; \
+	cp config/manager/kustomization.yaml "$$orig"; \
+	trap 'mv -f "$$orig" config/manager/kustomization.yaml' EXIT; \
+	(cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}); \
+	"$(KUSTOMIZE)" build config/default | "$(KUBECTL)" $(KUBECTL_CONTEXT_ARG) apply -f -
 
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
-	"$(KUSTOMIZE)" build config/default | "$(KUBECTL)" delete --ignore-not-found=$(ignore-not-found) -f -
+	"$(KUSTOMIZE)" build config/default | "$(KUBECTL)" $(KUBECTL_CONTEXT_ARG) delete --ignore-not-found=$(ignore-not-found) -f -
 
 ##@ Dependencies
 
@@ -278,11 +288,22 @@ install-helm: ## Install the latest version of Helm.
 
 .PHONY: helm-deploy
 helm-deploy: install-helm ## Deploy manager to the K8s cluster via Helm. Specify an image with IMG.
-	IMG="$(IMG)"; $(HELM) upgrade --install $(HELM_RELEASE) $(HELM_CHART_DIR) \
+	@IMG="$(IMG)"; \
+	img_args=(); \
+	if [[ "$$IMG" == *@* ]]; then \
+		img_args+=(--set "manager.image.repository=$$IMG" --set "manager.image.tag="); \
+	else \
+		last="$${IMG##*/}"; \
+		if [[ "$$last" == *:* ]]; then \
+			img_args+=(--set "manager.image.repository=$${IMG%:*}" --set "manager.image.tag=$${IMG##*:}"); \
+		else \
+			img_args+=(--set "manager.image.repository=$$IMG"); \
+		fi; \
+	fi; \
+	$(HELM) upgrade --install $(HELM_RELEASE) $(HELM_CHART_DIR) \
 		--namespace $(HELM_NAMESPACE) \
 		--create-namespace \
-		--set manager.image.repository=$${IMG%:*} \
-		--set manager.image.tag=$${IMG##*:} \
+		"$${img_args[@]}" \
 		--wait \
 		--timeout 5m \
 		$(HELM_EXTRA_ARGS)
@@ -309,11 +330,42 @@ HELM_OCI_REPO ?= oci://ghcr.io/scclabs/charts
 CHART_VERSION ?=
 
 .PHONY: helm-lint
-helm-lint: install-helm ## Lint the Helm chart and render it with default, custom gateway namespace, and optional settings.
+helm-lint: install-helm ## Lint the Helm chart and render it across default, namespaced, and optional settings.
 	$(HELM) lint $(HELM_CHART_DIR)
 	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) >/dev/null
 	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set gateway.namespace=gateway-other >/dev/null
 	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set gatewayClass.create=true --set metrics.tlsSecretName=metrics-tls --set prometheus.enabled=true >/dev/null
+	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set rbac.namespaced=true --set rbac.helpers.enabled=true --set metrics.secure=false >/dev/null
+	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set rbac.namespaced=true --set gateway.namespace=gateway-other --set metrics.enabled=false --set networkPolicy.enabled=true >/dev/null
+	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set rbac.helpers.enabled=true --set prometheus.enabled=true --set prometheus.gatewayMonitor.enabled=true --set networkPolicy.enabled=true >/dev/null
+	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set metrics.enabled=false --set prometheus.enabled=true --set networkPolicy.enabled=true >/dev/null
+
+.PHONY: verify-crd-sync
+verify-crd-sync: ## Verify charts/sshgw/templates/crd matches config/crd/bases (ignoring Helm wrappers).
+	@set -euo pipefail; \
+	shopt -s nullglob; \
+	bases=(config/crd/bases/*.yaml); \
+	charts=($(HELM_CHART_DIR)/templates/crd/*.yaml); \
+	if [ "$${#bases[@]}" -eq 0 ] || [ "$${#bases[@]}" -ne "$${#charts[@]}" ]; then \
+		echo "CRD count mismatch: $${#bases[@]} in config/crd/bases vs $${#charts[@]} in $(HELM_CHART_DIR)/templates/crd" >&2; \
+		exit 1; \
+	fi; \
+	for base in "$${bases[@]}"; do \
+		plural="$${base#config/crd/bases/sshgw.scclabs.dev_}"; \
+		plural="$${plural%.yaml}"; \
+		chart="$(HELM_CHART_DIR)/templates/crd/$${plural}.sshgw.scclabs.dev.yaml"; \
+		if [ ! -f "$$chart" ]; then \
+			echo "Missing chart CRD template: $$chart" >&2; \
+			exit 1; \
+		fi; \
+		diff -u \
+			<(sed '/^---$$/d' "$$base") \
+			<(sed -e '/^{{- if \.Values\.crd\.enabled }}$$/d' \
+				-e '/^    {{- if \.Values\.crd\.keep }}$$/d' \
+				-e '/^    "helm\.sh\/resource-policy": keep$$/d' \
+				-e '/^    {{- end }}$$/d' \
+				-e '/^{{- end }}$$/d' "$$chart"); \
+	done
 
 .PHONY: helm-package
 helm-package: install-helm ## Package the Helm chart into dist/. CHART_VERSION sets the chart and app version.

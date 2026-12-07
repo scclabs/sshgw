@@ -100,13 +100,14 @@ var _ = BeforeSuite(func() {
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:  scheme.Scheme,
-		Cache:   CacheOptions(configNamespace),
+		Cache:   CacheOptions(configNamespace, ""),
 		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
 	Expect(err).NotTo(HaveOccurred())
 	Expect(SetupIndexes(ctx, mgr.GetFieldIndexer(), configNamespace)).To(Succeed())
 
 	recorder := mgr.GetEventRecorder("sshgw")
+	stateCache := NewGatewayStateCache()
 	for _, r := range []interface{ SetupWithManager(ctrl.Manager) error }{
 		&SSHGatewayClassReconciler{
 			Client:   mgr.GetClient(),
@@ -114,9 +115,11 @@ var _ = BeforeSuite(func() {
 		},
 		&SSHGatewayReconciler{
 			Client:           mgr.GetClient(),
+			APIReader:        mgr.GetAPIReader(),
 			Scheme:           mgr.GetScheme(),
 			GatewayNamespace: configNamespace,
 			GatewayImage:     testGatewayImage,
+			StateCache:       stateCache,
 			Recorder:         recorder,
 		},
 		&SSHRouteReconciler{

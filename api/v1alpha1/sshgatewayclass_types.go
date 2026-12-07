@@ -22,7 +22,7 @@ import (
 )
 
 // SSHGatewayControllerName is the controllerName of the SSHGatewayClass that
-// the sshgateway operator reconciles.
+// the sshgw operator reconciles.
 const SSHGatewayControllerName = "sshgw.scclabs.dev/ssh-gateway"
 
 // SSHGatewayClassSpec defines the controller of SSHGateways.
@@ -52,6 +52,7 @@ type SSHGatewayClassStatus struct {
 // +kubebuilder:resource:scope=Cluster,shortName=sgc,categories=sshgw
 // +kubebuilder:printcolumn:name="Controller",type=string,JSONPath=`.spec.controllerName`
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.conditions[?(@.type=='Accepted')].status`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // SSHGatewayClass describes a class of SSH gateways and the controller that
 // implements it, as the Gateway API GatewayClass does.

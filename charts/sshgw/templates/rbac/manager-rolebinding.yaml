@@ -6,7 +6,7 @@ kind: ClusterRoleBinding
 {{- end }}
 metadata:
 {{- if .Values.rbac.namespaced }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ include "sshgw.gatewayNamespace" . }}
 {{- end }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
@@ -31,7 +31,7 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  namespace: {{ .Values.gateway.namespace | default .Release.Namespace }}
+  namespace: {{ include "sshgw.gatewayNamespace" . }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "sshgw.name" . }}

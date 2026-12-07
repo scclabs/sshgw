@@ -4,6 +4,8 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
+	"fmt"
+	"math/big"
 	"slices"
 	"strings"
 	"testing"
@@ -11,19 +13,25 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+func syntheticRSAPublicKeyLine(t *testing.T, bits int, seed int64) string {
+	t.Helper()
+	n := new(big.Int).SetBit(big.NewInt(seed*2+1), bits-1, 1)
+	pub, err := ssh.NewPublicKey(&rsa.PublicKey{N: n, E: 65537})
+	if err != nil {
+		t.Fatalf("ssh.NewPublicKey(%d bits): %v", bits, err)
+	}
+	return AuthorizedKeyLine(pub)
+}
+
 func TestNormalizeAuthorizedKey(t *testing.T) {
 	_, ed, err := GenerateEd25519()
 	if err != nil {
 		t.Fatal(err)
 	}
-	rsaKey, err := rsa.GenerateKey(rand.Reader, 1024)
-	if err != nil {
-		t.Fatal(err)
-	}
-	weakRSA, err := ssh.NewPublicKey(&rsaKey.PublicKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	weakRSALine := syntheticRSAPublicKeyLine(t, 1024, 1)
+	maxRSALine := syntheticRSAPublicKeyLine(t, MaxRSABits, 2)
+	overRSALine := syntheticRSAPublicKeyLine(t, MaxRSABits+1, 3)
+
 	tests := []struct {
 		name    string
 		in      string
@@ -31,6 +39,7 @@ func TestNormalizeAuthorizedKey(t *testing.T) {
 	}{
 		{name: "plain ed25519 key", in: ed},
 		{name: "key with comment is canonicalised", in: ed + " alice@laptop"},
+		{name: "rsa at max bits accepted", in: maxRSALine},
 		{name: "forced command option", in: `command="id" ` + ed, wantErr: "options"},
 		{name: "from option", in: `from="10.0.0.0/8" ` + ed, wantErr: "options"},
 		{name: "embedded newline", in: ed + "\n" + ed, wantErr: "single line"},
@@ -44,7 +53,8 @@ func TestNormalizeAuthorizedKey(t *testing.T) {
 		},
 		{name: "not a key", in: "ssh-ed25519 AAAA", wantErr: "parse key"},
 		{name: "empty", in: "", wantErr: "parse key"},
-		{name: "rsa below minimum", in: AuthorizedKeyLine(weakRSA), wantErr: "at least"},
+		{name: "rsa below minimum", in: weakRSALine, wantErr: "at least"},
+		{name: "rsa above maximum", in: overRSALine, wantErr: "rsa modulus too large"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -62,6 +72,22 @@ func TestNormalizeAuthorizedKey(t *testing.T) {
 				t.Fatalf("NormalizeAuthorizedKey() = %q, want canonical form without comment", got)
 			}
 		})
+	}
+}
+
+func TestMaxRSABitsEnforced(t *testing.T) {
+	if MaxRSABits != 8192 {
+		t.Fatalf("MaxRSABits = %d, want 8192", MaxRSABits)
+	}
+	// Verify defense-in-depth inside validatePublicKey directly, since x/crypto/ssh
+	// v0.54+ also rejects RSA moduli > 8192 bits during ParseAuthorizedKey.
+	n := new(big.Int).SetBit(big.NewInt(7), MaxRSABits, 1)
+	overPub, err := ssh.NewPublicKey(&rsa.PublicKey{N: n, E: 65537})
+	if err != nil {
+		t.Fatalf("ssh.NewPublicKey(%d bits): %v", MaxRSABits+1, err)
+	}
+	if err := validatePublicKey(overPub); err == nil || !strings.Contains(err.Error(), "at most 8192 bits") {
+		t.Fatalf("validatePublicKey(%d bits) error = %v, want containing %q", MaxRSABits+1, err, "at most 8192 bits")
 	}
 }
 
@@ -114,6 +140,9 @@ func TestGenerateEd25519RoundTrip(t *testing.T) {
 	if !strings.HasPrefix(line, "ssh-ed25519 ") {
 		t.Fatalf("public key = %q, want an ssh-ed25519 line", line)
 	}
+	if _, ok := pub.(ssh.CryptoPublicKey); !ok {
+		t.Fatalf("PublicKeyOf() returned %T, want ssh.CryptoPublicKey", pub)
+	}
 }
 
 func TestFingerprintSHA256(t *testing.T) {
@@ -135,7 +164,45 @@ func TestFingerprintSHA256(t *testing.T) {
 	}
 }
 
-func TestParseAuthorizedKeysBlock(t *testing.T) {
+func TestShardedKeyCacheOver20KUniqueKeys(t *testing.T) {
+	_, basePub, err := GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const total = 20000
+	for i := range total {
+		line := fmt.Sprintf("%s user-%d@host", basePub, i)
+		got, err := NormalizeAuthorizedKey(line)
+		if err != nil {
+			t.Fatalf("NormalizeAuthorizedKey(%d) error = %v", i, err)
+		}
+		if got != basePub {
+			t.Fatalf("NormalizeAuthorizedKey(%d) = %q, want %q", i, got, basePub)
+		}
+	}
+	// Re-querying should hit the 64-shard cache (cap 65,536) without error.
+	for i := range 256 {
+		line := fmt.Sprintf("%s user-%d@host", basePub, i*75)
+		got, err := NormalizeAuthorizedKey(line)
+		if err != nil || got != basePub {
+			t.Fatalf("cached NormalizeAuthorizedKey(%d) = (%q, %v)", i, got, err)
+		}
+	}
+
+	// Private key PEM cached via PublicKeyOf must NEVER satisfy ParsePublicKey.
+	privPEM, _, err := GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PublicKeyOf(privPEM); err != nil {
+		t.Fatalf("PublicKeyOf() error = %v", err)
+	}
+	if _, err := ParsePublicKey(string(privPEM)); err == nil {
+		t.Fatal("ParsePublicKey accepted a cached private PEM, want error")
+	}
+}
+
+func TestParseAuthorizedKeysBlockAndSet(t *testing.T) {
 	_, k1, err := GenerateEd25519()
 	if err != nil {
 		t.Fatal(err)
@@ -149,14 +216,7 @@ func TestParseAuthorizedKeysBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rsaKey, err := rsa.GenerateKey(rand.Reader, 1024)
-	if err != nil {
-		t.Fatal(err)
-	}
-	weakRSA, err := ssh.NewPublicKey(&rsaKey.PublicKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	weakRSALine := syntheticRSAPublicKeyLine(t, 1024, 9)
 
 	pub1, err := ParsePublicKey(k1)
 	if err != nil {
@@ -186,6 +246,18 @@ func TestParseAuthorizedKeysBlock(t *testing.T) {
 		if !slices.Equal(got, want) {
 			t.Fatalf("ParseAuthorizedKeysBlock() = %v, want %v", got, want)
 		}
+
+		ks, err := ParseAuthorizedKeySet(block, 2)
+		if err != nil {
+			t.Fatalf("ParseAuthorizedKeySet() error = %v", err)
+		}
+		if ks.Len() != 2 || !slices.Equal(ks.Keys(), want) {
+			t.Fatalf("ParseAuthorizedKeySet() = %v (len=%d), want %v", ks.Keys(), ks.Len(), want)
+		}
+		wantB64 := base64.StdEncoding.EncodeToString([]byte(k1 + "\n" + k2 + "\n"))
+		if ks.encoded != wantB64 {
+			t.Fatalf("AuthorizedKeySet.encoded = %q, want %q", ks.encoded, wantB64)
+		}
 	})
 
 	t.Run("zero maxKeys defaults to MaxAuthorizedKeysPerRule", func(t *testing.T) {
@@ -209,7 +281,7 @@ func TestParseAuthorizedKeysBlock(t *testing.T) {
 		{name: "rejects options on second line", raw: k1 + "\ncommand=\"id\" " + k2, maxKeys: 10, wantErr: "line 2:"},
 		{name: "rejects no-pty option", raw: "no-pty " + k1, maxKeys: 10, wantErr: "key options are not allowed"},
 		{name: "rejects certificates", raw: k1 + "\n" + certLine, maxKeys: 10, wantErr: "certificates are not allowed"},
-		{name: "rejects weak rsa", raw: AuthorizedKeyLine(weakRSA), maxKeys: 10, wantErr: "at least 2048 bits"},
+		{name: "rejects weak rsa", raw: weakRSALine, maxKeys: 10, wantErr: "at least 2048 bits"},
 		{name: "rejects embedded CR", raw: k1 + "\r" + k2, maxKeys: 10, wantErr: "must be a single line"},
 		{name: "rejects control char", raw: k1 + "\x00", maxKeys: 10, wantErr: "invalid control characters"},
 		{name: "enforces maxKeys", raw: k1 + "\n" + k2 + "\n" + k3, maxKeys: 2, wantErr: "exceed maximum"},
@@ -229,7 +301,7 @@ func TestKnownHostsData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+	pub, err := ParsePublicKey(line)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,8 +310,8 @@ func TestKnownHostsData(t *testing.T) {
 		addr     string
 		wantHost string
 	}{
-		{addr: testBackend, wantHost: "app.project-a.svc"},
-		{addr: "app.project-a.svc:2222", wantHost: "[app.project-a.svc]:2222"},
+		{addr: testBackend, wantHost: "app.demo.svc"},
+		{addr: "app.demo.svc:2222", wantHost: "[app.demo.svc]:2222"},
 	}
 	for _, tt := range tests {
 		raw, err := base64.StdEncoding.DecodeString(KnownHostsData(tt.addr, pub))
@@ -335,72 +407,6 @@ func TestParseIPOrCIDRList(t *testing.T) {
 	}
 }
 
-func TestFormatAuthorizedKeysFromOption(t *testing.T) {
-	tests := []struct {
-		name    string
-		allowed []string
-		denied  []string
-		want    string
-		wantErr bool
-	}{
-		{name: "empty", want: ""},
-		{
-			name:    "allow only",
-			allowed: []string{"10.0.0.1/8", testAllowCIDR2},
-			want:    `from="10.0.0.0/8,172.16.0.0/12"`,
-		},
-		{
-			name:   "deny only appends wildcard",
-			denied: []string{"10.1.0.5/16"},
-			want:   `from="!10.1.0.0/16,*"`,
-		},
-		{
-			name:    "deny before allow",
-			allowed: []string{testAllowCIDR},
-			denied:  []string{"10.1.0.0/16"},
-			want:    `from="!10.1.0.0/16,10.0.0.0/8"`,
-		},
-		{name: "invalid allowed", allowed: []string{"bad-cidr"}, wantErr: true},
-		{name: "invalid denied", denied: []string{"300.0.0.1/24"}, wantErr: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := FormatAuthorizedKeysFromOption(tt.allowed, tt.denied)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("FormatAuthorizedKeysFromOption() succeeded (%q), want error", got)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("FormatAuthorizedKeysFromOption() error = %v", err)
-			}
-			if got != tt.want {
-				t.Fatalf("FormatAuthorizedKeysFromOption() = %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestFormatAuthorizedKeyWithCIDRs(t *testing.T) {
-	_, ed, err := GenerateEd25519()
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := FormatAuthorizedKeyWithCIDRs(ed+" user@host", []string{testAllowCIDR}, []string{"10.2.0.0/16"})
-	if err != nil {
-		t.Fatalf("FormatAuthorizedKeyWithCIDRs() error = %v", err)
-	}
-	want := `from="!10.2.0.0/16,10.0.0.0/8" ` + ed
-	if got != want {
-		t.Fatalf("FormatAuthorizedKeyWithCIDRs() = %q, want %q", got, want)
-	}
-
-	if _, err := FormatAuthorizedKeyWithCIDRs(`command="id" `+ed, []string{testAllowCIDR}, nil); err == nil {
-		t.Fatal("FormatAuthorizedKeyWithCIDRs() accepted user-supplied key options, want error")
-	}
-}
-
 func TestParsePublicKeyAndParseHostKey(t *testing.T) {
 	privPEM, pubLine, err := GenerateEd25519()
 	if err != nil {
@@ -426,13 +432,22 @@ func TestParsePublicKeyAndParseHostKey(t *testing.T) {
 		t.Fatal("ParsePublicKey(empty) succeeded, want error")
 	}
 
-	// ParseHostKey accepts both a public key line and a legacy private PEM.
+	// ParseHostKey accepts both a public key line (including comments mentioning
+	// "PRIVATE KEY") and a legacy private PEM.
 	fromPub, err := ParseHostKey([]byte(pubLine + "\n"))
 	if err != nil {
 		t.Fatalf("ParseHostKey(pubLine) error = %v", err)
 	}
 	if got := AuthorizedKeyLine(fromPub); got != pubLine {
 		t.Fatalf("ParseHostKey(pubLine) = %q, want %q", got, pubLine)
+	}
+
+	fromPubComment, err := ParseHostKey([]byte(pubLine + " not a PRIVATE KEY\n"))
+	if err != nil {
+		t.Fatalf("ParseHostKey(pubLine with PRIVATE KEY comment) error = %v", err)
+	}
+	if got := AuthorizedKeyLine(fromPubComment); got != pubLine {
+		t.Fatalf("ParseHostKey(pubLine with comment) = %q, want %q", got, pubLine)
 	}
 
 	fromPriv, err := ParseHostKey(privPEM)

@@ -31,4 +31,7 @@ resources:
 - sshgateway_admin_role.yaml
 - sshgateway_editor_role.yaml
 - sshgateway_viewer_role.yaml
+- sshreferencegrant_admin_role.yaml
+- sshreferencegrant_editor_role.yaml
+- sshreferencegrant_viewer_role.yaml
 

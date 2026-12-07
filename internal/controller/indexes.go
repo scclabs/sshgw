@@ -40,12 +40,12 @@ func backendKey(namespace, name string) string {
 
 func routeBackendIndexFunc(obj client.Object) []string {
 	route, ok := obj.(*v1.SSHRoute)
-	if !ok {
+	if !ok || len(route.Spec.Rules) == 0 {
 		return nil
 	}
-	var keys []string
-	for _, rule := range route.Spec.Rules {
-		for _, ref := range rule.BackendRefs {
+	keys := make([]string, 0, len(route.Spec.Rules))
+	for i := range route.Spec.Rules {
+		for _, ref := range route.Spec.Rules[i].BackendRefs {
 			if ref.Name == "" {
 				continue
 			}
@@ -66,7 +66,8 @@ func routeParentIndexFunc(gatewayNamespace string) client.IndexerFunc {
 		}
 		keys := make([]string, 0, len(route.Spec.ParentRefs))
 		for _, ref := range route.Spec.ParentRefs {
-			k := parentGateway(ref, gatewayNamespace).String()
+			gwKey := parentGateway(ref, gatewayNamespace)
+			k := backendKey(gwKey.Namespace, gwKey.Name)
 			if !slices.Contains(keys, k) {
 				keys = append(keys, k)
 			}
@@ -77,12 +78,12 @@ func routeParentIndexFunc(gatewayNamespace string) client.IndexerFunc {
 
 func routeUsernameIndexFunc(obj client.Object) []string {
 	route, ok := obj.(*v1.SSHRoute)
-	if !ok {
+	if !ok || len(route.Spec.Rules) == 0 {
 		return nil
 	}
-	var keys []string
-	for _, rule := range route.Spec.Rules {
-		for _, m := range rule.Matches {
+	keys := make([]string, 0, len(route.Spec.Rules))
+	for i := range route.Spec.Rules {
+		for _, m := range route.Spec.Rules[i].Matches {
 			if m.Username != "" && !slices.Contains(keys, m.Username) {
 				keys = append(keys, m.Username)
 			}
@@ -93,12 +94,12 @@ func routeUsernameIndexFunc(obj client.Object) []string {
 
 func routeBackendNamespaceIndexFunc(obj client.Object) []string {
 	route, ok := obj.(*v1.SSHRoute)
-	if !ok {
+	if !ok || len(route.Spec.Rules) == 0 {
 		return nil
 	}
 	var keys []string
-	for _, rule := range route.Spec.Rules {
-		for _, ref := range rule.BackendRefs {
+	for i := range route.Spec.Rules {
+		for _, ref := range route.Spec.Rules[i].BackendRefs {
 			bNS := backendNamespace(route.Namespace, ref)
 			if bNS != route.Namespace && !slices.Contains(keys, bNS) {
 				keys = append(keys, bNS)
@@ -110,12 +111,12 @@ func routeBackendNamespaceIndexFunc(obj client.Object) []string {
 
 func routeAuthKeysConfigMapIndexFunc(obj client.Object) []string {
 	route, ok := obj.(*v1.SSHRoute)
-	if !ok {
+	if !ok || len(route.Spec.Rules) == 0 {
 		return nil
 	}
 	var keys []string
-	for _, rule := range route.Spec.Rules {
-		for _, src := range rule.AuthorizedKeysFrom {
+	for i := range route.Spec.Rules {
+		for _, src := range route.Spec.Rules[i].AuthorizedKeysFrom {
 			if src.ConfigMapRef == nil || src.ConfigMapRef.Name == "" {
 				continue
 			}
@@ -130,12 +131,12 @@ func routeAuthKeysConfigMapIndexFunc(obj client.Object) []string {
 
 func routeAuthKeysSecretIndexFunc(obj client.Object) []string {
 	route, ok := obj.(*v1.SSHRoute)
-	if !ok {
+	if !ok || len(route.Spec.Rules) == 0 {
 		return nil
 	}
 	var keys []string
-	for _, rule := range route.Spec.Rules {
-		for _, src := range rule.AuthorizedKeysFrom {
+	for i := range route.Spec.Rules {
+		for _, src := range route.Spec.Rules[i].AuthorizedKeysFrom {
 			if src.SecretRef == nil || src.SecretRef.Name == "" {
 				continue
 			}

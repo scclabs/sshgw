@@ -6,7 +6,7 @@ kind: ClusterRole
 {{- end }}
 metadata:
 {{- if .Values.rbac.namespaced }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ include "sshgw.gatewayNamespace" . }}
 {{- end }}
   name: {{ include "sshgw.resourceName" (dict "suffix" "manager-role" "context" $) }}
 rules:
@@ -91,7 +91,9 @@ rules:
 - apiGroups:
   - sshgw.scclabs.dev
   resources:
+  {{- if not .Values.rbac.namespaced }}
   - sshgatewayclasses
+  {{- end }}
   - sshgateways
   - sshreferencegrants
   - sshroutes
@@ -102,7 +104,9 @@ rules:
 - apiGroups:
   - sshgw.scclabs.dev
   resources:
+  {{- if not .Values.rbac.namespaced }}
   - sshgatewayclasses/status
+  {{- end }}
   - sshgateways/status
   - sshroutes/status
   verbs:
@@ -114,7 +118,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  namespace: {{ .Values.gateway.namespace | default .Release.Namespace }}
+  namespace: {{ include "sshgw.gatewayNamespace" . }}
   name: {{ include "sshgw.resourceName" (dict "suffix" "gateway-role" "context" $) }}
 rules:
 - apiGroups:

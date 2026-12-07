@@ -8,7 +8,7 @@
 apiVersion: sshgw.scclabs.dev/v1alpha1
 kind: SSHGatewayClass
 metadata:
-  name: sshgateway
+  name: sshgw
 spec:
   controllerName: sshgw.scclabs.dev/ssh-gateway
 ---
@@ -18,7 +18,7 @@ metadata:
   name: main
   namespace: sshgw-system
 spec:
-  gatewayClassName: sshgateway
+  gatewayClassName: sshgw
   listeners:
     - name: ssh
       port: 2222
@@ -30,8 +30,8 @@ spec:
 apiVersion: sshgw.scclabs.dev/v1alpha1
 kind: SSHRoute
 metadata:
-  name: agent-login
-  namespace: project-demo
+  name: app-ssh
+  namespace: demo
 spec:
   parentRefs:
     - name: main
@@ -41,13 +41,13 @@ spec:
       authorizedKeys:
         - "<OpenSSH 公钥行，如 ssh-ed25519 AAAAC3... alice@example.com>"
       backendRefs:
-        - name: agent
-          username: agent
+        - name: app
+          username: app
 ```
 
 ## SSHGatewayClass
 
-集群作用域，简称 `sgc`。
+集群作用域，简称 `sgc`。`kubectl get sshgatewayclass` 展示 `Controller`、`Accepted`、`Age` 列。
 
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
@@ -56,7 +56,9 @@ spec:
 
 ## SSHGateway
 
-命名空间作用域（仅在 `--gateway-namespace` 中生效，支持多网关并存），简称 `sgw`。
+命名空间作用域（仅在 `--gateway-namespace` 中生效，支持多网关并存），简称 `sgw`。`kubectl get sshgateway` 展示 `Class`、`Address`、`Ready`、`Age` 列。
+
+- **名称校验（CEL + 控制器）**：`metadata.name` 须为合法小写 DNS 标签（`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`，允许数字 `0-9` 开头，长度 **≤ 49 字符**；因派生 Service 均带 `sshgw-` 前缀，`sshgw-<name>` 与 `sshgw-<name>-metrics` 始终满足 63 字符内 DNS-1035 规范）。
 
 ### 基础与监听器
 
@@ -65,7 +67,7 @@ spec:
 | `spec.gatewayClassName` | 空（默认归本控制器） | 可选，最长 253；指向本控制器处理的 `SSHGatewayClass`，省略时由本控制器直接服务。 |
 | `spec.listeners` | — | 必填，**恰好 1 个**（sshpiper 单端口监听）。 |
 | `spec.listeners[].name` | — | 监听器名（DNS 标签，≤63），供 `SSHRoute.spec.parentRefs[].sectionName` 选择。 |
-| `spec.listeners[].port` | `2222` | 监听端口（1–65535），Service 与 sshpiper 使用同一端口。 |
+| `spec.listeners[].port` | `2222` | 可选，监听端口（1–65535），CRD 默认 `2222`；Service 与 sshpiper 使用同一端口。 |
 | `spec.listeners[].protocol` | `SSH` | 仅 `SSH`；仅接受公钥认证。 |
 | `spec.listeners[].allowedRoutes.namespaces.from` | `Same` | `Same`（仅网关命名空间）、`All`（全部命名空间）、`Selector`（按命名空间标签匹配）。 |
 | `spec.listeners[].allowedRoutes.namespaces.selector` | — | 命名空间标签选择器；**CEL 校验**：仅当且必须当 `from: Selector` 时设置。 |
@@ -76,10 +78,10 @@ spec:
 | --- | --- | --- |
 | `spec.replicas` | `1` | sshpiper 副本数（1–32）。`replicas > 1` 时自动采用 `maxUnavailable: 0, maxSurge: 1` 零中断滚动更新。 |
 | `spec.resources` | `10m/32Mi` → `500m/128Mi` | sshpiper 容器资源请求与限制。 |
-| `spec.podDisruptionBudget.enabled` | `false` | 是否创建 `PodDisruptionBudget`（`sshgw-<gateway>`）。 |
+| `spec.podDisruptionBudget.enabled` | 见说明 | 显式设置 `enabled: true` 时创建 `PodDisruptionBudget`（`sshgw-<gateway>`）；当 `podDisruptionBudget` 整体省略且 `replicas > 1` 时，控制器也会自动创建默认 `minAvailable: 1` 的 PDB（`replicas <= 1` 时不自动创建，避免阻塞 `kubectl drain`）。 |
 | `spec.podDisruptionBudget.minAvailable` | 启用且两者未设时为 `1` | 整数或百分比；与 `maxUnavailable` 互斥（CEL 校验）。 |
 | `spec.podDisruptionBudget.maxUnavailable` | 空 | 整数或百分比；与 `minAvailable` 互斥（CEL 校验）。 |
-| `spec.terminationGracePeriodSeconds` | `300` | Pod 优雅退出宽限期（秒，0–86400），用于让存量 SSH 会话平稳结束。 |
+| `spec.terminationGracePeriodSeconds` | `300` | Pod 优雅退出宽限期（秒，0–86400，CRD 默认 `300`），用于让存量 SSH 会话平稳结束。 |
 | `spec.imagePullSecrets` | 空 | 镜像拉取 Secret 列表（≤16）。 |
 | `spec.nodeSelector` | 空 | 节点标签选择器。 |
 | `spec.tolerations` | 空 | 容忍度列表（≤32）。 |
@@ -87,7 +89,7 @@ spec:
 | `spec.topologySpreadConstraints` | 空 | 拓扑分布约束（≤16）。 |
 | `spec.priorityClassName` | 空 | Pod 优先级类名（≤253）。 |
 | `spec.podLabels` | 空 | 附加到网关 Pod 的自定义标签（不覆盖控制器核心选择器标签）。 |
-| `spec.podAnnotations` | 空 | 附加到网关 Pod 的自定义注解（启用 `metrics` 时与 `prometheus.io/*` 合并，用户键值优先）。 |
+| `spec.podAnnotations` | 空 | 附加到网关 Pod 的自定义注解（启用 `metrics` 时与 `prometheus.io/*` 合并，用户键值优先；控制器自动维护 `sshgw.scclabs.dev/hostkey-hash`）。 |
 
 ### 网络与 Service 扩展
 
@@ -95,21 +97,21 @@ spec:
 | --- | --- | --- |
 | `spec.serviceType` | `LoadBalancer` | `LoadBalancer` / `NodePort` / `ClusterIP`。 |
 | `spec.nodePort` | 自动分配 | 指定 NodePort（30000–32767）；**CEL 校验**：`ClusterIP` 时禁止设置。 |
-| `spec.externalTrafficPolicy` | `Local`（LB/NodePort） | `Local` / `Cluster`；**CEL 校验**：`ClusterIP` 时禁止设置。 |
+| `spec.externalTrafficPolicy` | `Local`（LB/NodePort） | `Local` / `Cluster`；**CEL 校验**：`ClusterIP` 时禁止设置。使用 CIDR ACL 或 `failToBan` 时需保持 `Local`（或配合 `proxyProtocol`）以保留真实客户端 IP。 |
 | `spec.loadBalancerSourceRanges` | 空 | 限制客户端 CIDR（≤64）；**CEL 校验**：仅 `LoadBalancer` 允许。 |
 | `spec.loadBalancerClass` | 空 | 指定负载均衡器实现类（1–253）；**CEL 校验**：仅 `LoadBalancer` 允许。 |
-| `spec.loadBalancerIP` | 空 | 静态 LB IP（≤64）；**CEL 校验**：仅 `LoadBalancer` 允许。 |
+| `spec.loadBalancerIP` | 空 | 静态 LB IP（≤64）；**CEL 校验**：须为合法 IPv4/IPv6（`isIP(self)`）且仅 `LoadBalancer` 允许。 |
 | `spec.ipFamilyPolicy` | 空 | `SingleStack` / `PreferDualStack` / `RequireDualStack`。 |
 | `spec.ipFamilies` | 空 | IP 协议栈列表（≤2，取值 `IPv4`/`IPv6`，不可重复）；**CEL 校验**：配置双栈（2 项）时 `ipFamilyPolicy` 必须为非 `SingleStack`。 |
 | `spec.serviceAnnotations` | 空 | 附加到网关 Service 的托管注解（如云厂商 LB 参数），不影响外部控制器写入的注解。 |
-| `spec.externalHost` | 空 | 客户端实际使用的公网 `host` 或 `host:port`（优先写入 `status.addresses` 并生成路由 `status.endpoint`）；**CEL 校验**禁止空白、`@`、`/`、`?`、`#`。 |
+| `spec.externalHost` | 空 | 客户端实际使用的公网 `host`、IP、`[ipv6]` 或 `host:port`（优先写入 `status.addresses` 并生成路由 `status.endpoint`）；**CEL + 控制器校验**须为合法主机/IP，禁止空白、控制字符、`\`、URI 分隔符（`@`/`/`/`?`/`#`）、Shell 元字符（`;`/`$`/引号）与不匹配方括号。 |
 | `spec.proxyProtocol.enabled` | `false` | 是否启用上游 L4 代理 PROXY protocol 解析（透传客户端真实 IP）。 |
 | `spec.proxyProtocol.allowedAddresses` | 空 | 允许发送 PROXY 头的可信上游 IP/CIDR 列表（≤64）；**CEL 校验**：启用时非空。 |
 | `spec.proxyProtocol.readHeaderTimeout` | sshpiper 默认 `200ms` | 读取 PROXY 头的超时时长（需 `> 0` 且 `<= 30s`）。 |
 | `spec.networkPolicy.enabled` | `false` | 是否创建数据面 `NetworkPolicy`（`sshgw-<gateway>`）。 |
 | `spec.networkPolicy.ingressFrom` | 空（放行全部来源到 SSH 端口） | SSH 监听端口入站来源 `NetworkPolicyPeer` 列表（≤32）。 |
-| `spec.networkPolicy.metricsIngressFrom` | 空（启用 `metrics` 时放行集群内来源） | 指标端口入站来源 `NetworkPolicyPeer` 列表（≤32）。 |
-| `spec.networkPolicy.egressTo` | 空（默认放行允许接入及已规划的后端命名空间） | 自定义后端出站目标 `NetworkPolicyPeer` 列表（≤32）；非空时**替换**默认后端出站规则（DNS TCP/UDP 53 始终保持放行）。 |
+| `spec.networkPolicy.metricsIngressFrom` | 空（默认仅放行网关命名空间） | 指标端口入站来源 `NetworkPolicyPeer` 列表（≤32）；留空时默认仅允许网关自身命名空间（`kubernetes.io/metadata.name: <gateway-namespace>`）抓取，绝不对全网开放。 |
+| `spec.networkPolicy.egressTo` | 空（默认仅放行已规划的后端命名空间） | 自定义后端出站目标 `NetworkPolicyPeer` 列表（≤32）；非空时**替换**默认后端出站规则（默认规则仅限定已规划的后端命名空间、不按 Service 端口过滤，以兼容 Cilium/Calico 等 post-DNAT CNI 下非 22 的 Pod `targetPort`）。出站始终额外放行 DNS（TCP/UDP 端口 `53` 与 `5353`，兼容 CoreDNS 与 NodeLocal DNSCache）。 |
 
 ### 安全、调优、可观测、密钥轮换与会话审计
 
@@ -117,41 +119,41 @@ spec:
 | --- | --- | --- |
 | `spec.logLevel` | `info` | sshpiper 日志级别：`debug` / `info` / `warn` / `error`。 |
 | `spec.loginGraceTime` | sshpiper 默认 `30s` | SSH 登录握手宽限时长（`1s`–`10m`）。 |
-| `spec.bannerText` | 空 | 连接认证前展示的 SSH Banner 文本（≤4096 字节，禁止 NUL 字节）。 |
+| `spec.bannerText` | 空 | 连接认证前展示的 SSH Banner 文本（≤4096 字节，禁止 NUL 字节；`$` 自动转义为 `$$` 防止 kubelet 环境变量展开）。 |
 | `spec.metrics.enabled` | `false` | 是否启用 sshpiper `metrics` 插件并创建内部 `ClusterIP` Service `sshgw-<gateway>-metrics`。 |
-| `spec.metrics.port` | `9000` | 指标监听端口（1–65535）；**CEL 校验**：启用时不得与 `listeners[0].port` 相同。 |
+| `spec.metrics.port` | `9000` | 指标监听端口（1–65535）；**CEL 校验**：启用时不得与 `listeners[0].port`（默认 `2222`）相同。 |
 | `spec.metrics.collectPipeCreateErrors` | `false` | 是否采集 `sshpiper_pipe_create_errors`。 |
 | `spec.metrics.collectUpstreamAuthFailures` | `false` | 是否采集 `sshpiper_upstream_auth_failures`。 |
 | `spec.failToBan.enabled` | `false` | 是否启用 sshpiper `failtoban` 防爆破插件（自动忽略 `127.0.0.1/32`、`::1/128` 与节点 `HOST_IP`）。 |
 | `spec.failToBan.maxFailures` | `5` | 触发封禁的连续失败阈值（1–1000）。 |
-| `spec.failToBan.banDuration` | `60m` | 封禁时长（需 `> 0`）。 |
+| `spec.failToBan.banDuration` | `60m` | 封禁时长（CRD 默认 `60m`，需 `> 0`）。 |
 | `spec.failToBan.logOnly` | `false` | 仅记录告警日志不实际阻断（建议上线前先观察）。 |
 | `spec.failToBan.ignoreIPs` | 空 | 额外白名单 IP/CIDR（≤64）。 |
-| `spec.extraHostKeySecretName` | 空 | 网关命名空间内附加主机密钥 `type: Opaque` Secret 名（≤253，不得为 `sshgw-identity` 或主主机密钥 Secret，需含合法私钥键 `ssh_host_ed25519_key`）。因 OpenSSH/Go `AddHostKey` 每种算法仅保留一把主机密钥，**必须使用与主 ed25519 密钥不同的算法（如 ECDSA 或 RSA）**；传入 ed25519 会被拒绝以防止覆盖主密钥。 |
+| `spec.extraHostKeySecretName` | 空 | 网关命名空间内附加主机密钥 `type: Opaque` Secret 名（≤253，不得为 `sshgw-identity` 或主主机密钥 Secret）。支持标准非 Ed25519 键名 `ssh_host_ecdsa_key` 或 `ssh_host_rsa_key`（同时兼容旧键名 `ssh_host_ed25519_key`）。因 OpenSSH/Go `AddHostKey` 每种算法仅保留一把主机密钥，**必须使用与主 ed25519 密钥不同的算法（ECDSA 或 RSA）**；传入 ed25519 会被拒绝。密钥变化时自动更新 `sshgw.scclabs.dev/hostkey-hash` 触发 Pod 滚动生效。 |
 | `spec.audit.enabled` | `false` | 是否启用会话录屏审计（写入容器 `/var/log/sshpiper/recordings`）。 |
 | `spec.audit.format` | `asciicast` | 录屏格式：`asciicast` 或 `typescript`。 |
 | `spec.audit.usernameAsSubdir` | `true` | 是否按客户端登录用户名创建子目录。 |
 | `spec.audit.persistentVolumeClaimName` | 空 | 持久化录屏的 PVC 名（≤253）；多副本需 `ReadWriteMany` PVC。**CEL 校验**：启用时与 `emptyDir` 必须二选一。 |
 | `spec.audit.emptyDir` | `false` | 使用节点磁盘 `emptyDir` 暂存录屏（适合配合日志采集或测试）。**CEL 校验**：启用时与 `persistentVolumeClaimName` 必须二选一。 |
-| `spec.audit.emptyDirSizeLimit` | `256Mi` | `emptyDir: true` 时的容量上限（`Quantity`）。 |
+| `spec.audit.emptyDirSizeLimit` | `256Mi` | `emptyDir: true` 时的容量上限（`Quantity`，CRD 默认 `256Mi`）。 |
 
 ## SSHRoute
 
-命名空间作用域，简称 `sroute`。
+命名空间作用域，简称 `sroute`。`kubectl get sshroute` 展示 `Endpoint`、`Accepted`、`Age` 列。
 
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
-| `spec.parentRefs` | 是（1–8） | `name` 为网关名；`namespace` 省略时**默认取网关命名空间**；`sectionName` 省略时匹配全部监听器。 |
-| `spec.disabled` | 否（默认 `false`） | 为 `true` 时停用整条路由（`Accepted=False`，`Disabled`），从网关路由表中移除。 |
+| `spec.parentRefs` | 是（1–8） | `name` 为网关名（DNS 子域名，1–253）；`namespace`（DNS 标签 ≤63）省略时**默认取网关命名空间**；`sectionName`（DNS 标签 ≤63）省略时匹配全部监听器。重复的 `parentRefs` 自动去重。 |
+| `spec.disabled` | 否（默认 `false`） | 为 `true` 时停用整条路由（`Accepted=False`，`Disabled`），从网关路由表中移除但保留用户名占用权。 |
 | `spec.expiresAt` | 否 | RFC3339 绝对过期时间（如 `2026-12-31T23:59:59Z`）。到期后自动失效（`Expired=True`、`Accepted=False/Expired`）并释放用户名。 |
-| `spec.rules` | 是（1–16） | 一条启用规则对应 sshpiper 的一条 pipe。 |
-| `spec.rules[].matches` | 是（1–16） | `username` 为客户端登录名，匹配 `^[a-z_][a-z0-9_-]{0,31}$`，在同一网关内全局唯一。 |
+| `spec.rules` | 是（1–16） | 一条启用规则对应一条路由转发条目（单规则预算上限 `64 KiB`）。 |
+| `spec.rules[].matches` | 是（1–16） | `username` 为客户端登录名，匹配 `^[a-z_][a-z0-9_-]{0,31}$`，在同一网关内全局唯一（同一路由跨规则重复亦报 `UsernameConflict`）。 |
 | `spec.rules[].disabled` | 否（默认 `false`） | 停用单条规则；若所有规则均停用则整条路由报 `Disabled`。 |
-| `spec.rules[].authorizedKeys` | 条件必填（≤64） | 内联 OpenSSH 公钥行（OpenAPI 模式校验每条不含 `\n`/`\r`；CEL 校验与 `authorizedKeysFrom` 至少设置一项）。禁止 options、证书、DSA 与 < 2048 位 RSA。 |
-| `spec.rules[].authorizedKeysFrom` | 条件必填（≤16） | 从**同命名空间** `ConfigMap` 或 `type: Opaque` `Secret` 加载公钥（每项通过 `configMapRef` 或 `secretRef` **二选一**指定 `name` 与可选 `key`，默认 `key: authorized_keys`；单键大小上限 `256 KiB`）。支持多行、`#` 注释与空行，同样严格校验公钥；单规则内联与外部去重后上限 `256` 把。建议为外部源对象添加标签 `sshgw.scclabs.dev/authorized-keys: "true"`。 |
-| `spec.rules[].allowedCIDRs` | 否（≤64） | 允许的客户端源地址（编译为 `from="..."`）；为空表示不限制（受 `deniedCIDRs` 约束）。 |
-| `spec.rules[].deniedCIDRs` | 否（≤64） | 拒绝的客户端源地址（编译为取反 `from` 模式，**优先于** `allowedCIDRs`；仅设 deny 时自动追加 `*`）。 |
-| `spec.rules[].backendRefs` | 是（恰好 1 个） | `name`（≤63）为后端 `Service` 名；`namespace`（可选，DNS 标签 ≤63，默认同命名空间；**跨命名空间时需目标命名空间存在匹配的 `SSHReferenceGrant`**）；`port` 默认 `22`；`username` 为网关登录后端的账号（`^[a-z_][a-z0-9_-]{0,31}$`）；`hostKey` 为可选内联 OpenSSH 主机公钥行（≤16384）。 |
+| `spec.rules[].authorizedKeys` | 条件必填（≤64） | 内联 OpenSSH 公钥行（OpenAPI 模式校验每条不含 `\n`/`\r`；CEL 校验与 `authorizedKeysFrom` 至少设置一项）。禁止 options、证书、DSA 与不在 **2048–8192 位**范围内的 RSA。 |
+| `spec.rules[].authorizedKeysFrom` | 条件必填（≤16） | 从**同命名空间** `ConfigMap` 或 `type: Opaque` `Secret` 加载公钥（每项通过 `configMapRef` 或 `secretRef` **二选一**指定 `name` 与可选 `key`，默认 `key: authorized_keys`；单键大小上限 `256 KiB`）。支持多行、`#` 注释与空行，同样严格校验公钥；单规则内联与外部去重后上限 `256` 把。**强烈建议为外部源对象添加标签 `sshgw.scclabs.dev/authorized-keys: "true"`**：带此标签的对象在控制面缓存中完整保留内容（≤256 KiB），确保格式错误的公钥准确报告 `InvalidAuthorizedKeys` 而非被缓存裁剪为 `AuthorizedKeysSourceNotFound`。 |
+| `spec.rules[].allowedCIDRs` | 否（≤64） | 允许的客户端源 IPv4/IPv6 CIDR，由纯公钥 `/sshpiperd/plugins/lua` 路由引擎（`router.lua` + `routes-00..31.dat`）在认证阶段实时 fail-closed 强制执行；为空表示不限制（受 `deniedCIDRs` 约束）。 |
+| `spec.rules[].deniedCIDRs` | 否（≤64） | 拒绝的客户端源 IPv4/IPv6 CIDR，**优先于** `allowedCIDRs`；与 `allowedCIDRs` 均要求网关保留真实客户端 IP（`externalTrafficPolicy: Local` 或 `proxyProtocol`）。 |
+| `spec.rules[].backendRefs` | 是（恰好 1 个） | `name`（≤63）为后端 `Service` 名；`namespace`（可选，DNS 标签 ≤63，默认同命名空间；**跨命名空间时需目标命名空间存在匹配的 `SSHReferenceGrant`**）；`port`（1–65535，CRD 默认 `22`）；`username` 为网关登录后端的账号（≤32，`^[a-z_][a-z0-9_-]{0,31}$`）；`hostKey` 为可选内联 OpenSSH 主机公钥行（≤16384）。 |
 
 客户端以 `username` 登录网关，网关再以 `backendRefs[].username` 登录后端，两个账号可以不同。
 
@@ -162,7 +164,7 @@ spec:
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
 | `spec.from` | 是（1–16） | 来源列表：`group`（必须为 `sshgw.scclabs.dev`）、`kind`（必须为 `SSHRoute`）、`namespace`（允许的来源命名空间，DNS 标签 1–63）。 |
-| `spec.to` | 是（1–16） | 允许访问的目标列表：`group`（可选，必须为 `""`）、`kind`（必须为 `Service`）、`name`（可选，≤63；省略或留空表示允许本命名空间内全部 `Service`）。 |
+| `spec.to` | 是（1–16） | 允许访问的目标列表：`group`（可选，必须为 `""`）、`kind`（必须为 `Service`）、`name`（可选，≤63；省略或留空表示允许本命名空间内全部 `Service`）、`usernames`（可选，≤64，匹配 SSH 用户名正则；省略或留空表示允许全部后端登录账号，建议显式限定以避免授予 `root`）、`ports`（可选，≤16，1–65535；省略或留空表示允许全部端口）。 |
 
 示例：
 
@@ -170,17 +172,21 @@ spec:
 apiVersion: sshgw.scclabs.dev/v1alpha1
 kind: SSHReferenceGrant
 metadata:
-  name: allow-project-demo-routes
+  name: allow-demo-routes
   namespace: shared-backends
 spec:
   from:
     - group: sshgw.scclabs.dev
       kind: SSHRoute
-      namespace: project-demo
+      namespace: demo
   to:
     - group: ""
       kind: Service
-      name: agent
+      name: app
+      usernames:
+        - app
+      ports:
+        - 22
 ```
 
 ## 后端主机公钥（`hostKey` 与 `<service>-hostkey` Secret）
@@ -194,14 +200,16 @@ spec:
 apiVersion: v1
 kind: Secret
 metadata:
-  name: agent-hostkey
+  name: app-hostkey
 type: Opaque
 stringData:
   ssh_host_ed25519_key: |
-    <OpenSSH 主机公钥行，或兼容旧格式的 OpenSSH ed25519 私钥 PEM>
+    <OpenSSH 主机公钥行，或兼容旧格式的任意允许算法 OpenSSH 私钥 PEM（Ed25519/ECDSA/RSA 2048–8192/SK-*）>
 ```
 
 Secret 缺失、键名不是 `ssh_host_ed25519_key` 或密钥格式非法时，路由报 `HostKeyNotFound`（`ResolvedRefs=False`）。
+
+> **多主机密钥算法提示**：`sshpiperd` 基于 Go `x/crypto/ssh` 与后端握手时，默认主机密钥算法优先级为 `ecdsa-sha2-nistp256` 早于 `ssh-ed25519`。若后端 `sshd` 同时暴露 ECDSA 与 Ed25519 主机密钥，而路由仅配置单把 `ssh-ed25519` 公钥，握手会触发 `knownhosts: key mismatch`；请在后端 `sshd_config` 仅配置 `HostKey /etc/ssh/ssh_host_ed25519_key`，或将 `hostKey` 设为后端实际协商出的主机公钥算法。
 
 ## 状态、指纹与条件
 
@@ -209,32 +217,32 @@ Secret 缺失、键名不是 `ssh_host_ed25519_key` 或密钥格式非法时，�
 
 | 字段 | 说明 |
 | --- | --- |
-| `addresses` | `host:port` 列表；`spec.externalHost` 在首位，其后是 `LoadBalancer` 入口地址。网关被拒时清空。 |
+| `addresses` | `host:port` 列表；`spec.externalHost` 在首位，其后是 `LoadBalancer` 入口地址。网关配置非法被拒时清空（`ConfigTooLarge` 时保留当前在服地址）。 |
 | `listeners[].attachedRoutes` | 该监听器上**已接受并生效**的路由数。 |
 | `hostKeyFingerprint` | 网关主密钥 `sshgw-<gateway>-hostkey` 的 `SHA256:...` 指纹。 |
 | `extraHostKeyFingerprint` | 附加主机密钥（`spec.extraHostKeySecretName`）的 `SHA256:...` 指纹。 |
 | `identityPublicKeyFingerprint` | 当前活跃 `sshgw-identity` 公钥的 `SHA256:...` 指纹。 |
 | `nextIdentityPublicKeyFingerprint` | 身份密钥轮换 `prepare` 阶段预生成公钥的 `SHA256:...` 指纹。 |
-| `configShards` | 当前写入的路由表 `ConfigMap` 分片数。 |
+| `configShards` | 当前写入的路由表 `ConfigMap` 分片数（`1, 2, 4, 8, 16, 32`）。 |
 | `configSizeBytes` | 路由表配置总字节数。 |
 | `conditions` | `Accepted`、`Programmed`、`Ready`（`Ready=True` 表示至少 1 个可用副本）。 |
 
-`SSHGateway` 常见异常 reason：`NotGatewayNamespace`（不在网关命名空间）、`Invalid`（配置项非法，如 `selector`、`externalHost`、`loginGraceTime`、`bannerText`、`proxyProtocol`、`failToBan`、`extraHostKeySecretName` 等）、`InvalidCIDR`、`ConfigTooLarge`（超出 32 × 768 KiB 分片上限）。
+`SSHGateway` 常见异常 reason：`NotGatewayNamespace`（不在网关命名空间）、`Invalid`（名称超长或配置项非法，如 `selector`、`externalHost`、`loadBalancerIP`、`loginGraceTime`、`bannerText`、`proxyProtocol`、`failToBan`、`extraHostKeySecretName` 等）、`InvalidCIDR`、`ConfigTooLarge`（总路由表超出 32 × 768 KiB 分片上限；此时网关保持 `Accepted=True` 以及当前在服的 `Ready`/`Addresses`/指纹，仅将 `Programmed` 置为 `False`）。若已有主主机密钥或 `sshgw-identity` 私钥损坏，控制器绝不自动重建，而是置 `Programmed=False` 并发出 Warning 事件。
 
 ### `SSHRoute.status`
 
 | 字段 | 说明 |
 | --- | --- |
-| `endpoint` | 首个可用父网关生成的 SSH URI（仅在 `Accepted=True` 且 `ResolvedRefs=True` 时生成），如 `ssh://alice@ssh.example.com:2222`。 |
-| `parents[]` | 每个父网关一条状态，含 `parentRef`、`controllerName`、`endpoint` 及条件列表（`Accepted`、`ResolvedRefs`，配置 `expiresAt` 时另含 `Expired`）。 |
+| `endpoint` | 首个可用父网关生成的 SSH URI（仅在 `Accepted=True` 且 `ResolvedRefs=True` 时生成；默认 22 端口省略 `:22`），如 `ssh://alice@ssh.example.com:2222`。 |
+| `parents[]` | 每个去重后的父网关一条状态，含 `parentRef`、`controllerName`、`endpoint` 及条件列表（`Accepted`、`ResolvedRefs`，配置 `expiresAt` 时另含 `Expired`）。多规则路由中 `ResolvedRefs` 独立评估所有启用规则。 |
 
-`SSHRoute` 常见 reason：`Accepted`、`NoMatchingParent`、`NotAllowedByListeners`、`Disabled`、`Expired`、`NotExpired`、`InvalidAuthorizedKeys`、`InvalidCIDR`、`UsernameConflict`、`ResolvedRefs`、`RefNotPermitted`、`BackendNotFound`、`HostKeyNotFound`、`AuthorizedKeysSourceNotFound`。
+`SSHRoute` 常见 reason：`Accepted`、`NoMatchingParent`、`ParentNotAccepted`、`NotAllowedByListeners`、`Disabled`、`Expired`、`NotExpired`、`Invalid`、`InvalidAuthorizedKeys`、`InvalidCIDR`、`ConfigTooLarge`（单规则 pipe 超 64 KiB）、`UsernameConflict`、`ResolvedRefs`、`RefNotPermitted`、`BackendNotFound`、`HostKeyNotFound`、`AuthorizedKeysSourceNotFound`。
 
 常用查询：
 
 ```bash
-kubectl -n sshgw-system get sshgateway main -o wide
+kubectl -n sshgw-system get sshgateway main
 kubectl -n sshgw-system get sshgateway main -o jsonpath='{.status.hostKeyFingerprint}{"\n"}'
-kubectl -n project-demo get sshroute agent-login -o jsonpath='{.status.endpoint}{"\n"}'
-kubectl -n project-demo describe sshroute agent-login
+kubectl -n demo get sshroute app-ssh -o jsonpath='{.status.endpoint}{"\n"}'
+kubectl -n demo describe sshroute app-ssh
 ```

@@ -23,24 +23,21 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"golang.org/x/crypto/ssh"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/scclabs/sshgw/internal/naming"
 	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
 
-// Keys of the platform identity Secret. The gateway logs in to backends with
-// the private key; backends accept the public keys listed in authorized-publickeys.
 const (
-	sshPrivateKeyKey = sshgateway.SSHIdentityPrivateKeyKey
-	sshPublicKeyKey  = sshgateway.SSHIdentityPublicKeyKey
-
 	rotateActionPrepare  = "prepare"
 	rotateActionPromote  = "promote"
 	rotateActionFinalize = "finalize"
@@ -55,8 +52,12 @@ const (
 	eventReasonIdentityRotationRejected = "IdentityKeyRotationRejected"
 )
 
-// IdentityResult summarizes the platform identity Secret state and any
-// creation or rotation event produced while reconciling it.
+// identityMu serializes in-process sshgw-identity creation, backfill, and
+// annotation-driven rotation across concurrent SSHGateway reconciles.
+var identityMu sync.Mutex
+
+// IdentityResult summarizes the gateway identity Secret state and any creation
+// or rotation event produced while reconciling it.
 type IdentityResult struct {
 	Secret          *corev1.Secret
 	ActivePublicKey ssh.PublicKey
@@ -66,35 +67,129 @@ type IdentityResult struct {
 	EventWarning    bool
 }
 
-// ensureSSHIdentity returns the platform identity Secret in namespace,
-// generating its key pair once on first use and advancing any explicit
-// annotation-triggered rotation step. Existing identity keys are never
-// auto-regenerated.
-func ensureSSHIdentity(ctx context.Context, c client.Client, namespace string) (*IdentityResult, error) {
+// emitIdentitySecretEvent records any identity creation or rotation event on
+// the sshgw-identity Secret itself rather than on an arbitrary SSHGateway.
+func emitIdentitySecretEvent(recorder events.EventRecorder, idRes *IdentityResult) {
+	if idRes == nil || idRes.Secret == nil || idRes.EventReason == "" {
+		return
+	}
+	if idRes.EventWarning {
+		emitWarningEvent(recorder, idRes.Secret, idRes.EventReason, eventActionReconcile, idRes.EventMessage)
+		return
+	}
+	emitNormalEvent(recorder, idRes.Secret, idRes.EventReason, eventActionReconcile, idRes.EventMessage)
+}
+
+// ensureSSHIdentity returns the gateway identity Secret in namespace,
+// generating its key pair once on first use, backfilling missing public key
+// entries on legacy Secrets without touching private keys, and advancing any
+// explicit annotation-triggered rotation step. Existing identity keys are never
+// auto-regenerated. apiReader may be nil (falling back to c); when provided, it
+// handles non-Opaque pre-existing Secrets and live rotation reads cleanly.
+func ensureSSHIdentity(
+	ctx context.Context,
+	c client.Client,
+	apiReader client.Reader,
+	namespace string,
+) (*IdentityResult, error) {
+	identityMu.Lock()
+	defer identityMu.Unlock()
+
 	key := types.NamespacedName{Namespace: namespace, Name: naming.SSHIdentitySecretName}
-	existing := &corev1.Secret{}
-	err := c.Get(ctx, key, existing)
+	existing, found, err := fetchIdentitySecret(ctx, c, apiReader, key)
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return createSSHIdentity(ctx, c, namespace)
-		}
 		return nil, err
 	}
-
-	action := strings.TrimSpace(existing.Annotations[naming.AnnotationRotateIdentity])
-	if action != "" {
-		return reconcileIdentityRotation(ctx, c, existing, action)
+	if !found {
+		return createSSHIdentity(ctx, c, apiReader, namespace)
 	}
 
-	active, next := identityPublicKeys(existing)
+	if action := strings.TrimSpace(existing.Annotations[naming.AnnotationRotateIdentity]); action != "" {
+		existing, err = getLiveIdentitySecret(ctx, apiReader, key, existing)
+		if err != nil {
+			return nil, err
+		}
+		if action = strings.TrimSpace(existing.Annotations[naming.AnnotationRotateIdentity]); action != "" {
+			return reconcileIdentityRotation(ctx, c, existing, action)
+		}
+	}
+
+	active, err := activeIdentityPublicKey(existing)
+	if err != nil {
+		return nil, invalidActiveIdentityKeyErr(err)
+	}
+	if needsIdentityBackfill(existing) {
+		existing, err = getLiveIdentitySecret(ctx, apiReader, key, existing)
+		if err != nil {
+			return nil, err
+		}
+		active, err = activeIdentityPublicKey(existing)
+		if err != nil {
+			return nil, invalidActiveIdentityKeyErr(err)
+		}
+		if needsIdentityBackfill(existing) {
+			existing, err = backfillIdentityPublicKeys(ctx, c, existing, active)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	return &IdentityResult{
 		Secret:          existing,
 		ActivePublicKey: active,
-		NextPublicKey:   next,
+		NextPublicKey:   nextIdentityPublicKey(existing),
 	}, nil
 }
 
-func createSSHIdentity(ctx context.Context, c client.Client, namespace string) (*IdentityResult, error) {
+func fetchIdentitySecret(
+	ctx context.Context,
+	c client.Client,
+	apiReader client.Reader,
+	key types.NamespacedName,
+) (*corev1.Secret, bool, error) {
+	existing := &corev1.Secret{}
+	err := c.Get(ctx, key, existing)
+	if err == nil {
+		return existing, true, nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return nil, false, err
+	}
+	if apiReader == nil {
+		return nil, false, nil
+	}
+	if liveErr := apiReader.Get(ctx, key, existing); liveErr != nil {
+		if apierrors.IsNotFound(liveErr) {
+			return nil, false, nil
+		}
+		return nil, false, liveErr
+	}
+	return existing, true, nil
+}
+
+func getLiveIdentitySecret(
+	ctx context.Context,
+	apiReader client.Reader,
+	key types.NamespacedName,
+	fallback *corev1.Secret,
+) (*corev1.Secret, error) {
+	if apiReader == nil {
+		return fallback, nil
+	}
+	live := &corev1.Secret{}
+	if err := apiReader.Get(ctx, key, live); err != nil {
+		return nil, err
+	}
+	return live, nil
+}
+
+func createSSHIdentity(
+	ctx context.Context,
+	c client.Client,
+	apiReader client.Reader,
+	namespace string,
+) (*IdentityResult, error) {
 	priv, pubLine, err := sshgateway.GenerateEd25519()
 	if err != nil {
 		return nil, err
@@ -115,24 +210,31 @@ func createSSHIdentity(ctx context.Context, c client.Client, namespace string) (
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: map[string][]byte{
-			sshPrivateKeyKey:                        priv,
-			sshPublicKeyKey:                         pubBytes,
+			sshgateway.SSHIdentityPrivateKeyKey:     priv,
+			sshgateway.SSHIdentityPublicKeyKey:      pubBytes,
 			sshgateway.SSHIdentityAuthorizedKeysKey: slices.Clone(pubBytes),
 		},
 	}
 	if err := c.Create(ctx, s); err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			// Another reconcile created it first: its keys are the ones in use.
+			reader := client.Reader(c)
+			if apiReader != nil {
+				reader = apiReader
+			}
 			existing := &corev1.Secret{}
 			key := types.NamespacedName{Namespace: namespace, Name: naming.SSHIdentitySecretName}
-			if getErr := c.Get(ctx, key, existing); getErr != nil {
+			if getErr := reader.Get(ctx, key, existing); getErr != nil {
 				return nil, getErr
 			}
-			active, next := identityPublicKeys(existing)
+			active, activeErr := activeIdentityPublicKey(existing)
+			if activeErr != nil {
+				return nil, invalidActiveIdentityKeyErr(activeErr)
+			}
 			return &IdentityResult{
 				Secret:          existing,
 				ActivePublicKey: active,
-				NextPublicKey:   next,
+				NextPublicKey:   nextIdentityPublicKey(existing),
 			}, nil
 		}
 		return nil, err
@@ -141,8 +243,49 @@ func createSSHIdentity(ctx context.Context, c client.Client, namespace string) (
 		Secret:          s,
 		ActivePublicKey: pub,
 		EventReason:     eventReasonIdentityCreated,
-		EventMessage:    fmt.Sprintf("Created platform SSH identity Secret %q", naming.SSHIdentitySecretName),
+		EventMessage:    fmt.Sprintf("Created gateway SSH identity Secret %q", naming.SSHIdentitySecretName),
 	}, nil
+}
+
+func needsIdentityBackfill(sec *corev1.Secret) bool {
+	return len(sec.Data[sshgateway.SSHIdentityPublicKeyKey]) == 0 ||
+		len(sec.Data[sshgateway.SSHIdentityAuthorizedKeysKey]) == 0
+}
+
+func backfillIdentityPublicKeys(
+	ctx context.Context,
+	c client.Client,
+	existing *corev1.Secret,
+	active ssh.PublicKey,
+) (*corev1.Secret, error) {
+	updated := existing.DeepCopy()
+	if updated.Data == nil {
+		updated.Data = map[string][]byte{}
+	}
+	curPubLine := sshgateway.AuthorizedKeyLine(active)
+	if len(updated.Data[sshgateway.SSHIdentityPublicKeyKey]) == 0 {
+		updated.Data[sshgateway.SSHIdentityPublicKeyKey] = []byte(curPubLine + "\n")
+	}
+	if len(updated.Data[sshgateway.SSHIdentityAuthorizedKeysKey]) == 0 {
+		var nextLine, prevLine string
+		if nextPub := nextIdentityPublicKey(updated); nextPub != nil {
+			nextLine = sshgateway.AuthorizedKeyLine(nextPub)
+		}
+		if prevPub := prevIdentityPublicKey(updated); prevPub != nil {
+			prevLine = sshgateway.AuthorizedKeyLine(prevPub)
+		}
+		updated.Data[sshgateway.SSHIdentityAuthorizedKeysKey] = []byte(joinAuthorizedKeys(curPubLine, nextLine, prevLine))
+	}
+	if err := patchIdentitySecret(ctx, c, existing, updated); err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+func hasPreviousRotation(sec *corev1.Secret) bool {
+	return sec.Annotations[naming.AnnotationIdentityRotationPhase] == rotationPhasePromoted ||
+		len(sec.Data[sshgateway.SSHIdentityPrevPrivateKeyKey]) > 0 ||
+		len(sec.Data[sshgateway.SSHIdentityPrevPublicKeyKey]) > 0
 }
 
 func reconcileIdentityRotation(
@@ -164,9 +307,7 @@ func reconcileIdentityRotation(
 }
 
 func prepareIdentityRotation(ctx context.Context, c client.Client, existing *corev1.Secret) (*IdentityResult, error) {
-	if existing.Annotations[naming.AnnotationIdentityRotationPhase] == rotationPhasePromoted ||
-		len(existing.Data[sshgateway.SSHIdentityPrevPrivateKeyKey]) > 0 ||
-		len(existing.Data[sshgateway.SSHIdentityPrevPublicKeyKey]) > 0 {
+	if hasPreviousRotation(existing) {
 		return rejectIdentityRotation(ctx, c, existing,
 			"Cannot prepare identity rotation: previous rotation must be finalized first")
 	}
@@ -180,8 +321,8 @@ func prepareIdentityRotation(ctx context.Context, c client.Client, existing *cor
 			fmt.Sprintf("Cannot prepare identity rotation: active key is invalid (%v)", err))
 	}
 	curPubLine := sshgateway.AuthorizedKeyLine(curPub)
-	if len(updated.Data[sshPublicKeyKey]) == 0 {
-		updated.Data[sshPublicKeyKey] = []byte(curPubLine + "\n")
+	if len(updated.Data[sshgateway.SSHIdentityPublicKeyKey]) == 0 {
+		updated.Data[sshgateway.SSHIdentityPublicKeyKey] = []byte(curPubLine + "\n")
 	}
 
 	var (
@@ -219,7 +360,7 @@ func prepareIdentityRotation(ctx context.Context, c client.Client, existing *cor
 	updated.Annotations[naming.AnnotationIdentityRotationPhase] = rotationPhasePrepared
 	delete(updated.Annotations, naming.AnnotationRotateIdentity)
 
-	if err := c.Update(ctx, updated); err != nil {
+	if err := patchIdentitySecret(ctx, c, existing, updated); err != nil {
 		return nil, err
 	}
 	return &IdentityResult{
@@ -232,6 +373,14 @@ func prepareIdentityRotation(ctx context.Context, c client.Client, existing *cor
 }
 
 func promoteIdentityRotation(ctx context.Context, c client.Client, existing *corev1.Secret) (*IdentityResult, error) {
+	if hasPreviousRotation(existing) {
+		return rejectIdentityRotation(ctx, c, existing,
+			"Cannot promote identity rotation: previous rotation must be finalized first")
+	}
+	if existing.Annotations[naming.AnnotationIdentityRotationPhase] != rotationPhasePrepared {
+		return rejectIdentityRotation(ctx, c, existing,
+			"Cannot promote identity rotation: rotation must be prepared first")
+	}
 	updated := existing.DeepCopy()
 	if updated.Data == nil {
 		updated.Data = map[string][]byte{}
@@ -261,7 +410,7 @@ func promoteIdentityRotation(ctx context.Context, c client.Client, existing *cor
 	if curPub, curErr := activeIdentityPublicKey(updated); curErr == nil {
 		curPubLine = sshgateway.AuthorizedKeyLine(curPub)
 	}
-	if curPriv := updated.Data[sshPrivateKeyKey]; len(curPriv) > 0 {
+	if curPriv := updated.Data[sshgateway.SSHIdentityPrivateKeyKey]; len(curPriv) > 0 {
 		updated.Data[sshgateway.SSHIdentityPrevPrivateKeyKey] = slices.Clone(curPriv)
 	}
 	if curPubLine != "" {
@@ -269,8 +418,8 @@ func promoteIdentityRotation(ctx context.Context, c client.Client, existing *cor
 	}
 
 	nextPubLine := sshgateway.AuthorizedKeyLine(nextPub)
-	updated.Data[sshPrivateKeyKey] = slices.Clone(nextPriv)
-	updated.Data[sshPublicKeyKey] = []byte(nextPubLine + "\n")
+	updated.Data[sshgateway.SSHIdentityPrivateKeyKey] = slices.Clone(nextPriv)
+	updated.Data[sshgateway.SSHIdentityPublicKeyKey] = []byte(nextPubLine + "\n")
 	delete(updated.Data, sshgateway.SSHIdentityNextPrivateKeyKey)
 	delete(updated.Data, sshgateway.SSHIdentityNextPublicKeyKey)
 	updated.Data[sshgateway.SSHIdentityAuthorizedKeysKey] = []byte(joinAuthorizedKeys(nextPubLine, curPubLine))
@@ -281,7 +430,7 @@ func promoteIdentityRotation(ctx context.Context, c client.Client, existing *cor
 	updated.Annotations[naming.AnnotationIdentityRotationPhase] = rotationPhasePromoted
 	delete(updated.Annotations, naming.AnnotationRotateIdentity)
 
-	if err := c.Update(ctx, updated); err != nil {
+	if err := patchIdentitySecret(ctx, c, existing, updated); err != nil {
 		return nil, err
 	}
 	return &IdentityResult{
@@ -307,6 +456,7 @@ func finalizeIdentityRotation(ctx context.Context, c client.Client, existing *co
 	delete(updated.Data, sshgateway.SSHIdentityPrevPublicKeyKey)
 	delete(updated.Data, sshgateway.SSHIdentityNextPrivateKeyKey)
 	delete(updated.Data, sshgateway.SSHIdentityNextPublicKeyKey)
+	updated.Data[sshgateway.SSHIdentityPublicKeyKey] = []byte(curPubLine + "\n")
 	updated.Data[sshgateway.SSHIdentityAuthorizedKeysKey] = []byte(curPubLine + "\n")
 
 	delete(updated.Annotations, naming.AnnotationIdentityRotationPhase)
@@ -315,7 +465,7 @@ func finalizeIdentityRotation(ctx context.Context, c client.Client, existing *co
 		updated.Annotations = nil
 	}
 
-	if err := c.Update(ctx, updated); err != nil {
+	if err := patchIdentitySecret(ctx, c, existing, updated); err != nil {
 		return nil, err
 	}
 	return &IdentityResult{
@@ -337,49 +487,69 @@ func rejectIdentityRotation(
 	if len(updated.Annotations) == 0 {
 		updated.Annotations = nil
 	}
-	if err := c.Update(ctx, updated); err != nil {
+	if err := patchIdentitySecret(ctx, c, existing, updated); err != nil {
 		return nil, err
 	}
-	active, next := identityPublicKeys(updated)
-	return &IdentityResult{
+	active, activeErr := activeIdentityPublicKey(updated)
+	res := &IdentityResult{
 		Secret:          updated,
 		ActivePublicKey: active,
-		NextPublicKey:   next,
+		NextPublicKey:   nextIdentityPublicKey(updated),
 		EventReason:     eventReasonIdentityRotationRejected,
 		EventMessage:    message,
 		EventWarning:    true,
-	}, nil
+	}
+	if activeErr != nil {
+		return res, invalidActiveIdentityKeyErr(activeErr)
+	}
+	return res, nil
 }
 
-func identityPublicKeys(sec *corev1.Secret) (ssh.PublicKey, ssh.PublicKey) {
-	active, _ := activeIdentityPublicKey(sec)
-	return active, nextIdentityPublicKey(sec)
+func patchIdentitySecret(ctx context.Context, c client.Client, existing, updated *corev1.Secret) error {
+	return c.Patch(ctx, updated, client.MergeFromWithOptions(existing, client.MergeFromWithOptimisticLock{}))
+}
+
+func invalidActiveIdentityKeyErr(err error) error {
+	return fmt.Errorf("identity Secret %q has invalid active key: %w", naming.SSHIdentitySecretName, err)
 }
 
 func activeIdentityPublicKey(sec *corev1.Secret) (ssh.PublicKey, error) {
 	if sec == nil {
 		return nil, errors.New("identity Secret is nil")
 	}
-	if len(sec.Data[sshPrivateKeyKey]) > 0 {
-		return sshgateway.PublicKeyOf(sec.Data[sshPrivateKeyKey])
+	if len(sec.Data[sshgateway.SSHIdentityPrivateKeyKey]) == 0 {
+		return nil, fmt.Errorf("identity Secret is missing %q", sshgateway.SSHIdentityPrivateKeyKey)
 	}
-	if len(sec.Data[sshPublicKeyKey]) > 0 {
-		return sshgateway.ParsePublicKey(string(sec.Data[sshPublicKeyKey]))
-	}
-	return nil, errors.New("identity Secret has no active key")
+	return sshgateway.PublicKeyOf(sec.Data[sshgateway.SSHIdentityPrivateKeyKey])
 }
 
 func nextIdentityPublicKey(sec *corev1.Secret) ssh.PublicKey {
+	return secondaryIdentityPublicKey(
+		sec,
+		sshgateway.SSHIdentityNextPublicKeyKey,
+		sshgateway.SSHIdentityNextPrivateKeyKey,
+	)
+}
+
+func prevIdentityPublicKey(sec *corev1.Secret) ssh.PublicKey {
+	return secondaryIdentityPublicKey(
+		sec,
+		sshgateway.SSHIdentityPrevPublicKeyKey,
+		sshgateway.SSHIdentityPrevPrivateKeyKey,
+	)
+}
+
+func secondaryIdentityPublicKey(sec *corev1.Secret, pubKey, privKey string) ssh.PublicKey {
 	if sec == nil {
 		return nil
 	}
-	if len(sec.Data[sshgateway.SSHIdentityNextPublicKeyKey]) > 0 {
-		if pub, err := sshgateway.ParsePublicKey(string(sec.Data[sshgateway.SSHIdentityNextPublicKeyKey])); err == nil {
+	if len(sec.Data[pubKey]) > 0 {
+		if pub, err := sshgateway.ParsePublicKey(string(sec.Data[pubKey])); err == nil {
 			return pub
 		}
 	}
-	if len(sec.Data[sshgateway.SSHIdentityNextPrivateKeyKey]) > 0 {
-		if pub, err := sshgateway.PublicKeyOf(sec.Data[sshgateway.SSHIdentityNextPrivateKeyKey]); err == nil {
+	if len(sec.Data[privKey]) > 0 {
+		if pub, err := sshgateway.PublicKeyOf(sec.Data[privKey]); err == nil {
 			return pub
 		}
 	}

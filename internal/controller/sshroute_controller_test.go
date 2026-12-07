@@ -17,7 +17,10 @@ limitations under the License.
 package controller
 
 import (
-	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -29,7 +32,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/yaml"
 
 	v1 "github.com/scclabs/sshgw/api/v1alpha1"
 	"github.com/scclabs/sshgw/internal/naming"
@@ -140,19 +142,20 @@ var _ = Describe("SSH route controller", Ordered, func() {
 		Eventually(routeReason("agent-login", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonAccepted))
 		Eventually(routeReason("agent-login", v1.SSHConditionResolvedRefs), timeout, interval).Should(Equal(v1.SSHReasonResolvedRefs))
 
-		var pipes []sshgateway.ConfigPipe
-		Eventually(func() []sshgateway.ConfigPipe {
-			config, err := gatewayConfig()
+		var matched []sshgateway.LuaRouteEntry
+		Eventually(func() []sshgateway.LuaRouteEntry {
+			entries, err := gatewayLuaRoutes()
 			if err != nil {
 				return nil
 			}
-			pipes = pipesAdmitting(config, "route-alice")
-			return pipes
+			matched = luaRoutesAdmitting(entries, "route-alice")
+			return matched
 		}, timeout, interval).Should(HaveLen(1))
-		Expect(pipes[0].To.Host).To(Equal("route-agent.project-ssh.svc:22"))
-		Expect(pipes[0].To.Username).To(Equal(testBackendUser))
-		Expect(pipes[0].From).To(HaveLen(1))
-		Expect(pipes[0].From[0].AuthorizedKeysData).To(Equal(base64.StdEncoding.EncodeToString([]byte(keys + "\n"))))
+		Expect(matched[0].Backend).To(Equal("route-agent.project-ssh.svc:22"))
+		Expect(matched[0].BackendUser).To(Equal(testBackendUser))
+		Expect(matched[0].Usernames).To(Equal([]string{"route-alice"}))
+		Expect(matched[0].WireKeysHex).To(Equal([]string{wireKeyHexOf(keys)}))
+		Expect(matched[0].KnownHostsLine).To(HavePrefix("route-agent.project-ssh.svc "))
 	})
 
 	It("rejects a route whose authorized key carries options", func() {
@@ -162,11 +165,11 @@ var _ = Describe("SSH route controller", Ordered, func() {
 		Eventually(routeReason("bad-key", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonInvalidAuthorizedKeys))
 		// An unreadable configuration counts as served, so the spec cannot pass on it.
 		Consistently(func() bool {
-			config, err := gatewayConfig()
+			entries, err := gatewayLuaRoutes()
 			if err != nil {
 				return true
 			}
-			return len(pipesAdmitting(config, "bad-key-user")) > 0
+			return len(luaRoutesAdmitting(entries, "bad-key-user")) > 0
 		}, 2*time.Second, interval).Should(BeFalse())
 	})
 
@@ -208,7 +211,7 @@ var _ = Describe("SSH route controller", Ordered, func() {
 		})
 	})
 
-	It("renders source CIDR options into sshpiper authorized_keys", func() {
+	It("renders source CIDR ACL rules into the Lua router ConfigMap", func() {
 		route := newSSHRoute("cidr-route", "cidr-alice", backend, keys)
 		route.Spec.Rules[0].AllowedCIDRs = []string{"10.0.0.5/8"}
 		route.Spec.Rules[0].DeniedCIDRs = []string{"10.1.0.9/16"}
@@ -219,19 +222,24 @@ var _ = Describe("SSH route controller", Ordered, func() {
 
 		Eventually(routeReason("cidr-route", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonAccepted))
 
-		var pipes []sshgateway.ConfigPipe
-		Eventually(func() []sshgateway.ConfigPipe {
-			config, err := gatewayConfig()
-			if err != nil {
-				return nil
-			}
-			pipes = pipesAdmitting(config, "cidr-alice")
-			return pipes
-		}, timeout, interval).Should(HaveLen(1))
+		gwCMKey := client.ObjectKey{Namespace: configNamespace, Name: naming.SSHGatewayName(sshGatewayName)}
+		Eventually(func(g Gomega) {
+			entries, err := gatewayLuaRoutes()
+			g.Expect(err).NotTo(HaveOccurred())
+			matched := luaRoutesAdmitting(entries, "cidr-alice")
+			g.Expect(matched).To(HaveLen(1))
+			g.Expect(matched[0].WireKeysHex).To(Equal([]string{wireKeyHexOf(keys)}))
+			g.Expect(matched[0].AllowedCIDRs).To(Equal([]string{testCIDR10}))
+			g.Expect(matched[0].DeniedCIDRs).To(Equal([]string{"10.1.0.0/16"}))
 
-		raw, err := base64.StdEncoding.DecodeString(pipes[0].From[0].AuthorizedKeysData)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(string(raw)).To(Equal(`from="!10.1.0.0/16,10.0.0.0/8" ` + keys + "\n"))
+			cm := &corev1.ConfigMap{}
+			g.Expect(k8sClient.Get(ctx, gwCMKey, cm)).To(Succeed())
+			script := cm.Data[sshgateway.RouterScriptFileName]
+			g.Expect(script).To(ContainSubstring("sshpiper_on_new_connection"))
+			g.Expect(script).To(ContainSubstring("sshpiper_on_next_auth_methods"))
+			g.Expect(script).To(ContainSubstring("sshpiper_on_publickey"))
+			g.Expect(script).NotTo(ContainSubstring("sshpiper_on_password"))
+		}, timeout, interval).Should(Succeed())
 	})
 
 	It("rejects a route with an invalid source CIDR", func() {
@@ -244,11 +252,11 @@ var _ = Describe("SSH route controller", Ordered, func() {
 
 		Eventually(routeReason("bad-cidr", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonInvalidCIDR))
 		Consistently(func() bool {
-			config, err := gatewayConfig()
+			entries, err := gatewayLuaRoutes()
 			if err != nil {
 				return true
 			}
-			return len(pipesAdmitting(config, "bad-cidr-user")) > 0
+			return len(luaRoutesAdmitting(entries, "bad-cidr-user")) > 0
 		}, 2*time.Second, interval).Should(BeFalse())
 	})
 
@@ -372,29 +380,80 @@ var _ = Describe("SSH route controller", Ordered, func() {
 	})
 })
 
-// gatewayConfig reads the sshpiper configuration of the platform gateway from
-// its ConfigMap.
-func gatewayConfig() (sshgateway.Config, error) {
-	cm := &corev1.ConfigMap{}
-	if err := k8sClient.Get(ctx, client.ObjectKey{
-		Namespace: configNamespace, Name: naming.SSHGatewayName(sshGatewayName),
-	}, cm); err != nil {
-		return sshgateway.Config{}, err
-	}
-	config := sshgateway.Config{}
-	err := yaml.Unmarshal([]byte(cm.Data[sshgateway.ConfigKey]), &config)
-	return config, err
+func wireKeyHexOf(pubLine string) string {
+	pub, err := sshgateway.ParsePublicKey(pubLine)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	return hex.EncodeToString(pub.Marshal())
 }
 
-// pipesAdmitting returns the pipes of config that admit username.
-func pipesAdmitting(config sshgateway.Config, username string) []sshgateway.ConfigPipe {
-	var out []sshgateway.ConfigPipe
-	for _, pipe := range config.Pipes {
-		for _, from := range pipe.From {
-			if from.Username == username {
-				out = append(out, pipe)
-				break
+func splitCSVNonEmpty(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, ",")
+}
+
+// parseLuaRouteShard parses a compact routes-NN.dat shard payload into entries.
+func parseLuaRouteShard(raw string) ([]sshgateway.LuaRouteEntry, error) {
+	lines := strings.Split(raw, "\n")
+	if len(lines) == 0 || len(strings.TrimSpace(lines[0])) != 64 {
+		return nil, fmt.Errorf("missing or malformed 64-hex shard revision header")
+	}
+	keysets := make(map[string][]string)
+	hostKeys := make(map[string]string)
+	var entries []sshgateway.LuaRouteEntry
+	for _, line := range lines[1:] {
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		switch parts[0] {
+		case "G":
+			if len(parts) < 4 {
+				return nil, fmt.Errorf("malformed G record: %q", line)
 			}
+		case "K":
+			if len(parts) < 3 {
+				return nil, fmt.Errorf("malformed K record: %q", line)
+			}
+			keysets[parts[1]] = splitCSVNonEmpty(parts[2])
+		case "H":
+			if len(parts) < 3 {
+				return nil, fmt.Errorf("malformed H record: %q", line)
+			}
+			hostKeys[parts[1]] = parts[2]
+		case "R":
+			if len(parts) < 8 {
+				return nil, fmt.Errorf("malformed R record: %q", line)
+			}
+			entries = append(entries, sshgateway.LuaRouteEntry{
+				Usernames:      splitCSVNonEmpty(parts[1]),
+				Backend:        parts[2],
+				BackendUser:    parts[3],
+				WireKeysHex:    slices.Clone(keysets[parts[4]]),
+				KnownHostsLine: hostKeys[parts[5]],
+				AllowedCIDRs:   splitCSVNonEmpty(parts[6]),
+				DeniedCIDRs:    splitCSVNonEmpty(parts[7]),
+			})
+		default:
+			return nil, fmt.Errorf("unexpected shard record type %q", parts[0])
+		}
+	}
+	return entries, nil
+}
+
+// gatewayLuaRoutes reads all Lua route entries of the platform gateway across shards.
+func gatewayLuaRoutes() ([]sshgateway.LuaRouteEntry, error) {
+	entries, _, err := readAllGatewayLuaRoutes(sshGatewayName)
+	return entries, err
+}
+
+// luaRoutesAdmitting returns the Lua route entries that admit username.
+func luaRoutesAdmitting(entries []sshgateway.LuaRouteEntry, username string) []sshgateway.LuaRouteEntry {
+	var out []sshgateway.LuaRouteEntry
+	for _, entry := range entries {
+		if slices.Contains(entry.Usernames, username) {
+			out = append(out, entry)
 		}
 	}
 	return out

@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"fmt"
+
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -57,6 +59,39 @@ func emitConditionTransitionEvents(recorder events.EventRecorder, obj runtime.Ob
 			emitWarningEvent(recorder, obj, c.Reason, c.Type, c.Message)
 		} else {
 			emitNormalEvent(recorder, obj, c.Reason, c.Type, c.Message)
+		}
+	}
+}
+
+// emitRouteConditionTransitionEvents emits events for SSHRoute parent condition
+// transitions while suppressing initial happy-path Normal events to prevent API
+// Event storms at scale. Warning events are always emitted on rejections,
+// conflicts, or expiry, and Normal recovery events are emitted only when a
+// condition recovers from a previously degraded/warning state.
+func emitRouteConditionTransitionEvents(
+	recorder events.EventRecorder,
+	route *v1.SSHRoute,
+	parentName string,
+	prev, curr []metav1.Condition,
+) {
+	if recorder == nil || route == nil {
+		return
+	}
+	for _, c := range curr {
+		old := meta.FindStatusCondition(prev, c.Type)
+		if old != nil && old.Status == c.Status && old.Reason == c.Reason {
+			continue
+		}
+		msg := c.Message
+		if parentName != "" {
+			msg = fmt.Sprintf("gateway %s: %s", parentName, c.Message)
+		}
+		if isWarningCondition(c) {
+			emitWarningEvent(recorder, route, c.Reason, c.Type, msg)
+			continue
+		}
+		if old != nil && isWarningCondition(*old) {
+			emitNormalEvent(recorder, route, c.Reason, c.Type, msg)
 		}
 	}
 }

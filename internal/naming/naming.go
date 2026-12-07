@@ -1,7 +1,6 @@
-// Package naming holds the names, label keys and annotations of the sshgateway
-// operator. The integrating platform creates the backend Services and their
-// host key Secrets; this operator serves the gateway in front of them. Changing
-// a value here changes the contract with the platform.
+// Package naming holds the resource names, label keys, and annotations managed
+// by the sshgw operator. Changing a value here changes the resource contract
+// with external callers and existing cluster workloads.
 package naming
 
 import "strconv"
@@ -28,6 +27,15 @@ const (
 	// AnnotationManagedServiceAnnotations records the sorted comma-separated keys
 	// of user-configured serviceAnnotations managed by the operator on a gateway Service.
 	AnnotationManagedServiceAnnotations = "sshgw.scclabs.dev/service-annotations"
+	// AnnotationSpecHash records a deterministic hash of the desired spec on
+	// operator-managed gateway resources to skip redundant applies.
+	AnnotationSpecHash = "sshgw.scclabs.dev/spec-hash"
+	// AnnotationHostKeyHash records a hash of the mounted gateway host keys on
+	// the sshpiper Pod template so rotated host keys trigger a rollout.
+	AnnotationHostKeyHash = "sshgw.scclabs.dev/hostkey-hash"
+	// AnnotationConfigHash records a hash of rendered gateway routing config on
+	// sharded ConfigMaps for fast drift comparison.
+	AnnotationConfigHash = "sshgw.scclabs.dev/config-hash"
 	// AnnotationRotateIdentity triggers a controlled identity key rotation step
 	// ("prepare", "promote", or "finalize") on the sshgw-identity Secret.
 	AnnotationRotateIdentity = "sshgw.scclabs.dev/rotate-identity"
@@ -61,13 +69,4 @@ func SSHGatewayConfigShardName(gateway string, index int) string {
 		return SSHGatewayName(gateway)
 	}
 	return SSHGatewayName(gateway) + "-shard-" + strconv.Itoa(index)
-}
-
-// SSHGatewayConfigShardFileName returns the YAML file name for shard index in
-// an SSHGateway's sshpiper configuration directory.
-func SSHGatewayConfigShardFileName(index int) string {
-	if index <= 0 {
-		return "sshpiperd.yaml"
-	}
-	return "sshpiperd-shard-" + strconv.Itoa(index) + ".yaml"
 }

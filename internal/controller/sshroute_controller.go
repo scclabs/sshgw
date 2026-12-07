@@ -40,7 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	v1alpha1 "github.com/scclabs/sshgw/api/v1alpha1"
+	v1 "github.com/scclabs/sshgw/api/v1alpha1"
 	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
 
@@ -54,6 +54,9 @@ type SSHRouteReconciler struct {
 	Scheme *runtime.Scheme
 	// GatewayNamespace is where SSHGateways are served.
 	GatewayNamespace string
+	// WatchNamespace, when non-empty, enables single-namespace mode and disables
+	// cluster-scoped SSHGatewayClass and Namespace watches.
+	WatchNamespace string
 	// MaxConcurrentReconciles bounds parallel SSHRoute reconciles.
 	MaxConcurrentReconciles int
 	// Recorder emits Kubernetes Events on condition transitions.
@@ -78,7 +81,7 @@ func (r *SSHRouteReconciler) now() time.Time {
 // Reconcile writes the status of the route on each parent gateway of this
 // controller. Statuses of other controllers are kept.
 func (r *SSHRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	orig := &v1alpha1.SSHRoute{}
+	orig := &v1.SSHRoute{}
 	if err := r.Get(ctx, req.NamespacedName, orig); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -100,39 +103,41 @@ func (r *SSHRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	prevParents := ourParentStatuses(orig.Status.Parents)
-	plans := map[types.NamespacedName]sshgateway.Plan{}
-	ours := make([]v1alpha1.RouteParentStatus, 0, len(route.Spec.ParentRefs))
-	for _, ref := range route.Spec.ParentRefs {
-		v, err := resolveParent(ctx, r.Client, r.GatewayNamespace, route, ref)
+	refs := dedupeParentRefs(route.Spec.ParentRefs, r.GatewayNamespace)
+	ours := make([]v1.RouteParentStatus, 0, len(refs))
+	for _, ref := range refs {
+		verdict, err := resolveParentScoped(ctx, r.Client, r.GatewayNamespace, r.WatchNamespace, route, ref)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		if !v.managed {
+		if !verdict.managed {
 			continue
 		}
-		ps := v1alpha1.RouteParentStatus{
+		ps := v1.RouteParentStatus{
 			ParentRef:      ref,
-			ControllerName: v1alpha1.SSHGatewayControllerName,
+			ControllerName: v1.SSHGatewayControllerName,
 			Conditions:     findParentConditions(prevParents, ref),
 		}
-		if v.reason != "" {
-			setSSHCondition(&ps.Conditions, route.Generation, v1alpha1.SSHConditionAccepted,
-				metav1.ConditionFalse, v.reason, v.message)
-			meta.RemoveStatusCondition(&ps.Conditions, v1alpha1.SSHConditionResolvedRefs)
+		if verdict.reason != "" {
+			setSSHCondition(&ps.Conditions, route.Generation, v1.SSHConditionAccepted,
+				metav1.ConditionFalse, verdict.reason, verdict.message)
+			meta.RemoveStatusCondition(&ps.Conditions, v1.SSHConditionResolvedRefs)
 			setExpiryCondition(&ps.Conditions, route.Generation, route, now)
 			ours = append(ours, ps)
 			continue
 		}
-		problem, nextExpiry, err := resolveRouteForGateway(ctx, r.Client, r.GatewayNamespace, route, v.gw, now, plans)
+		acceptProblem, refProblem, nextExpiry, err := resolveRouteForGatewayDetailed(
+			ctx, r.Client, r.GatewayNamespace, r.WatchNamespace, route, verdict.gw, now,
+		)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		trackExpiry(nextExpiry)
-		routeConditions(&ps.Conditions, route.Generation, problem)
+		routeConditionsDetailed(&ps.Conditions, route.Generation, acceptProblem, refProblem)
 		setExpiryCondition(&ps.Conditions, route.Generation, route, now)
-		if meta.IsStatusConditionTrue(ps.Conditions, v1alpha1.SSHConditionAccepted) &&
-			meta.IsStatusConditionTrue(ps.Conditions, v1alpha1.SSHConditionResolvedRefs) {
-			ps.Endpoint = formatSSHEndpoint(primaryRouteUsername(route), v.gw.Status.Addresses)
+		if meta.IsStatusConditionTrue(ps.Conditions, v1.SSHConditionAccepted) &&
+			meta.IsStatusConditionTrue(ps.Conditions, v1.SSHConditionResolvedRefs) {
+			ps.Endpoint = formatSSHEndpoint(primaryRouteUsername(route), verdict.gw.Status.Addresses)
 		}
 		ours = append(ours, ps)
 	}
@@ -147,22 +152,59 @@ func (r *SSHRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, err
 	}
 	for _, ps := range ours {
-		emitConditionTransitionEvents(r.Recorder, route, findParentConditions(prevParents, ps.ParentRef), ps.Conditions)
+		emitRouteConditionTransitionEvents(
+			r.Recorder,
+			route,
+			ps.ParentRef.Name,
+			findParentConditions(prevParents, ps.ParentRef),
+			ps.Conditions,
+		)
 	}
 	return res, nil
 }
 
-func ourParentStatuses(parents []v1alpha1.RouteParentStatus) []v1alpha1.RouteParentStatus {
-	var out []v1alpha1.RouteParentStatus
+type parentRefKey struct {
+	gateway     types.NamespacedName
+	sectionName string
+}
+
+// dedupeParentRefs removes duplicate parentRefs targeting the same gateway and
+// sectionName while preserving first-occurrence order.
+func dedupeParentRefs(refs []v1.ParentReference, gatewayNamespace string) []v1.ParentReference {
+	if len(refs) <= 1 {
+		return refs
+	}
+	seen := make(map[parentRefKey]struct{}, len(refs))
+	out := make([]v1.ParentReference, 0, len(refs))
+	for _, ref := range refs {
+		var section string
+		if ref.SectionName != nil {
+			section = *ref.SectionName
+		}
+		key := parentRefKey{
+			gateway:     parentGateway(ref, gatewayNamespace),
+			sectionName: section,
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, ref)
+	}
+	return out
+}
+
+func ourParentStatuses(parents []v1.RouteParentStatus) []v1.RouteParentStatus {
+	var out []v1.RouteParentStatus
 	for _, p := range parents {
-		if p.ControllerName == v1alpha1.SSHGatewayControllerName {
+		if p.ControllerName == v1.SSHGatewayControllerName {
 			out = append(out, p)
 		}
 	}
 	return out
 }
 
-func findParentConditions(parents []v1alpha1.RouteParentStatus, ref v1alpha1.ParentReference) []metav1.Condition {
+func findParentConditions(parents []v1.RouteParentStatus, ref v1.ParentReference) []metav1.Condition {
 	for _, p := range parents {
 		if equality.Semantic.DeepEqual(p.ParentRef, ref) {
 			return slices.Clone(p.Conditions)
@@ -171,7 +213,7 @@ func findParentConditions(parents []v1alpha1.RouteParentStatus, ref v1alpha1.Par
 	return nil
 }
 
-func primaryRouteUsername(route *v1alpha1.SSHRoute) string {
+func primaryRouteUsername(route *v1.SSHRoute) string {
 	for _, rule := range route.Spec.Rules {
 		if rule.Disabled {
 			continue
@@ -185,7 +227,7 @@ func primaryRouteUsername(route *v1alpha1.SSHRoute) string {
 	return ""
 }
 
-func primaryRouteEndpoint(parents []v1alpha1.RouteParentStatus) string {
+func primaryRouteEndpoint(parents []v1.RouteParentStatus) string {
 	for _, p := range parents {
 		if p.Endpoint != "" {
 			return p.Endpoint
@@ -217,56 +259,53 @@ func formatSSHEndpoint(username string, addresses []string) string {
 	return fmt.Sprintf("ssh://%s@%s", username, net.JoinHostPort(host, port))
 }
 
-// routeConditions sets the Accepted and ResolvedRefs conditions of a route
-// attached to a gateway, given the problem the plan found with it, if any.
-func routeConditions(conds *[]metav1.Condition, gen int64, problem sshgateway.Problem) {
-	switch problem.Reason {
-	case "":
-		setSSHCondition(conds, gen, v1alpha1.SSHConditionAccepted, metav1.ConditionTrue,
-			v1alpha1.SSHReasonAccepted, "the route is attached to the gateway")
-		setSSHCondition(conds, gen, v1alpha1.SSHConditionResolvedRefs, metav1.ConditionTrue,
-			v1alpha1.SSHReasonResolvedRefs, "the backends and their host keys resolve")
-	case sshgateway.ReasonBackendNotFound,
-		sshgateway.ReasonHostKeyNotFound,
-		sshgateway.ReasonRefNotPermitted,
-		sshgateway.ReasonAuthorizedKeysSourceNotFound:
-		setSSHCondition(conds, gen, v1alpha1.SSHConditionAccepted, metav1.ConditionTrue,
-			v1alpha1.SSHReasonAccepted, "the route is attached to the gateway")
-		setSSHCondition(conds, gen, v1alpha1.SSHConditionResolvedRefs, metav1.ConditionFalse,
-			problem.Reason, problem.Message)
-	case sshgateway.ReasonDisabled, sshgateway.ReasonExpired:
-		setSSHCondition(conds, gen, v1alpha1.SSHConditionAccepted, metav1.ConditionFalse,
-			problem.Reason, problem.Message)
-		meta.RemoveStatusCondition(conds, v1alpha1.SSHConditionResolvedRefs)
-	default:
-		setSSHCondition(conds, gen, v1alpha1.SSHConditionAccepted, metav1.ConditionFalse,
-			problem.Reason, problem.Message)
-		setSSHCondition(conds, gen, v1alpha1.SSHConditionResolvedRefs, metav1.ConditionTrue,
-			v1alpha1.SSHReasonResolvedRefs, "the backends and their host keys resolve")
+// routeConditionsDetailed sets the Accepted and ResolvedRefs conditions
+// independently across all active rules so an acceptance failure on one rule
+// cannot mask a backend or reference resolution failure on another.
+func routeConditionsDetailed(conds *[]metav1.Condition, gen int64, acceptProblem, refProblem sshgateway.Problem) {
+	if acceptProblem.Reason == sshgateway.ReasonDisabled || acceptProblem.Reason == sshgateway.ReasonExpired {
+		setSSHCondition(conds, gen, v1.SSHConditionAccepted, metav1.ConditionFalse,
+			acceptProblem.Reason, acceptProblem.Message)
+		meta.RemoveStatusCondition(conds, v1.SSHConditionResolvedRefs)
+		return
+	}
+	if acceptProblem.Reason == "" {
+		setSSHCondition(conds, gen, v1.SSHConditionAccepted, metav1.ConditionTrue,
+			v1.SSHReasonAccepted, "the route is attached to the gateway")
+	} else {
+		setSSHCondition(conds, gen, v1.SSHConditionAccepted, metav1.ConditionFalse,
+			acceptProblem.Reason, acceptProblem.Message)
+	}
+	if refProblem.Reason == "" {
+		setSSHCondition(conds, gen, v1.SSHConditionResolvedRefs, metav1.ConditionTrue,
+			v1.SSHReasonResolvedRefs, "the backends and their host keys resolve")
+	} else {
+		setSSHCondition(conds, gen, v1.SSHConditionResolvedRefs, metav1.ConditionFalse,
+			refProblem.Reason, refProblem.Message)
 	}
 }
 
-func setExpiryCondition(conds *[]metav1.Condition, gen int64, route *v1alpha1.SSHRoute, now time.Time) {
+func setExpiryCondition(conds *[]metav1.Condition, gen int64, route *v1.SSHRoute, now time.Time) {
 	if route.Spec.ExpiresAt == nil {
-		meta.RemoveStatusCondition(conds, v1alpha1.SSHConditionExpired)
+		meta.RemoveStatusCondition(conds, v1.SSHConditionExpired)
 		return
 	}
 	exp := route.Spec.ExpiresAt.UTC().Format(time.RFC3339)
 	if !now.Before(route.Spec.ExpiresAt.Time) {
-		setSSHCondition(conds, gen, v1alpha1.SSHConditionExpired, metav1.ConditionTrue,
-			v1alpha1.SSHReasonExpired, fmt.Sprintf("the route expired at %s", exp))
+		setSSHCondition(conds, gen, v1.SSHConditionExpired, metav1.ConditionTrue,
+			v1.SSHReasonExpired, fmt.Sprintf("the route expired at %s", exp))
 		return
 	}
-	setSSHCondition(conds, gen, v1alpha1.SSHConditionExpired, metav1.ConditionFalse,
-		v1alpha1.SSHReasonNotExpired, fmt.Sprintf("the route expires at %s", exp))
+	setSSHCondition(conds, gen, v1.SSHConditionExpired, metav1.ConditionFalse,
+		v1.SSHReasonNotExpired, fmt.Sprintf("the route expires at %s", exp))
 }
 
 // mergeParents replaces the statuses this controller wrote with ours, keeping
 // the ones written by other controllers.
-func mergeParents(existing, ours []v1alpha1.RouteParentStatus) []v1alpha1.RouteParentStatus {
-	out := make([]v1alpha1.RouteParentStatus, 0, len(existing)+len(ours))
+func mergeParents(existing, ours []v1.RouteParentStatus) []v1.RouteParentStatus {
+	out := make([]v1.RouteParentStatus, 0, len(existing)+len(ours))
 	for _, p := range existing {
-		if p.ControllerName != v1alpha1.SSHGatewayControllerName {
+		if p.ControllerName != v1.SSHGatewayControllerName {
 			out = append(out, p)
 		}
 	}
@@ -283,16 +322,16 @@ func (r *SSHRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		concurrency = defaultRouteConcurrency
 	}
 	c := mgr.GetClient()
-	all := func(ctx context.Context, _ client.Object) []reconcile.Request {
-		return routeRequests(ctx, c)
-	}
 	forGateway := func(ctx context.Context, obj client.Object) []reconcile.Request {
 		return routesForGateway(ctx, c, obj)
+	}
+	forClass := func(ctx context.Context, obj client.Object) []reconcile.Request {
+		return routesForClass(ctx, c, r.GatewayNamespace, obj)
 	}
 	inNamespace := func(ctx context.Context, obj client.Object) []reconcile.Request {
 		return routesInNamespace(ctx, c, obj)
 	}
-	enqueueAll := func(q workqueue.TypedRateLimitingInterface[reconcile.Request], reqs []reconcile.Request) {
+	enqueue := func(q workqueue.TypedRateLimitingInterface[reconcile.Request], reqs []reconcile.Request) {
 		for _, req := range reqs {
 			q.Add(req)
 		}
@@ -300,31 +339,31 @@ func (r *SSHRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	conflicts := handler.Funcs{
 		CreateFunc: func(
 			ctx context.Context,
-			e event.CreateEvent,
+			ev event.CreateEvent,
 			q workqueue.TypedRateLimitingInterface[reconcile.Request],
 		) {
-			enqueueAll(q, conflictingRoutes(ctx, c, e.Object))
+			enqueue(q, conflictingRoutes(ctx, c, ev.Object))
 		},
 		UpdateFunc: func(
 			ctx context.Context,
-			e event.UpdateEvent,
+			ev event.UpdateEvent,
 			q workqueue.TypedRateLimitingInterface[reconcile.Request],
 		) {
-			enqueueAll(q, conflictingRoutes(ctx, c, e.ObjectOld, e.ObjectNew))
+			enqueue(q, conflictingRoutes(ctx, c, ev.ObjectOld, ev.ObjectNew))
 		},
 		DeleteFunc: func(
 			ctx context.Context,
-			e event.DeleteEvent,
+			ev event.DeleteEvent,
 			q workqueue.TypedRateLimitingInterface[reconcile.Request],
 		) {
-			enqueueAll(q, conflictingRoutes(ctx, c, e.Object))
+			enqueue(q, conflictingRoutes(ctx, c, ev.Object))
 		},
 		GenericFunc: func(
 			ctx context.Context,
-			e event.GenericEvent,
+			ev event.GenericEvent,
 			q workqueue.TypedRateLimitingInterface[reconcile.Request],
 		) {
-			enqueueAll(q, conflictingRoutes(ctx, c, e.Object))
+			enqueue(q, conflictingRoutes(ctx, c, ev.Object))
 		},
 	}
 	backend := func(ctx context.Context, obj client.Object) []reconcile.Request {
@@ -339,25 +378,29 @@ func (r *SSHRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	refGrant := func(ctx context.Context, obj client.Object) []reconcile.Request {
 		return referenceGrantRequests(ctx, c, obj)
 	}
-	return ctrl.NewControllerManagedBy(mgr).
+
+	b := ctrl.NewControllerManagedBy(mgr).
 		Named("sshroute").
 		WithOptions(controller.Options{MaxConcurrentReconciles: concurrency}).
-		For(&v1alpha1.SSHRoute{}, builder.WithPredicates(generationOrDeletionPredicate())).
-		Watches(&v1alpha1.SSHGateway{}, handler.EnqueueRequestsFromMapFunc(forGateway),
+		For(&v1.SSHRoute{}, builder.WithPredicates(generationOrDeletionPredicate())).
+		Watches(&v1.SSHGateway{}, handler.EnqueueRequestsFromMapFunc(forGateway),
 			builder.WithPredicates(routeRelevantGatewayPredicate(r.GatewayNamespace))).
-		Watches(&v1alpha1.SSHGatewayClass{}, handler.EnqueueRequestsFromMapFunc(all),
+		Watches(&v1.SSHRoute{}, conflicts,
 			builder.WithPredicates(generationOrDeletionPredicate())).
-		Watches(&v1alpha1.SSHRoute{}, conflicts,
-			builder.WithPredicates(generationOrDeletionPredicate())).
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(inNamespace),
-			builder.WithPredicates(namespaceLabelsChangedPredicate())).
 		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(backend),
 			builder.WithPredicates(serviceSpecChangedPredicate())).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(secretRoutes),
 			builder.WithPredicates(secretForRoutesPredicate())).
 		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(authKeysCM),
 			builder.WithPredicates(authorizedKeysConfigMapPredicate(r.GatewayNamespace))).
-		Watches(&v1alpha1.SSHReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(refGrant),
-			builder.WithPredicates(referenceGrantSpecChangedPredicate())).
-		Complete(r)
+		Watches(&v1.SSHReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(refGrant),
+			builder.WithPredicates(referenceGrantSpecChangedPredicate()))
+	if r.WatchNamespace == "" {
+		b = b.
+			Watches(&v1.SSHGatewayClass{}, handler.EnqueueRequestsFromMapFunc(forClass),
+				builder.WithPredicates(generationOrDeletionPredicate())).
+			Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(inNamespace),
+				builder.WithPredicates(namespaceLabelsChangedPredicate()))
+	}
+	return b.Complete(r)
 }

@@ -32,6 +32,14 @@ Always uses the Helm release namespace.
 {{- end }}
 
 {{/*
+Namespace where SSHGateways and the gateway identity Secret live.
+Defaults to the Helm release namespace when gateway.namespace is empty.
+*/}}
+{{- define "sshgw.gatewayNamespace" -}}
+{{- .Values.gateway.namespace | default .Release.Namespace }}
+{{- end }}
+
+{{/*
 Resource name with proper truncation for Kubernetes 63-character limit.
 Takes a dict with:
   - .suffix: Resource name suffix (e.g., "metrics", "webhook")

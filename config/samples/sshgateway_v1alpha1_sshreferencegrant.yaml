@@ -4,7 +4,7 @@ metadata:
   labels:
     app.kubernetes.io/name: sshgw
     app.kubernetes.io/managed-by: kustomize
-  name: allow-project-demo-routes
+  name: allow-demo-routes
   # Placed in the target backend Service's namespace to authorize cross-namespace
   # SSHRoute backendRefs pointing into this namespace.
   namespace: shared-backends
@@ -12,10 +12,16 @@ spec:
   from:
     - group: sshgw.scclabs.dev
       kind: SSHRoute
-      namespace: project-demo
+      namespace: demo
   to:
     - group: ""
       kind: Service
       # Omit name to allow SSHRoutes from the matching namespace to reference
       # any Service in this namespace.
-      name: agent
+      name: app
+      # Optional: restrict allowed backend login usernames and TCP ports
+      # (omitted or empty permits any username/port).
+      usernames:
+        - app
+      ports:
+        - 22

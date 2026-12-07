@@ -2,8 +2,8 @@
 
 ## 前置依赖
 
-- Kubernetes 1.25+ 集群（用于 CRD CEL 准入校验），除本算子自身 4 个 CRD 外无需其他集群 CRD。
-- 后端工作负载由上层平台或用户自行提供：在同命名空间（或经目标命名空间 `SSHReferenceGrant` 授权的命名空间）中暴露 `sshd` 的 `Service`，提供后端主机公钥（内联在 `SSHRoute` 的 `backendRefs[].hostKey`，或通过后端命名空间的 `<service>-hostkey` Secret 的 `ssh_host_ed25519_key` 提供），且后端 `sshd` 信任 `sshgw-identity` 的 `ssh-publickey`（或 `authorized-publickeys`）。
+- **Kubernetes 1.30+ 集群**（用于 CRD CEL 准入校验，含 `isIP()`），除本算子自身 4 个 CRD 外无需其他集群 CRD。
+- 后端工作负载由用户或集群工作负载自行提供：在同命名空间（或经目标命名空间 `SSHReferenceGrant` 授权的命名空间）中暴露 `sshd` 的 `Service`，提供后端主机公钥（内联在 `SSHRoute` 的 `backendRefs[].hostKey`，或通过后端命名空间的 `<service>-hostkey` Secret 的 `ssh_host_ed25519_key` 提供），且后端 `sshd` 信任 `sshgw-identity` 的 `ssh-publickey`（或 `authorized-publickeys`）。
 - `LoadBalancer` 类型需要集群具备负载均衡实现（如云厂商 LB 或 MetalLB）；否则使用 `NodePort`/`ClusterIP` 并自行暴露。
 
 ## Helm 安装
@@ -23,7 +23,7 @@ kubectl -n sshgw-system rollout status deploy/sshgw-controller-manager
 kubectl get crd | grep sshgw.scclabs.dev
 ```
 
-从源码目录部署本地镜像：
+从源码目录部署本地镜像（支持 `host:port/repo:tag` 与 `repo@sha256:...` 摘要引用）：
 
 ```bash
 make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build docker-push
@@ -31,39 +31,47 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 
 ## Chart 参数
 
-[`charts/sshgw/values.yaml`](../charts/sshgw/values.yaml) 参数：
+[`charts/sshgw/values.yaml`](../charts/sshgw/values.yaml) 完整参数：
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
+| `nameOverride` / `fullnameOverride` | `""` | 部分或完全覆盖 Chart 派生资源名前缀。 |
 | `manager.enabled` | `true` | 是否安装控制器 Deployment/RBAC。 |
 | `manager.replicas` | `1` | 控制器副本数；多副本需保留 `--leader-elect`。 |
 | `manager.image.repository` | `ghcr.io/scclabs/sshgw` | 控制器镜像。 |
-| `manager.image.tag` | `""`（回落到 `Chart.appVersion`） | 镜像 tag。 |
+| `manager.image.tag` | `""`（回落到 `Chart.appVersion`） | 镜像 tag（当 `repository` 含 `@sha256:` 摘要时忽略）。 |
 | `manager.image.pullPolicy` | `IfNotPresent` | 拉取策略。 |
-| `manager.args` | `["--leader-elect"]` | 追加到控制器的参数（支持 `tpl`）。 |
+| `manager.args` | `["--leader-elect"]` | 追加到控制器的参数（经 `tpl` 渲染并自动加引号）。 |
+| `manager.gatewayMaxConcurrentReconciles` | `4` | `SSHGateway` 控制器最大并发调谐数，渲染为 `--gateway-max-concurrent-reconciles`。 |
 | `manager.healthProbe.port` | `8081` | 健康检查端口（`/healthz`、`/readyz`）。 |
+| `manager.imagePullSecrets` | `[]` | 控制器镜像拉取 Secret 列表。 |
 | `manager.resources` | `10m/64Mi` → `500m/128Mi` | 资源请求/限制。 |
 | `manager.podSecurityContext` / `manager.securityContext` | 非 root、`RuntimeDefault` seccomp；丢弃全部 capability、只读根文件系统 | 安全上下文。 |
+| `manager.strategy` | 空（Kubernetes 默认） | 控制器 Deployment 升级策略。 |
 | `manager.affinity` / `nodeSelector` / `tolerations` / `topologySpreadConstraints` / `priorityClassName` | 空 | 调度相关。 |
 | `manager.terminationGracePeriodSeconds` | `10` | 控制器优雅退出时间。 |
 | `manager.extraVolumes` / `manager.extraVolumeMounts` | `[]` | 控制器 Pod 附加卷与挂载。 |
+| `manager.labels` / `manager.annotations` | 空 | 控制器 Deployment 自定义标签与注解（保留核心受管标签）。 |
+| `manager.pod.labels` / `manager.pod.annotations` | 空 | 控制器 Pod 模板自定义标签与注解。 |
 | `gateway.namespace` | `""`（跟随 `.Release.Namespace`） | `SSHGateway` 与 `sshgw-identity` 所在命名空间，渲染为 `--gateway-namespace`。 |
-| `gateway.image` | `ghcr.io/tg123/sshpiperd:full-v1.6.3` | 每个网关运行的 sshpiper 镜像，渲染为 `--gateway-image`。必须是包含 `yaml`/`metrics`/`failtoban` 插件的 `full` 变体。 |
+| `gateway.image` | `ghcr.io/tg123/sshpiperd:full-v1.6.3` | 每个网关运行的 sshpiper 镜像，渲染为 `--gateway-image`。必须是包含 `lua`/`metrics`/`failtoban` 插件的 `full` 变体。 |
 | `gatewayClass.create` / `name` / `description` | `false` / `sshgw` / 说明 | 是否由 Chart 创建默认 `SSHGatewayClass`（CRD 已存在或升级时按需开启；新建 `SSHGateway` 亦可省略 `spec.gatewayClassName`）。 |
-| `rbac.namespaced` | `false` | `false` 时创建只读 `ClusterRole`（全局读 `Namespace`/`Service`/`Secret`/`ConfigMap` 与 4 个 CRD、写状态子资源、创建/更新 `events` 与 `events.k8s.io/events`）+ 仅限 `gateway.namespace` 的写权限 `Role`（管理网关 `Deployment`/`Service`/`ConfigMap`/`Secret`/`PodDisruptionBudget`/`NetworkPolicy`）；`true` 时仅在 Release 命名空间创建包含全部所需权限的 `Role`（仅当网关与所有路由/后端/授权均在同一命名空间且不使用 `from: Selector` 时可用）。 |
-| `rbac.helpers.enabled` | `false` | 安装 4 个 CRD（`sshgatewayclass`/`sshgateway`/`sshroute`/`sshreferencegrant`）的 admin/editor/viewer 便捷角色。 |
-| `serviceAccount.enabled` / `name` | `true` / 生成 | 控制器 ServiceAccount。 |
+| `rbac.namespaced` | `false` | `false` 时创建最小权限分离的只读 `ClusterRole`（全局读 `Namespace`/`Service`/`Secret`/`ConfigMap` 与 4 个 CRD、写状态子资源、`create;patch` `events` 与 `events.k8s.io/events`）+ 仅限 `gateway.namespace` 的写权限 `Role`（管理网关 `Deployment`/`Service`/`ConfigMap`/`Secret`/`PodDisruptionBudget`/`NetworkPolicy`）；`true` 时仅在 `gateway.namespace` 创建单命名空间 `Role`/`RoleBinding`，自动向控制器传入 `--watch-namespace=<gateway.namespace>`，并关闭集群级 `SSHGatewayClass` 与 `Namespace` Watch（同时跳过 `sshgatewayclass` 角色）。若安装者无集群级 RBAC 权限，还需同时设置 `metrics.secure=false` 或 `metrics.enabled=false`（否则 `metrics-auth-role` 会为 `TokenReview`/`SubjectAccessReview` 创建集群级 `ClusterRole`）及 `crd.enabled=false`（由集群管理员预先安装 CRD）。 |
+| `rbac.helpers.enabled` | `false` | 安装 4 个 CRD（`sshgatewayclass`/`sshgateway`/`sshroute`/`sshreferencegrant`）的 admin/editor/viewer 便捷角色（`rbac.namespaced=true` 时跳过集群级 `sshgatewayclass` 角色）。 |
+| `serviceAccount.enabled` / `name` / `labels` / `annotations` | `true` / 生成 / 空 / 空 | 控制器 ServiceAccount 配置（`enabled=false` 时需显式设置 `name`）。 |
 | `crd.enabled` | `true` | 随 Chart 安装 CRD。 |
 | `crd.keep` | `true` | 卸载时保留 CRD（避免级联删除所有 CR）。 |
 | `metrics.enabled` | `true` | 是否开启控制器 `/metrics`；关闭时以 `--metrics-bind-address=0` 启动。 |
 | `metrics.port` | `8443` | 控制器指标端口（HTTPS）。 |
 | `metrics.secure` | `true` | `true` 时 HTTPS + authn/authz；`false` 时渲染 `--metrics-secure=false`。 |
-| `metrics.tlsSecretName` | `""` | 可选，挂载已有 TLS Secret（含 `tls.crt`/`tls.key`，ServiceMonitor 校验需 `ca.crt`）供控制器指标服务端使用；留空时由 controller-runtime 生成自签名证书。 |
-| `prometheus.enabled` | `false` | 安装控制器 `ServiceMonitor`（需 prometheus-operator）。 |
+| `metrics.tlsSecretName` | `""` | 可选，挂载已有 TLS Secret（含 `tls.crt`/`tls.key` 供控制器 HTTPS 服务使用；开启 `prometheus.enabled=true` 时还需 `ca.crt` 供 ServiceMonitor 做服务端 CA 校验，Prometheus 不读取 `tls.key`）；留空时由 controller-runtime 生成自签名证书。 |
+| `prometheus.enabled` | `false` | 安装控制器 `ServiceMonitor`（需 `metrics.enabled=true` 与 prometheus-operator）；安全模式下采用 Bearer Token 鉴权 + CA 校验（不启用 mTLS 客户端证书）。 |
 | `prometheus.labels` / `annotations` | 空 | 控制器 `ServiceMonitor` 的附加标签与注解。 |
 | `prometheus.gatewayMonitor.enabled` | `false` | 在 `gateway.namespace` 安装数据面 `ServiceMonitor`，自动选择 `app.kubernetes.io/managed-by: sshgw` 与 `app.kubernetes.io/component: ssh-gateway-metrics` 的 `sshgw-<gateway>-metrics` Service 并抓取 `metrics` 端口 `/metrics`（配合 `SSHGateway.spec.metrics.enabled=true`）。 |
 | `prometheus.gatewayMonitor.interval` / `labels` / `annotations` | 空 | 数据面 `ServiceMonitor` 的抓取周期、附加标签与注解。 |
-| `networkPolicy.enabled` | `false` | 限制到控制器的入站流量（仅指标端口）。网关数据面 `NetworkPolicy` 由 `SSHGateway.spec.networkPolicy` 独立控制。 |
+| `networkPolicy.enabled` | `false` | 限制到控制器 Pod 的入站流量：始终放行健康探针端口（`manager.healthProbe.port`，默认 `8081`），并在 `metrics.enabled=true` 时仅允许带有标签 `metrics: enabled` 的命名空间访问指标端口（默认 `8443`）。网关数据面 `NetworkPolicy` 由 `SSHGateway.spec.networkPolicy` 独立控制。 |
+
+> **Kustomize 清单说明**：`config/rbac/` 与 Helm Chart 保持一致的最小权限分离策略（只读 `ClusterRole` + 仅限控制器命名空间的写权限 `Role`/`RoleBinding`），并同步包含全部 4 个 CRD（含 `sshreferencegrant`）的 admin/editor/viewer 便捷角色。
 
 ## 监控与 Prometheus 指标
 
@@ -80,7 +88,7 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | `sshgw_gateway_config_shards` | Gauge | `gateway` | 网关路由表 `ConfigMap` 分片数。 |
 | `sshgw_gateway_plan_duration_seconds` | Histogram | `gateway` | 单次网关路由规划耗时。 |
 
-删除 `SSHGateway` 时控制器自动清理该网关对应的所有指标时间序列。
+删除 `SSHGateway` 或切换归属控制器时自动清理该网关对应的所有指标时间序列。
 
 ### 数据面指标（SSHGateway / sshpiper）
 
@@ -94,8 +102,11 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--gateway-namespace` | `sshgw-system` | `SSHGateway` 与 `sshgw-identity` 所在命名空间。Chart 中由 `gateway.namespace` 渲染（默认 `.Release.Namespace`）。 |
+| `--gateway-namespace` | `sshgw-system` | `SSHGateway` 与 `sshgw-identity` 所在命名空间（不可为空，为空时启动即报错退出）。Chart 中由 `gateway.namespace` 渲染（默认 `.Release.Namespace`）。 |
 | `--gateway-image` | `ghcr.io/tg123/sshpiperd:full-v1.6.3` | 网关使用的 sshpiper 镜像，Chart 中由 `gateway.image` 渲染。 |
+| `--watch-namespace` | `""`（集群范围） | 非空时启用单命名空间隔离模式：所有缓存与调谐限定在该命名空间（及 `--gateway-namespace`），关闭 `SSHGatewayClass` 与 `Namespace` Watch；指向未监听命名空间的 `parentRefs`/`backendRefs` 直接返回 `NoMatchingParent`/`RefNotPermitted` 而不查询集群。Chart 在 `rbac.namespaced=true` 时自动设为 `gateway.namespace`。 |
+| `--gateway-max-concurrent-reconciles` | `4` | `SSHGateway` 控制器最大并发调谐数（Chart 由 `manager.gatewayMaxConcurrentReconciles` 渲染）。 |
+| `--max-concurrent-reconciles` | `8` | `SSHRoute` 控制器最大并发调谐数。 |
 | `--leader-elect` | `false` | 启用 Leader 选举（租约 `sshgw.scclabs.dev`）。Chart 默认启用。 |
 | `--metrics-bind-address` | `0` | 指标监听地址；`0` 表示关闭。Chart 在 `metrics.enabled=true` 时设为 `:8443`。 |
 | `--metrics-secure` | `true` | 指标端点是否启用 HTTPS 与 authn/authz。 |
@@ -104,12 +115,12 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | `--enable-http2` | `false` | 是否启用 HTTP/2（默认关闭以规避已知 TLS 漏洞）。 |
 | `--kube-api-qps` | `50` | Kubernetes API 客户端 QPS 上限。 |
 | `--kube-api-burst` | `100` | Kubernetes API 客户端突发上限。 |
-| `--max-concurrent-reconciles` | `8` | `SSHRoute` 控制器最大并发调谐数（`SSHGateway` 控制器默认并发为 `4` 以支持多网关并行收敛）。 |
 
 ## 本地开发部署
 
 ```bash
-make helm-lint                       # helm lint + 默认/自定义 gateway.namespace 与可选参数渲染校验
+make helm-lint                       # helm lint + 默认/单命名空间/可选参数渲染校验
+make verify-crd-sync                 # 校验 CRD 生成物与 Helm Chart 同步
 make run                             # 用当前 kubeconfig 在本地跑控制器
-make install                         # 仅安装 CRD 到 ~/.kube/config 指向的集群
+make install                         # 仅安装 CRD 到 ~/.kube/config 指向的集群（支持 KUBECONTEXT=）
 ```

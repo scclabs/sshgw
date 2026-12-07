@@ -28,8 +28,41 @@ defaults:
     shell: bash
 
 jobs:
+  verify:
+    name: Verify tests, manifests and chart
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Run vet and tests
+        run: make test TEST_ARGS="-race"
+
+      - name: Verify generated files and formatting are clean
+        run: git diff --exit-code
+
+      - name: Verify Helm CRDs match config/crd/bases
+        run: make verify-crd-sync
+
+      - name: Lint Helm chart
+        run: make helm-lint
+
   image:
     name: Publish the operator image
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -131,8 +164,8 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Install Helm
-        run: make install-helm
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
 
       - name: Lint the chart
         run: make helm-lint

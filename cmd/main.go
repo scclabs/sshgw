@@ -18,8 +18,10 @@ package main
 
 import (
 	"crypto/tls"
+	"errors"
 	"flag"
 	"os"
+	"strings"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -60,9 +62,10 @@ func main() {
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
-	var gatewayNamespace, gatewayImage string
+	var gatewayNamespace, gatewayImage, watchNamespace string
 	var kubeAPIQPS float64
 	var kubeAPIBurst int
+	var gatewayMaxConcurrentReconciles int
 	var maxConcurrentReconciles int
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -83,8 +86,13 @@ func main() {
 		"The namespace SSHGateways are served in. It holds the SSH identity Secret.")
 	flag.StringVar(&gatewayImage, "gateway-image", sshgateway.DefaultGatewayImage,
 		"The sshpiper image that serves an SSHGateway.")
+	flag.StringVar(&watchNamespace, "watch-namespace", "",
+		"If set, restricts watches and reconciles to this namespace (and --gateway-namespace) "+
+			"and disables cluster-scoped SSHGatewayClass and Namespace watches.")
 	flag.Float64Var(&kubeAPIQPS, "kube-api-qps", 50, "Kubernetes API client QPS limit.")
 	flag.IntVar(&kubeAPIBurst, "kube-api-burst", 100, "Kubernetes API client burst limit.")
+	flag.IntVar(&gatewayMaxConcurrentReconciles, "gateway-max-concurrent-reconciles", 4,
+		"Maximum concurrent reconciles for the SSHGateway controller.")
 	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 8,
 		"Maximum concurrent reconciles for the SSHRoute controller.")
 	opts := zap.Options{
@@ -94,6 +102,22 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	gatewayNamespace = strings.TrimSpace(gatewayNamespace)
+	gatewayImage = strings.TrimSpace(gatewayImage)
+	watchNamespace = strings.TrimSpace(watchNamespace)
+	if gatewayNamespace == "" {
+		setupLog.Error(errors.New("flag --gateway-namespace must not be empty"), "Invalid manager configuration")
+		os.Exit(1)
+	}
+	if gatewayImage == "" {
+		setupLog.Error(errors.New("flag --gateway-image must not be empty"), "Invalid manager configuration")
+		os.Exit(1)
+	}
+	if watchNamespace != "" {
+		setupLog.Info("Running in single-namespace mode; disabling cluster-scoped watches",
+			"watchNamespace", watchNamespace, "gatewayNamespace", gatewayNamespace)
+	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
@@ -150,7 +174,7 @@ func main() {
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
-		Cache:                  controller.CacheOptions(gatewayNamespace),
+		Cache:                  controller.CacheOptions(gatewayNamespace, watchNamespace),
 		Metrics:                metricsServerOptions,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
@@ -168,19 +192,26 @@ func main() {
 	}
 
 	recorder := mgr.GetEventRecorder("sshgw")
-	if err := (&controller.SSHGatewayClassReconciler{
-		Client:   mgr.GetClient(),
-		Recorder: recorder,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "sshgatewayclass")
-		os.Exit(1)
+	stateCache := controller.NewGatewayStateCache()
+	if watchNamespace == "" {
+		if err := (&controller.SSHGatewayClassReconciler{
+			Client:   mgr.GetClient(),
+			Recorder: recorder,
+		}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create controller", "controller", "sshgatewayclass")
+			os.Exit(1)
+		}
 	}
 	if err := (&controller.SSHGatewayReconciler{
-		Client:           mgr.GetClient(),
-		Scheme:           mgr.GetScheme(),
-		GatewayNamespace: gatewayNamespace,
-		GatewayImage:     gatewayImage,
-		Recorder:         recorder,
+		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
+		Scheme:                  mgr.GetScheme(),
+		GatewayNamespace:        gatewayNamespace,
+		WatchNamespace:          watchNamespace,
+		GatewayImage:            gatewayImage,
+		MaxConcurrentReconciles: gatewayMaxConcurrentReconciles,
+		StateCache:              stateCache,
+		Recorder:                recorder,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "sshgateway")
 		os.Exit(1)
@@ -189,6 +220,7 @@ func main() {
 		Client:                  mgr.GetClient(),
 		Scheme:                  mgr.GetScheme(),
 		GatewayNamespace:        gatewayNamespace,
+		WatchNamespace:          watchNamespace,
 		MaxConcurrentReconciles: maxConcurrentReconciles,
 		Recorder:                recorder,
 	}).SetupWithManager(mgr); err != nil {

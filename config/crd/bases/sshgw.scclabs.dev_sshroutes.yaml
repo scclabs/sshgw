@@ -74,15 +74,21 @@ spec:
                   properties:
                     name:
                       description: name of the SSHGateway.
+                      maxLength: 253
                       minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                       type: string
                     namespace:
                       description: namespace of the SSHGateway. Defaults to the gateway
                         namespace.
+                      maxLength: 63
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                     sectionName:
                       description: sectionName is the listener of the gateway. Defaults
                         to every listener.
+                      maxLength: 63
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                   required:
                   - name
@@ -98,8 +104,9 @@ spec:
                   properties:
                     allowedCIDRs:
                       description: |-
-                        allowedCIDRs restricts incoming client source IPs/CIDRs via OpenSSH
-                        authorized_keys `from=` patterns. Empty allows all sources not in deniedCIDRs.
+                        allowedCIDRs restricts incoming client source IPv4/IPv6 CIDRs, enforced
+                        fail-closed by the sshpiperd Lua CIDR ACL plugin. Empty allows all
+                        sources not matched by deniedCIDRs.
                       items:
                         type: string
                       maxItems: 64
@@ -202,6 +209,7 @@ spec:
                             pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                             type: string
                           port:
+                            default: 22
                             description: port of the sshd behind the Service. Defaults
                               to 22.
                             format: int32
@@ -211,7 +219,8 @@ spec:
                           username:
                             description: |-
                               username is the account the gateway logs in to the backend as. The
-                              backend must accept the platform identity key for it.
+                              backend must accept the gateway identity key for it.
+                            maxLength: 32
                             pattern: ^[a-z_][a-z0-9_-]{0,31}$
                             type: string
                         required:
@@ -223,8 +232,9 @@ spec:
                       type: array
                     deniedCIDRs:
                       description: |-
-                        deniedCIDRs blocks incoming client source IPs/CIDRs via negated OpenSSH
-                        authorized_keys `from=` patterns (takes precedence over allowedCIDRs).
+                        deniedCIDRs blocks incoming client source IPv4/IPv6 CIDRs, enforced
+                        fail-closed by the sshpiperd Lua CIDR ACL plugin (takes precedence over
+                        allowedCIDRs).
                       items:
                         type: string
                       maxItems: 64
@@ -365,15 +375,21 @@ spec:
                       properties:
                         name:
                           description: name of the SSHGateway.
+                          maxLength: 253
                           minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                           type: string
                         namespace:
                           description: namespace of the SSHGateway. Defaults to the
                             gateway namespace.
+                          maxLength: 63
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                           type: string
                         sectionName:
                           description: sectionName is the listener of the gateway.
                             Defaults to every listener.
+                          maxLength: 63
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                           type: string
                       required:
                       - name

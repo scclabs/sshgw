@@ -18,6 +18,8 @@ package controller
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -38,17 +40,22 @@ import (
 const (
 	lastAppliedAnnotation  = "kubectl.kubernetes.io/last-applied-configuration"
 	sshgwNamePrefix        = "sshgw-"
-	sshHostKeyPrefix       = "ssh_host_"
+	pemBeginMarker         = "BEGIN "
 	privateKeyPEMMarker    = "PRIVATE KEY"
 	maxCachedAuthKeysBytes = 256 * 1024
+	configMapDigestPrefix  = "sha256:"
+	configMapDigestLen     = len(configMapDigestPrefix) + 64
 )
 
 var (
+	pemBeginBytes      = []byte(pemBeginMarker)
 	privateKeyPEMBytes = []byte(privateKeyPEMMarker)
 
 	sshPublicKeyTokenStrings = [...]string{
 		"ssh-ed25519 ",
+		"ssh-ed25519\t",
 		"ssh-rsa ",
+		"ssh-rsa\t",
 		"ecdsa-sha2-",
 		"sk-ssh-",
 		"sk-ecdsa-",
@@ -61,75 +68,132 @@ var (
 		}
 		return out
 	}()
-
-	identitySecretKeys = [...]string{
-		sshgateway.SSHIdentityPrivateKeyKey,
-		sshgateway.SSHIdentityPublicKeyKey,
-		sshgateway.SSHIdentityNextPrivateKeyKey,
-		sshgateway.SSHIdentityNextPublicKeyKey,
-		sshgateway.SSHIdentityPrevPrivateKeyKey,
-		sshgateway.SSHIdentityPrevPublicKeyKey,
-		sshgateway.SSHIdentityAuthorizedKeysKey,
-	}
 )
+
+// configMapDataDigest returns "sha256:<64-char-lowercase-hex>" for raw.
+func configMapDataDigest(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return configMapDigestPrefix + hex.EncodeToString(sum[:])
+}
+
+func isConfigMapDataDigest(v string) bool {
+	if len(v) != configMapDigestLen || !strings.HasPrefix(v, configMapDigestPrefix) {
+		return false
+	}
+	for i := len(configMapDigestPrefix); i < len(v); i++ {
+		c := v[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// configMapDataMatches compares a ConfigMap data entry from cache (which may
+// have been hashed to "sha256:<hex>" by transformConfigMap) or an uncached/fake
+// client (raw payload) against desiredRaw.
+func configMapDataMatches(existingVal, desiredRaw string) bool {
+	if existingVal == desiredRaw {
+		return true
+	}
+	if isConfigMapDataDigest(existingVal) {
+		return existingVal == configMapDataDigest(desiredRaw)
+	}
+	return false
+}
+
+func cacheNamespaceSet(namespaces ...string) map[string]cache.Config {
+	var set map[string]cache.Config
+	for _, ns := range namespaces {
+		if ns == "" {
+			continue
+		}
+		if set == nil {
+			set = make(map[string]cache.Config, len(namespaces))
+		}
+		set[ns] = cache.Config{}
+	}
+	return set
+}
 
 // CacheOptions builds a memory-minimal informer cache configuration.
 // It scopes Deployment, PodDisruptionBudget, and NetworkPolicy watches to
-// gatewayNamespace, filters Secrets server-side to Opaque, strips ManagedFields
-// and large annotations, and drops unused payload fields from cached objects.
-func CacheOptions(gatewayNamespace string) cache.Options {
-	var gwNS map[string]cache.Config
-	if gatewayNamespace != "" {
-		gwNS = map[string]cache.Config{gatewayNamespace: {}}
+// gatewayNamespace, hashes gateway ConfigMap shard payloads in-transform to
+// 71-byte SHA-256 digests, filters Secrets server-side to Opaque, strips
+// ManagedFields and large annotations, and enables UnsafeDisableDeepCopy on
+// cached read-only objects. When watchNamespace is non-empty, all namespaced
+// watches are scoped to watchNamespace (plus gatewayNamespace) and
+// cluster-scoped Namespace/SSHGatewayClass watches are omitted.
+func CacheOptions(gatewayNamespace, watchNamespace string) cache.Options {
+	gwNS := cacheNamespaceSet(gatewayNamespace)
+	var watchNS map[string]cache.Config
+	if watchNamespace != "" {
+		watchNS = cacheNamespaceSet(watchNamespace, gatewayNamespace)
+	}
+
+	byObject := map[client.Object]cache.ByObject{
+		&appsv1.Deployment{}: {
+			Namespaces:            gwNS,
+			Transform:             stripCommonMeta,
+			UnsafeDisableDeepCopy: new(true),
+		},
+		&policyv1.PodDisruptionBudget{}: {
+			Namespaces:            gwNS,
+			Transform:             stripCommonMeta,
+			UnsafeDisableDeepCopy: new(true),
+		},
+		&networkingv1.NetworkPolicy{}: {
+			Namespaces:            gwNS,
+			Transform:             stripCommonMeta,
+			UnsafeDisableDeepCopy: new(true),
+		},
+		&corev1.ConfigMap{}: {
+			Namespaces:            watchNS,
+			Transform:             transformConfigMap(gatewayNamespace),
+			UnsafeDisableDeepCopy: new(true),
+		},
+		&corev1.Service{}: {
+			Namespaces:            watchNS,
+			Transform:             transformService(gatewayNamespace),
+			UnsafeDisableDeepCopy: new(true),
+		},
+		&corev1.Secret{}: {
+			Namespaces:            watchNS,
+			Field:                 fields.OneTermEqualSelector("type", string(corev1.SecretTypeOpaque)),
+			Transform:             transformSecret(gatewayNamespace),
+			UnsafeDisableDeepCopy: new(true),
+		},
+		&v1.SSHRoute{}: {
+			Namespaces:            watchNS,
+			Transform:             stripCommonMeta,
+			UnsafeDisableDeepCopy: new(true),
+		},
+		&v1.SSHGateway{}: {
+			Namespaces:            watchNS,
+			Transform:             stripCommonMeta,
+			UnsafeDisableDeepCopy: new(true),
+		},
+		&v1.SSHReferenceGrant{}: {
+			Namespaces:            watchNS,
+			Transform:             stripCommonMeta,
+			UnsafeDisableDeepCopy: new(true),
+		},
+	}
+
+	if watchNamespace == "" {
+		byObject[&corev1.Namespace{}] = cache.ByObject{
+			Transform:             transformNamespace,
+			UnsafeDisableDeepCopy: new(true),
+		}
+		byObject[&v1.SSHGatewayClass{}] = cache.ByObject{
+			Transform:             stripCommonMeta,
+			UnsafeDisableDeepCopy: new(true),
+		}
 	}
 
 	return cache.Options{
 		DefaultTransform: stripCommonMeta,
-		ByObject: map[client.Object]cache.ByObject{
-			&appsv1.Deployment{}: {
-				Namespaces:            gwNS,
-				Transform:             stripCommonMeta,
-				UnsafeDisableDeepCopy: new(true),
-			},
-			&policyv1.PodDisruptionBudget{}: {
-				Namespaces:            gwNS,
-				Transform:             stripCommonMeta,
-				UnsafeDisableDeepCopy: new(true),
-			},
-			&networkingv1.NetworkPolicy{}: {
-				Namespaces:            gwNS,
-				Transform:             stripCommonMeta,
-				UnsafeDisableDeepCopy: new(true),
-			},
-			&corev1.ConfigMap{}: {
-				Transform:             transformConfigMap(gatewayNamespace),
-				UnsafeDisableDeepCopy: new(true),
-			},
-			&corev1.Namespace{}: {
-				Transform:             transformNamespace,
-				UnsafeDisableDeepCopy: new(true),
-			},
-			&corev1.Service{}: {
-				Transform:             transformService(gatewayNamespace),
-				UnsafeDisableDeepCopy: new(true),
-			},
-			&corev1.Secret{}: {
-				Field:     fields.OneTermEqualSelector("type", string(corev1.SecretTypeOpaque)),
-				Transform: transformSecret(gatewayNamespace),
-			},
-			&v1.SSHRoute{}: {
-				Transform:             stripCommonMeta,
-				UnsafeDisableDeepCopy: new(true),
-			},
-			&v1.SSHGatewayClass{}: {
-				Transform:             stripCommonMeta,
-				UnsafeDisableDeepCopy: new(true),
-			},
-			&v1.SSHReferenceGrant{}: {
-				Transform:             stripCommonMeta,
-				UnsafeDisableDeepCopy: new(true),
-			},
-		},
+		ByObject:         byObject,
 	}
 }
 
@@ -176,13 +240,27 @@ func transformConfigMap(gatewayNamespace string) toolscache.TransformFunc {
 		if !ok {
 			return obj, nil
 		}
-		stripMeta(cm, true)
-		cm.Finalizers = nil
 		cm.BinaryData = nil
-		inGWNS := gatewayNamespace != "" && cm.Namespace == gatewayNamespace
-		if inGWNS && strings.HasPrefix(cm.Name, sshgwNamePrefix) {
+		isGWCM := gatewayNamespace != "" &&
+			cm.Namespace == gatewayNamespace &&
+			strings.HasPrefix(cm.Name, sshgwNamePrefix) &&
+			cm.Labels[naming.LabelManagedBy] == naming.ManagedBy
+		stripMeta(cm, !isGWCM)
+		if isGWCM {
+			if len(cm.Data) > 0 {
+				hashed := make(map[string]string, len(cm.Data))
+				for k, v := range cm.Data {
+					if isConfigMapDataDigest(v) {
+						hashed[k] = v
+					} else {
+						hashed[k] = configMapDataDigest(v)
+					}
+				}
+				cm.Data = hashed
+			}
 			return cm, nil
 		}
+		cm.Finalizers = nil
 		cm.Data = filterConfigMapKeys(cm.Data, hasAuthorizedKeysLabel(cm.Labels))
 		return cm, nil
 	}
@@ -200,6 +278,7 @@ func transformService(gatewayNamespace string) toolscache.TransformFunc {
 		if inGWNS {
 			svc.Spec = corev1.ServiceSpec{
 				Type:                     svc.Spec.Type,
+				ClusterIP:                svc.Spec.ClusterIP,
 				Selector:                 svc.Spec.Selector,
 				ExternalTrafficPolicy:    svc.Spec.ExternalTrafficPolicy,
 				Ports:                    svc.Spec.Ports,
@@ -213,7 +292,10 @@ func transformService(gatewayNamespace string) toolscache.TransformFunc {
 				LoadBalancer: svc.Status.LoadBalancer,
 			}
 		} else {
-			svc.Spec = corev1.ServiceSpec{Type: svc.Spec.Type}
+			svc.Spec = corev1.ServiceSpec{
+				Type:      svc.Spec.Type,
+				ClusterIP: svc.Spec.ClusterIP,
+			}
 			svc.Status = corev1.ServiceStatus{}
 		}
 		return svc, nil
@@ -226,18 +308,19 @@ func transformSecret(gatewayNamespace string) toolscache.TransformFunc {
 		if !ok {
 			return obj, nil
 		}
-		inGWNS := gatewayNamespace != "" && sec.Namespace == gatewayNamespace
-		isIdentity := inGWNS && sec.Name == naming.SSHIdentitySecretName
-		stripMeta(sec, !isIdentity)
-		sec.Finalizers = nil
 		sec.StringData = nil
-		if isIdentity {
-			sec.Data = filterSecretIdentityKeys(sec.Data)
+		inGWNS := gatewayNamespace != "" && sec.Namespace == gatewayNamespace
+		if inGWNS {
+			// Preserve Finalizers, Annotations (minus last-applied), and all Data keys
+			// on Secrets in the gateway namespace (sshgw-identity, hostkeys, extra hostkeys).
+			stripMeta(sec, false)
 			return sec, nil
 		}
+		stripMeta(sec, true)
+		sec.Finalizers = nil
 		isHostKey := strings.HasSuffix(sec.Name, hostKeySecretSuffix)
 		labeled := hasAuthorizedKeysLabel(sec.Labels)
-		sec.Data = filterSecretKeys(sec.Data, inGWNS, isHostKey, labeled)
+		sec.Data = filterSecretKeys(sec.Data, isHostKey, labeled)
 		return sec, nil
 	}
 }
@@ -262,30 +345,13 @@ func filterConfigMapKeys(data map[string]string, labeled bool) map[string]string
 	return keep
 }
 
-func filterSecretIdentityKeys(data map[string][]byte) map[string][]byte {
-	if len(data) == 0 {
-		return nil
-	}
-	var keep map[string][]byte
-	for _, k := range identitySecretKeys {
-		if v, exists := data[k]; exists {
-			if keep == nil {
-				keep = make(map[string][]byte, len(identitySecretKeys))
-			}
-			keep[k] = v
-		}
-	}
-	return keep
-}
-
-func filterSecretKeys(data map[string][]byte, inGWNS, isHostKey, labeled bool) map[string][]byte {
+func filterSecretKeys(data map[string][]byte, isHostKey, labeled bool) map[string][]byte {
 	if len(data) == 0 {
 		return nil
 	}
 	var keep map[string][]byte
 	for k, v := range data {
-		keepKey := (inGWNS && strings.HasPrefix(k, sshHostKeyPrefix)) ||
-			(isHostKey && k == sshgateway.SSHHostKeyKey) ||
+		keepKey := (isHostKey && k == sshgateway.SSHHostKeyKey) ||
 			shouldKeepAuthorizedKeysBytes(labeled, k, v)
 		if keepKey {
 			if keep == nil {
@@ -297,18 +363,32 @@ func filterSecretKeys(data map[string][]byte, inGWNS, isHostKey, labeled bool) m
 	return keep
 }
 
+func hasPrivateKeyPEMString(s string) bool {
+	return strings.Contains(s, pemBeginMarker) && strings.Contains(s, privateKeyPEMMarker)
+}
+
+func hasPrivateKeyPEMBytes(b []byte) bool {
+	return bytes.Contains(b, pemBeginBytes) && bytes.Contains(b, privateKeyPEMBytes)
+}
+
 func shouldKeepAuthorizedKeysString(labeled bool, key, val string) bool {
-	if len(val) > maxCachedAuthKeysBytes || strings.Contains(val, privateKeyPEMMarker) {
+	if len(val) > maxCachedAuthKeysBytes || hasPrivateKeyPEMString(val) {
 		return false
 	}
-	return labeled || key == sshgateway.DefaultAuthorizedKeysDataKey || hasSSHPublicKeyToken(val)
+	if labeled {
+		return true
+	}
+	return key == sshgateway.DefaultAuthorizedKeysDataKey || hasSSHPublicKeyToken(val)
 }
 
 func shouldKeepAuthorizedKeysBytes(labeled bool, key string, val []byte) bool {
-	if len(val) > maxCachedAuthKeysBytes || bytes.Contains(val, privateKeyPEMBytes) {
+	if len(val) > maxCachedAuthKeysBytes || hasPrivateKeyPEMBytes(val) {
 		return false
 	}
-	return labeled || key == sshgateway.DefaultAuthorizedKeysDataKey || hasSSHPublicKeyTokenBytes(val)
+	if labeled {
+		return true
+	}
+	return key == sshgateway.DefaultAuthorizedKeysDataKey || hasSSHPublicKeyTokenBytes(val)
 }
 
 func hasSSHPublicKeyToken(s string) bool {
