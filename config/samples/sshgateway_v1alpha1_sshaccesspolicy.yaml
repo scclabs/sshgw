@@ -1,0 +1,29 @@
+apiVersion: sshgw.scclabs.dev/v1alpha1
+kind: SSHAccessPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: sshgw
+    app.kubernetes.io/managed-by: kustomize
+  name: namespace-ip-whitelist
+  # Placed in the target backend Service's namespace. Applies to all SSH
+  # connections targeting Services in this namespace (including cross-namespace
+  # SSHRoutes authorized by an SSHReferenceGrant).
+  namespace: demo
+spec:
+  # AllowList (default): requires client IP to match allowedCIDRs; if all
+  # entries expire or allowedCIDRs is empty, matching backends fail closed.
+  # DenyOnly: enforces only deniedCIDRs without requiring an allowlist.
+  mode: AllowList
+  # Optional: omit to protect every backend Service in this namespace.
+  # targetServiceNames:
+  #   - app
+  allowedCIDRs:
+    - cidr: "203.0.113.0/24"
+      comment: "Office egress range"
+    # Temporary allowlist entry (automatically revoked after expiresAt):
+    # - cidr: "198.51.100.8/32"
+    #   comment: "On-call temporary access"
+    #   expiresAt: "2026-12-31T23:59:59Z"
+  deniedCIDRs:
+    - cidr: "203.0.113.99/32"
+      comment: "Blocked source IP"

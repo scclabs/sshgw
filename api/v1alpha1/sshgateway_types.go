@@ -222,6 +222,39 @@ type SSHGatewayFailToBanSpec struct {
 	IgnoreIPs []string `json:"ignoreIPs,omitempty"`
 }
 
+// SSHGatewayRateLimitSpec configures bounded-memory per-IP connection rate
+// limiting enforced in router.lua's sshpiper_on_new_connection callback to
+// mitigate external SSH port scanning and handshake floods.
+type SSHGatewayRateLimitSpec struct {
+	// enabled turns on per-IP connection rate limiting in router.lua.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// maxConnections is the maximum number of new connections permitted per
+	// client IP within window. Defaults to 20.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=10000
+	// +kubebuilder:default=20
+	// +optional
+	MaxConnections int32 `json:"maxConnections,omitempty"`
+	// window is the fixed rate-limit counting window (1s..1h). Defaults to 1m.
+	// +kubebuilder:default="1m"
+	// +optional
+	Window *metav1.Duration `json:"window,omitempty"`
+	// maxTrackedIPs caps the in-memory tracking table size in router.lua to
+	// prevent OOM under botnet random-IP floods. Defaults to 8192.
+	// +kubebuilder:validation:Minimum=64
+	// +kubebuilder:validation:Maximum=65536
+	// +kubebuilder:default=8192
+	// +optional
+	MaxTrackedIPs int32 `json:"maxTrackedIPs,omitempty"`
+	// ignoreIPs lists client IPs or CIDRs exempt from rate limiting. Loopback
+	// addresses (127.0.0.1/32, ::1/128) and the node host IP are always ignored
+	// automatically so kubelet probes are never throttled.
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	IgnoreIPs []string `json:"ignoreIPs,omitempty"`
+}
+
 // SSHGatewayProxyProtocolSpec configures PROXY protocol header parsing on sshpiperd.
 // +kubebuilder:validation:XValidation:rule="!(has(self.enabled) && self.enabled) || (has(self.allowedAddresses) && size(self.allowedAddresses) > 0)",message="allowedAddresses must be non-empty when proxyProtocol is enabled"
 type SSHGatewayProxyProtocolSpec struct {
@@ -429,6 +462,24 @@ type SSHGatewaySpec struct {
 	// failToBan configures the sshpiperd failtoban brute-force protection plugin.
 	// +optional
 	FailToBan *SSHGatewayFailToBanSpec `json:"failToBan,omitempty"`
+	// allowedCIDRs restricts incoming client source IPv4/IPv6 CIDRs at the
+	// gateway level, enforced fail-closed by router.lua in
+	// sshpiper_on_new_connection (works with LoadBalancer, NodePort, and
+	// ClusterIP + PROXY protocol). Empty allows all sources not matched by
+	// deniedCIDRs.
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	AllowedCIDRs []string `json:"allowedCIDRs,omitempty"`
+	// deniedCIDRs blocks incoming client source IPv4/IPv6 CIDRs at the gateway
+	// level, enforced fail-closed by router.lua in sshpiper_on_new_connection
+	// (takes precedence over allowedCIDRs).
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	DeniedCIDRs []string `json:"deniedCIDRs,omitempty"`
+	// rateLimit configures bounded-memory per-IP connection rate limiting in
+	// router.lua's sshpiper_on_new_connection callback.
+	// +optional
+	RateLimit *SSHGatewayRateLimitSpec `json:"rateLimit,omitempty"`
 	// bannerText sets the SSH pre-authentication banner sent by sshpiperd.
 	// +kubebuilder:validation:MaxLength=4096
 	// +optional

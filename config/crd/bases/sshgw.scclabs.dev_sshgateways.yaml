@@ -976,6 +976,17 @@ spec:
                         x-kubernetes-list-type: atomic
                     type: object
                 type: object
+              allowedCIDRs:
+                description: |-
+                  allowedCIDRs restricts incoming client source IPv4/IPv6 CIDRs at the
+                  gateway level, enforced fail-closed by router.lua in
+                  sshpiper_on_new_connection (works with LoadBalancer, NodePort, and
+                  ClusterIP + PROXY protocol). Empty allows all sources not matched by
+                  deniedCIDRs.
+                items:
+                  type: string
+                maxItems: 64
+                type: array
               audit:
                 description: audit configures sshpiperd session screen recording.
                 properties:
@@ -1031,6 +1042,15 @@ spec:
                   by sshpiperd.
                 maxLength: 4096
                 type: string
+              deniedCIDRs:
+                description: |-
+                  deniedCIDRs blocks incoming client source IPv4/IPv6 CIDRs at the gateway
+                  level, enforced fail-closed by router.lua in sshpiper_on_new_connection
+                  (takes precedence over allowedCIDRs).
+                items:
+                  type: string
+                maxItems: 64
+                type: array
               externalHost:
                 description: |-
                   externalHost is the public hostname or host:port clients connect to
@@ -1829,6 +1849,48 @@ spec:
                     enabled
                   rule: '!(has(self.enabled) && self.enabled) || (has(self.allowedAddresses)
                     && size(self.allowedAddresses) > 0)'
+              rateLimit:
+                description: |-
+                  rateLimit configures bounded-memory per-IP connection rate limiting in
+                  router.lua's sshpiper_on_new_connection callback.
+                properties:
+                  enabled:
+                    description: enabled turns on per-IP connection rate limiting
+                      in router.lua.
+                    type: boolean
+                  ignoreIPs:
+                    description: |-
+                      ignoreIPs lists client IPs or CIDRs exempt from rate limiting. Loopback
+                      addresses (127.0.0.1/32, ::1/128) and the node host IP are always ignored
+                      automatically so kubelet probes are never throttled.
+                    items:
+                      type: string
+                    maxItems: 64
+                    type: array
+                  maxConnections:
+                    default: 20
+                    description: |-
+                      maxConnections is the maximum number of new connections permitted per
+                      client IP within window. Defaults to 20.
+                    format: int32
+                    maximum: 10000
+                    minimum: 1
+                    type: integer
+                  maxTrackedIPs:
+                    default: 8192
+                    description: |-
+                      maxTrackedIPs caps the in-memory tracking table size in router.lua to
+                      prevent OOM under botnet random-IP floods. Defaults to 8192.
+                    format: int32
+                    maximum: 65536
+                    minimum: 64
+                    type: integer
+                  window:
+                    default: 1m
+                    description: window is the fixed rate-limit counting window (1s..1h).
+                      Defaults to 1m.
+                    type: string
+                type: object
               replicas:
                 default: 1
                 description: replicas is the number of sshpiper gateway pods to run.

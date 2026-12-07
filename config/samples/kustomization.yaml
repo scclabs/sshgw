@@ -4,4 +4,5 @@ resources:
 - sshgateway_v1alpha1_sshroute.yaml
 - sshgateway_v1alpha1_sshgatewayclass.yaml
 - sshgateway_v1alpha1_sshreferencegrant.yaml
+- sshgateway_v1alpha1_sshaccesspolicy.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

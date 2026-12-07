@@ -755,8 +755,8 @@ func TestReg_GatewayNameLengthAndDNS1035Validation(t *testing.T) {
 
 func TestReg_CacheOptionsSingleNamespaceAndConfigMapHashMatch(t *testing.T) {
 	opts := CacheOptions(configNamespace, testTenantNS)
-	if len(opts.ByObject) != 9 {
-		t.Fatalf("single-namespace CacheOptions ByObject count = %d, want 9", len(opts.ByObject))
+	if len(opts.ByObject) != 10 {
+		t.Fatalf("single-namespace CacheOptions ByObject count = %d, want 10", len(opts.ByObject))
 	}
 	for obj, byObj := range opts.ByObject {
 		switch obj.(type) {
@@ -770,7 +770,7 @@ func TestReg_CacheOptionsSingleNamespaceAndConfigMapHashMatch(t *testing.T) {
 				t.Fatalf("%T Namespaces missing %s: %v", obj, configNamespace, byObj.Namespaces)
 			}
 		case *corev1.ConfigMap, *corev1.Service, *corev1.Secret,
-			*v1.SSHRoute, *v1.SSHGateway, *v1.SSHReferenceGrant:
+			*v1.SSHRoute, *v1.SSHGateway, *v1.SSHReferenceGrant, *v1.SSHAccessPolicy:
 			if len(byObj.Namespaces) != 2 {
 				t.Fatalf("%T Namespaces = %v, want {%s, %s}", obj, byObj.Namespaces, configNamespace, testTenantNS)
 			}

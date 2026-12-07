@@ -29,7 +29,7 @@ kubectl -n sshgw-system get secret sshgw-main-hostkey \
 | --- | --- | --- | --- |
 | `SSHGateway` | `HostKeyCreated` | Normal | 首次创建 `sshgw-<gateway>-hostkey` Secret |
 | `SSHGateway` | `ConfigShardsChanged` | Normal | 网关分片数发生变化（如 `1 → 2`、`2 → 4`） |
-| `SSHGateway` / `SSHGatewayClass` | 条件 Reason（`Accepted`/`Ready`/`ConfigTooLarge` 等） | Normal / Warning | 状态条件发生转换 |
+| `SSHGateway` / `SSHGatewayClass` / `SSHAccessPolicy` | 条件 Reason（`Accepted`/`Ready`/`Disabled`/`InvalidCIDR`/`ConfigTooLarge` 等） | Normal / Warning | 状态条件发生转换 |
 | `Secret/sshgw-identity` | `IdentityKeyCreated` | Normal | 首次创建 `sshgw-identity` Secret |
 | `Secret/sshgw-identity` | `IdentityKeyPrepared` / `IdentityKeyPromoted` / `IdentityKeyFinalized` | Normal | 三阶段身份密钥轮换推进成功 |
 | `Secret/sshgw-identity` | `IdentityKeyRotationRejected` | Warning | 轮换前置条件不满足或注解动作非法 |
@@ -97,7 +97,8 @@ OpenSSH 与 Go `ssh.ServerConfig.AddHostKey` 为每种主机密钥算法仅保�
 
 ## 安全、审计与大规模调优
 
-- **`externalTrafficPolicy: Local`（来源 CIDR ACL 与 `failToBan` 必需）**：`SSHRoute` 的 `allowedCIDRs`/`deniedCIDRs`（由 `router.lua` 在认证阶段 fail-closed 强制执行）以及 `failToBan` 均依赖真实客户端源 IP。对于 `LoadBalancer`/`NodePort` Service 必须保持 `externalTrafficPolicy: Local`（默认）；若设为 `Cluster`，kube-proxy 会将来源 IP SNAT 为节点 IP，导致 CIDR ACL 误拦截/误放行以及 `failToBan` 封禁节点 IP。若网关位于 L4 负载均衡器或代理之后（如 `ClusterIP` 配合上游代理），请启用 `spec.proxyProtocol` 并配置可信代理网段 `allowedAddresses`。
+- **`externalTrafficPolicy: Local`（来源 CIDR ACL、`SSHAccessPolicy`、`rateLimit` 与 `failToBan` 必需）**：网关级 `allowedCIDRs`/`deniedCIDRs`、目标命名空间 `SSHAccessPolicy`、`SSHRoute` 规则 CIDR（均由 `router.lua` fail-closed 强制执行）、`rateLimit` 以及 `failToBan` 均依赖真实客户端源 IP。对于 `LoadBalancer`/`NodePort` Service 必须保持 `externalTrafficPolicy: Local`（默认）；若设为 `Cluster`，kube-proxy 会将来源 IP SNAT 为节点 IP，导致 CIDR ACL 误拦截/误放行以及 `rateLimit`/`failToBan` 误封节点 IP。若网关位于 L4 负载均衡器或代理之后（如 `ClusterIP` 配合上游代理），请启用 `spec.proxyProtocol` 并配置可信代理网段 `allowedAddresses`。
+- **公网抗扫描基线（单公网入口推荐）**：公网暴露的 `SSHGateway` 建议开启 `spec.rateLimit`（例如 `maxConnections: 20, window: 1m, maxTrackedIPs: 8192`，自动豁免 `127.0.0.1/32`、`::1/128` 与 `$(HOST_IP)`）、`spec.failToBan`、`spec.networkPolicy.enabled: true`，将 `spec.loginGraceTime` 收紧至 `10s`–`15s`，并适当上调 `spec.resources`（如 `requests: 100m/64Mi`、`limits: 1000m/256Mi`）与 `replicas >= 2`；可随时通过 `SSHGateway.spec.deniedCIDRs` 在 `sshpiper_on_new_connection` 极早期秒级封禁恶意扫描网段；需按命名空间管控来源 IP 时，在目标后端命名空间创建 `SSHAccessPolicy`（支持 `expiresAt` 临时放行，全部过期后自动 fail-closed）。
 - **`failToBan`**：已自动将 `127.0.0.1/32`、`::1/128` 及节点 `$(HOST_IP)` 加入白名单以保护 kubelet TCP 探针；如前端存在共享 NAT 出口 IP 或双栈辅助节点 IP，建议先开启 `logOnly: true` 观察日志或将其加入 `ignoreIPs`。
 - **`proxyProtocol`**：仅在上游四层代理（如 HAProxy、NLB、Nginx Stream）确实发送 PROXY protocol 头时启用，并将代理源网段填入 `allowedAddresses`；启用后绕过代理的直连握手会失败。
 - **`audit` 会话录屏**：录屏保存在容器 `/var/log/sshpiper/recordings`（`usernameAsSubdir: true` 时按用户名分子目录），`asciicast` 可用 `asciinema play` 回放，`typescript` 可用 `scriptreplay` 回放。生产持久化请使用 `persistentVolumeClaimName`（多副本需 `ReadWriteMany` PVC；单副本挂 PVC 时 Deployment 自动采用 `Recreate` 策略）。
@@ -112,7 +113,7 @@ OpenSSH 与 Go `ssh.ServerConfig.AddHostKey` 为每种主机密钥算法仅保�
 | 现象 | 排查方向 |
 | --- | --- |
 | `ssh: handshake failed: no matching keys` / `Permission denied` | 客户端公钥是否在 `authorizedKeys` 或 `authorizedKeysFrom` 中；是否被 `failToBan` 临时封禁。 |
-| 连接被 Lua 路由/CIDR ACL 拒绝 | 查看 `kubectl -n sshgw-system logs deploy/sshgw-<gateway>` 与分片 `routes-00.dat` 内容；核对 `allowedCIDRs`/`deniedCIDRs`；若经 `Cluster` 流量策略或未启用 `proxyProtocol` 导致看到节点/代理 IP，请切换 `externalTrafficPolicy: Local` 或启用 `proxyProtocol`；若提示分片不可读或格式非法，检查主分片 ConfigMap `sshgw-<gateway>` 是否包含完整 `router.lua` 与 `routes-00.dat`。 |
+| 连接被 Lua 路由/CIDR ACL/限流拒绝 | 查看 `kubectl -n sshgw-system logs deploy/sshgw-<gateway>` 与分片 `routes-00.dat`（含 `G`/`L`/`P`/`R` 记录）；核对网关级 `allowedCIDRs`/`deniedCIDRs`/`rateLimit`、目标命名空间 `kubectl get sap -n <backend-ns>`（注意 `AllowList` 所有临时 `expiresAt` 过期或配置非法时会输出 `P ... NONE` 强制 fail-closed）以及路由级 `allowedCIDRs`/`deniedCIDRs`；若经 `Cluster` 流量策略或未启用 `proxyProtocol` 导致看到节点/代理 IP，请切换 `externalTrafficPolicy: Local` 或启用 `proxyProtocol`。 |
 | 连接被拒绝或握手超时 | `kubectl -n sshgw-system logs deploy/sshgw-<gateway>`；确认 `SSHGateway` 为 `Ready=True`、Service 有地址；若启用 `proxyProtocol`，核对上游代理源 IP 是否在 `allowedAddresses` 且确实发送了 PROXY 头。 |
 | 路由未生效（`Accepted=False`） | `kubectl describe sshroute` 查看条件 reason：`ParentNotAccepted`（目标父网关未就绪/被拒）、`Disabled`（路由或全部规则已停用）、`Expired`（超过 `expiresAt`）、`UsernameConflict`（用户名被更早创建的路由占用，或同一路由跨规则重复）、`ConfigTooLarge`（单条规则序列化超过 64 KiB）、`Invalid`、`InvalidAuthorizedKeys`（含 RSA 不在 2048–8192 位）、`InvalidCIDR`、`NotAllowedByListeners`、`NoMatchingParent`。 |
 | `ResolvedRefs=False` | 查看 reason：`RefNotPermitted`（跨命名空间后端缺少目标命名空间的 `SSHReferenceGrant`，或后端 `username`/`port` 不在授权范围内）、`BackendNotFound`（后端 Service 缺失或为 `ExternalName`）、`HostKeyNotFound`（内联 `hostKey` 非法或 `<service>-hostkey` 缺失）、`AuthorizedKeysSourceNotFound`（同命名空间 `authorizedKeysFrom` 引用的 ConfigMap/`type: Opaque` Secret 或 key 不存在；确保外部源带有 `sshgw.scclabs.dev/authorized-keys: "true"` 标签以免非法公钥内容被缓存裁剪）。 |
@@ -128,11 +129,13 @@ kubectl get sshgw -A                           # 查看仍存在的自定义资�
 kubectl delete sshgateway --all -A
 kubectl delete sshroute --all -A
 kubectl delete sshreferencegrant --all -A
+kubectl delete sshaccesspolicy --all -A
 kubectl delete crd \
   sshgatewayclasses.sshgw.scclabs.dev \
   sshgateways.sshgw.scclabs.dev \
   sshroutes.sshgw.scclabs.dev \
-  sshreferencegrants.sshgw.scclabs.dev
+  sshreferencegrants.sshgw.scclabs.dev \
+  sshaccesspolicies.sshgw.scclabs.dev
 ```
 
-删除 `SSHGateway` 会级联删除其 `Deployment`、`Service`、`sshgw-<gateway>-metrics` Service、所有分片 `ConfigMap`、`PodDisruptionBudget`、`NetworkPolicy` 与主机密钥 Secret；`sshgw-identity`、外部 `extraHostKeySecretName`、审计 PVC 与 `SSHReferenceGrant` 不归属单个网关，需在确认无依赖后手动清理。
+删除 `SSHGateway` 会级联删除其 `Deployment`、`Service`、`sshgw-<gateway>-metrics` Service、所有分片 `ConfigMap`、`PodDisruptionBudget`、`NetworkPolicy` 与主机密钥 Secret；`sshgw-identity`、外部 `extraHostKeySecretName`、审计 PVC、`SSHReferenceGrant` 与 `SSHAccessPolicy` 不归属单个网关，需在确认无依赖后手动清理。

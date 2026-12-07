@@ -178,6 +178,11 @@ func CacheOptions(gatewayNamespace, watchNamespace string) cache.Options {
 			Transform:             stripCommonMeta,
 			UnsafeDisableDeepCopy: new(true),
 		},
+		&v1.SSHAccessPolicy{}: {
+			Namespaces:            watchNS,
+			Transform:             stripCommonMeta,
+			UnsafeDisableDeepCopy: new(true),
+		},
 	}
 
 	if watchNamespace == "" {

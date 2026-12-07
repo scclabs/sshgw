@@ -80,6 +80,12 @@ func referenceGrantSpecChangedPredicate() predicate.Predicate {
 	})
 }
 
+func accessPolicySpecChangedPredicate() predicate.Predicate {
+	return updatePredicate(func(oldPol, newPol *v1.SSHAccessPolicy) bool {
+		return !equality.Semantic.DeepEqual(oldPol.Spec, newPol.Spec)
+	})
+}
+
 func serviceSpecChangedPredicate() predicate.Predicate {
 	return updatePredicate(func(oldSvc, newSvc *corev1.Service) bool {
 		return oldSvc.Spec.Type != newSvc.Spec.Type

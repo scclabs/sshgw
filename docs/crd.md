@@ -129,6 +129,13 @@ spec:
 | `spec.failToBan.banDuration` | `60m` | 封禁时长（CRD 默认 `60m`，需 `> 0`）。 |
 | `spec.failToBan.logOnly` | `false` | 仅记录告警日志不实际阻断（建议上线前先观察）。 |
 | `spec.failToBan.ignoreIPs` | 空 | 额外白名单 IP/CIDR（≤64）。 |
+| `spec.allowedCIDRs` | 空 | 网关级允许的客户端源 IPv4/IPv6 CIDR（≤64），由 `router.lua` 在 `sshpiper_on_new_connection` 阶段 fail-closed 强制执行（适用于 `LoadBalancer`、`NodePort` 及 `ClusterIP + proxyProtocol`）；为空表示不限制（受 `deniedCIDRs` 约束）。 |
+| `spec.deniedCIDRs` | 空 | 网关级拒绝的客户端源 IPv4/IPv6 CIDR（≤64），**优先于** `allowedCIDRs`，在连接极早期直接阻断恶意网段。 |
+| `spec.rateLimit.enabled` | `false` | 是否启用 `router.lua` 有界内存单 IP 建连频率限制（`sshpiper_on_new_connection` 阶段生效，自动忽略 `127.0.0.1/32`、`::1/128` 与节点 `HOST_IP`）。 |
+| `spec.rateLimit.maxConnections` | `20` | 单 IP 在单个时间窗口内允许的最大新建连接数（1–10000）。 |
+| `spec.rateLimit.window` | `1m` | 限流统计窗口时长（整秒，`1s`–`1h`）。 |
+| `spec.rateLimit.maxTrackedIPs` | `8192` | 内存限流表最大追踪 IP 数上限（64–65536），超限时优先清理过期项与低频项，防止随机 IP 洪水引发 OOM。 |
+| `spec.rateLimit.ignoreIPs` | 空 | 额外豁免限流的 IP/CIDR（≤64）。 |
 | `spec.extraHostKeySecretName` | 空 | 网关命名空间内附加主机密钥 `type: Opaque` Secret 名（≤253，不得为 `sshgw-identity` 或主主机密钥 Secret）。支持标准非 Ed25519 键名 `ssh_host_ecdsa_key` 或 `ssh_host_rsa_key`（同时兼容旧键名 `ssh_host_ed25519_key`）。因 OpenSSH/Go `AddHostKey` 每种算法仅保留一把主机密钥，**必须使用与主 ed25519 密钥不同的算法（ECDSA 或 RSA）**；传入 ed25519 会被拒绝。密钥变化时自动更新 `sshgw.scclabs.dev/hostkey-hash` 触发 Pod 滚动生效。 |
 | `spec.audit.enabled` | `false` | 是否启用会话录屏审计（写入容器 `/var/log/sshpiper/recordings`）。 |
 | `spec.audit.format` | `asciicast` | 录屏格式：`asciicast` 或 `typescript`。 |
@@ -188,6 +195,51 @@ spec:
       ports:
         - 22
 ```
+
+## SSHAccessPolicy
+
+命名空间作用域，简称 `sap`。放置于**目标后端 `Service` 所在命名空间**，用于强制约束所有访问该命名空间后端 `Service`（包括同命名空间 `SSHRoute` 以及经 `SSHReferenceGrant` 跨命名空间引用的 `SSHRoute`）的客户端源 IP。
+
+策略在数据面按 **网关级 CIDR ∧ 目标命名空间全部 `SSHAccessPolicy` ∧ 路由级 `SSHRouteRule` CIDR** 执行严格交集（AND）校验：租户在 `SSHRoute` 上只能进一步收紧、无法放宽命名空间级白名单。
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `spec.mode` | 否（默认 `AllowList`） | `AllowList`（显式白名单模式：若全部条目过期或列表为空，则 **fail-closed 拒绝一切连接**，绝不退化为公网放行）或 `DenyOnly`（仅执行 `deniedCIDRs`，**CEL 校验**：此时禁止配置 `allowedCIDRs`）。 |
+| `spec.disabled` | 否（默认 `false`） | 为 `true` 时临时停用该策略（`Accepted=False`，`Disabled`）而不删除对象。 |
+| `spec.targetServiceNames` | 否（≤64） | 可选限定仅作用于本命名空间内指定名称的后端 `Service`（DNS 标签 ≤63）；留空表示对本命名空间内**全部后端 `Service`** 生效。 |
+| `spec.allowedCIDRs` | 否（≤64） | 允许的客户端源 IPv4/IPv6 CIDR 条目列表（仅 `AllowList` 模式）：每项含 `cidr`（≤64）、可选 `comment`（≤256）与可选 RFC3339 `expiresAt`（到期后自动失效并由控制器按最近到期时间自动触发重规划）。 |
+| `spec.deniedCIDRs` | 否（≤64） | 拒绝的客户端源 IPv4/IPv6 CIDR 条目列表（**优先于** `allowedCIDRs`），同样支持可选 `comment` 与 `expiresAt`。 |
+
+> **故障安全（Fail-Closed）保证**：若 `SSHAccessPolicy` 存在非法 CIDR 或非法字段，控制器将报告 `Accepted=False`（`InvalidCIDR`/`Invalid`）并在数据面对匹配后端强制 fail-closed（`NONE` 拒绝全部连接），防止配置笔误导致安全策略被静默绕过。
+
+示例（固定办公网白名单 + 临时排障自动过期）：
+
+```yaml
+apiVersion: sshgw.scclabs.dev/v1alpha1
+kind: SSHAccessPolicy
+metadata:
+  name: namespace-ip-whitelist
+  namespace: demo
+spec:
+  mode: AllowList
+  allowedCIDRs:
+    - cidr: "203.0.113.0/24"
+      comment: "办公网固定出口"
+    - cidr: "198.51.100.8/32"
+      comment: "临时排障自动失效"
+      expiresAt: "2026-12-31T23:59:59Z"
+  deniedCIDRs:
+    - cidr: "203.0.113.99/32"
+      comment: "异常出口封禁"
+```
+
+### `SSHAccessPolicy.status`
+
+| 字段 | 说明 |
+| --- | --- |
+| `activeAllowedCIDRs` | 当前未过期且生效的去重 `allowedCIDRs` 数量。 |
+| `activeDeniedCIDRs` | 当前未过期且生效的去重 `deniedCIDRs` 数量。 |
+| `conditions` | `Accepted`（Reason：`Accepted`、`Disabled`、`InvalidCIDR`、`Invalid`）。 |
 
 ## 后端主机公钥（`hostKey` 与 `<service>-hostkey` Secret）
 

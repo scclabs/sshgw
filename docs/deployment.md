@@ -2,7 +2,7 @@
 
 ## 前置依赖
 
-- **Kubernetes 1.30+ 集群**（用于 CRD CEL 准入校验，含 `isIP()`），除本算子自身 4 个 CRD 外无需其他集群 CRD。
+- **Kubernetes 1.30+ 集群**（用于 CRD CEL 准入校验，含 `isIP()`），除本算子自身 5 个 CRD 外无需其他集群 CRD。
 - 后端工作负载由用户或集群工作负载自行提供：在同命名空间（或经目标命名空间 `SSHReferenceGrant` 授权的命名空间）中暴露 `sshd` 的 `Service`，提供后端主机公钥（内联在 `SSHRoute` 的 `backendRefs[].hostKey`，或通过后端命名空间的 `<service>-hostkey` Secret 的 `ssh_host_ed25519_key` 提供），且后端 `sshd` 信任 `sshgw-identity` 的 `ssh-publickey`（或 `authorized-publickeys`）。
 - `LoadBalancer` 类型需要集群具备负载均衡实现（如云厂商 LB 或 MetalLB）；否则使用 `NodePort`/`ClusterIP` 并自行暴露。
 
@@ -16,7 +16,7 @@ helm install sshgw oci://ghcr.io/scclabs/charts/sshgw \
   --namespace sshgw-system --create-namespace
 ```
 
-安装后确认控制器就绪且 4 个 CRD 已注册：
+安装后确认控制器就绪且 5 个 CRD 已注册：
 
 ```bash
 kubectl -n sshgw-system rollout status deploy/sshgw-controller-manager
@@ -56,8 +56,8 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | `gateway.namespace` | `""`（跟随 `.Release.Namespace`） | `SSHGateway` 与 `sshgw-identity` 所在命名空间，渲染为 `--gateway-namespace`。 |
 | `gateway.image` | `ghcr.io/tg123/sshpiperd:full-v1.6.3` | 每个网关运行的 sshpiper 镜像，渲染为 `--gateway-image`。必须是包含 `lua`/`metrics`/`failtoban` 插件的 `full` 变体。 |
 | `gatewayClass.create` / `name` / `description` | `false` / `sshgw` / 说明 | 是否由 Chart 创建默认 `SSHGatewayClass`（CRD 已存在或升级时按需开启；新建 `SSHGateway` 亦可省略 `spec.gatewayClassName`）。 |
-| `rbac.namespaced` | `false` | `false` 时创建最小权限分离的只读 `ClusterRole`（全局读 `Namespace`/`Service`/`Secret`/`ConfigMap` 与 4 个 CRD、写状态子资源、`create;patch` `events` 与 `events.k8s.io/events`）+ 仅限 `gateway.namespace` 的写权限 `Role`（管理网关 `Deployment`/`Service`/`ConfigMap`/`Secret`/`PodDisruptionBudget`/`NetworkPolicy`）；`true` 时仅在 `gateway.namespace` 创建单命名空间 `Role`/`RoleBinding`，自动向控制器传入 `--watch-namespace=<gateway.namespace>`，并关闭集群级 `SSHGatewayClass` 与 `Namespace` Watch（同时跳过 `sshgatewayclass` 角色）。若安装者无集群级 RBAC 权限，还需同时设置 `metrics.secure=false` 或 `metrics.enabled=false`（否则 `metrics-auth-role` 会为 `TokenReview`/`SubjectAccessReview` 创建集群级 `ClusterRole`）及 `crd.enabled=false`（由集群管理员预先安装 CRD）。 |
-| `rbac.helpers.enabled` | `false` | 安装 4 个 CRD（`sshgatewayclass`/`sshgateway`/`sshroute`/`sshreferencegrant`）的 admin/editor/viewer 便捷角色（`rbac.namespaced=true` 时跳过集群级 `sshgatewayclass` 角色）。 |
+| `rbac.namespaced` | `false` | `false` 时创建最小权限分离的只读 `ClusterRole`（全局读 `Namespace`/`Service`/`Secret`/`ConfigMap` 与 5 个 CRD、写状态子资源、`create;patch` `events` 与 `events.k8s.io/events`）+ 仅限 `gateway.namespace` 的写权限 `Role`（管理网关 `Deployment`/`Service`/`ConfigMap`/`Secret`/`PodDisruptionBudget`/`NetworkPolicy`）；`true` 时仅在 `gateway.namespace` 创建单命名空间 `Role`/`RoleBinding`，自动向控制器传入 `--watch-namespace=<gateway.namespace>`，并关闭集群级 `SSHGatewayClass` 与 `Namespace` Watch（同时跳过 `sshgatewayclass` 角色）。若安装者无集群级 RBAC 权限，还需同时设置 `metrics.secure=false` 或 `metrics.enabled=false`（否则 `metrics-auth-role` 会为 `TokenReview`/`SubjectAccessReview` 创建集群级 `ClusterRole`）及 `crd.enabled=false`（由集群管理员预先安装 CRD）。 |
+| `rbac.helpers.enabled` | `false` | 安装 5 个 CRD（`sshgatewayclass`/`sshgateway`/`sshroute`/`sshreferencegrant`/`sshaccesspolicy`）的 admin/editor/viewer 便捷角色（`rbac.namespaced=true` 时跳过集群级 `sshgatewayclass` 角色）。 |
 | `serviceAccount.enabled` / `name` / `labels` / `annotations` | `true` / 生成 / 空 / 空 | 控制器 ServiceAccount 配置（`enabled=false` 时需显式设置 `name`）。 |
 | `crd.enabled` | `true` | 随 Chart 安装 CRD。 |
 | `crd.keep` | `true` | 卸载时保留 CRD（避免级联删除所有 CR）。 |
@@ -71,7 +71,7 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | `prometheus.gatewayMonitor.interval` / `labels` / `annotations` | 空 | 数据面 `ServiceMonitor` 的抓取周期、附加标签与注解。 |
 | `networkPolicy.enabled` | `false` | 限制到控制器 Pod 的入站流量：始终放行健康探针端口（`manager.healthProbe.port`，默认 `8081`），并在 `metrics.enabled=true` 时仅允许带有标签 `metrics: enabled` 的命名空间访问指标端口（默认 `8443`）。网关数据面 `NetworkPolicy` 由 `SSHGateway.spec.networkPolicy` 独立控制。 |
 
-> **Kustomize 清单说明**：`config/rbac/` 与 Helm Chart 保持一致的最小权限分离策略（只读 `ClusterRole` + 仅限控制器命名空间的写权限 `Role`/`RoleBinding`），并同步包含全部 4 个 CRD（含 `sshreferencegrant`）的 admin/editor/viewer 便捷角色。
+> **Kustomize 清单说明**：`config/rbac/` 与 Helm Chart 保持一致的最小权限分离策略（只读 `ClusterRole` + 仅限控制器命名空间的写权限 `Role`/`RoleBinding`），并同步包含全部 5 个 CRD（含 `sshreferencegrant` 与 `sshaccesspolicy`）的 admin/editor/viewer 便捷角色。
 
 ## 监控与 Prometheus 指标
 

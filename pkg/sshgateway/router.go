@@ -32,6 +32,15 @@ type LuaRouteEntry struct {
 	KnownHostsLine string
 	AllowedCIDRs   []string
 	DeniedCIDRs    []string
+	AccessPolicies []AccessPolicy
+}
+
+// LuaShardOptions holds shard-0 gateway-level CIDR ACLs and optional per-IP
+// connection rate-limiting serialized into routes-00.dat.
+type LuaShardOptions struct {
+	GatewayAllowedCIDRs []string
+	GatewayDeniedCIDRs  []string
+	GatewayRateLimit    *RateLimit
 }
 
 // LuaShardKey returns the deterministic sharding key for a LuaRouteEntry.
@@ -42,6 +51,13 @@ func LuaShardKey(e LuaRouteEntry) string {
 	return ""
 }
 
+const luaPolicyDenyAllToken = "NONE"
+
+type luaPolicyRow struct {
+	allowToken string
+	denyCSV    string
+}
+
 type luaRouteRow struct {
 	usernamesCSV string
 	backend      string
@@ -50,15 +66,30 @@ type luaRouteRow struct {
 	hostKeyID    int
 	allowCSV     string
 	denyCSV      string
+	policyIDsCSV string
 }
 
 // MarshalLuaShard encodes a single compact shard ("routes-NN.dat") for the Lua
 // router plugin. Line 1 is the 64-char lowercase SHA-256 hex digest of lines
 // 2+. Shard 0 emits a header line "G\t<gwAllow>\t<gwDeny>\t<shardCount>" before
-// deduplicated keyset ("K"), hostkey ("H"), and route ("R") records.
+// deduplicated keyset ("K"), hostkey ("H"), policy ("P"), and route ("R") records.
 func MarshalLuaShard(
 	shardIndex, shardCount int,
 	gatewayAllowed, gatewayDenied []string,
+	entries []LuaRouteEntry,
+) ([]byte, error) {
+	return MarshalLuaShardWithOptions(shardIndex, shardCount, LuaShardOptions{
+		GatewayAllowedCIDRs: gatewayAllowed,
+		GatewayDeniedCIDRs:  gatewayDenied,
+	}, entries)
+}
+
+// MarshalLuaShardWithOptions encodes a single compact shard ("routes-NN.dat")
+// including optional shard-0 gateway rate-limit ("L") metadata and per-shard
+// deduplicated access-policy ("P") records.
+func MarshalLuaShardWithOptions(
+	shardIndex, shardCount int,
+	opts LuaShardOptions,
 	entries []LuaRouteEntry,
 ) ([]byte, error) {
 	if shardCount < 1 || shardCount > MaxConfigShards {
@@ -68,26 +99,32 @@ func MarshalLuaShard(
 		return nil, fmt.Errorf("marshal lua shard: invalid shardIndex %d for shardCount %d", shardIndex, shardCount)
 	}
 
-	var gwAllowCSV, gwDenyCSV string
+	var gwAllowCSV, gwDenyCSV, rateLimitLine string
 	if shardIndex == 0 {
 		var err error
-		gwAllowCSV, err = joinCleanCSV(gatewayAllowed, "gateway allowedCIDR")
+		gwAllowCSV, err = joinCleanCSV(opts.GatewayAllowedCIDRs, "gateway allowedCIDR")
 		if err != nil {
 			return nil, err
 		}
-		gwDenyCSV, err = joinCleanCSV(gatewayDenied, "gateway deniedCIDR")
+		gwDenyCSV, err = joinCleanCSV(opts.GatewayDeniedCIDRs, "gateway deniedCIDR")
+		if err != nil {
+			return nil, err
+		}
+		rateLimitLine, err = formatLuaRateLimitLine(opts.GatewayRateLimit)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	keysets, hostKeys, rows, err := prepareLuaShardRecords(entries)
+	keysets, hostKeys, policies, rows, err := prepareLuaShardRecords(entries)
 	if err != nil {
 		return nil, err
 	}
 
 	var body strings.Builder
-	body.Grow(estimatePreparedLuaShardBytes(shardIndex, gwAllowCSV, gwDenyCSV, keysets, hostKeys, rows))
+	body.Grow(estimatePreparedLuaShardBytes(
+		shardIndex, gwAllowCSV, gwDenyCSV, rateLimitLine, keysets, hostKeys, policies, rows,
+	))
 
 	if shardIndex == 0 {
 		body.WriteString("G\t")
@@ -97,6 +134,10 @@ func MarshalLuaShard(
 		body.WriteByte('\t')
 		body.WriteString(strconv.Itoa(shardCount))
 		body.WriteByte('\n')
+		if rateLimitLine != "" {
+			body.WriteString(rateLimitLine)
+			body.WriteByte('\n')
+		}
 	}
 	for id, ks := range keysets {
 		body.WriteString("K\t")
@@ -110,6 +151,15 @@ func MarshalLuaShard(
 		body.WriteString(strconv.Itoa(id))
 		body.WriteByte('\t')
 		body.WriteString(hk)
+		body.WriteByte('\n')
+	}
+	for id, pol := range policies {
+		body.WriteString("P\t")
+		body.WriteString(strconv.Itoa(id))
+		body.WriteByte('\t')
+		body.WriteString(pol.allowToken)
+		body.WriteByte('\t')
+		body.WriteString(pol.denyCSV)
 		body.WriteByte('\n')
 	}
 	for i := range rows {
@@ -128,6 +178,10 @@ func MarshalLuaShard(
 		body.WriteString(r.allowCSV)
 		body.WriteByte('\t')
 		body.WriteString(r.denyCSV)
+		if r.policyIDsCSV != "" {
+			body.WriteByte('\t')
+			body.WriteString(r.policyIDsCSV)
+		}
 		body.WriteByte('\n')
 	}
 
@@ -140,49 +194,80 @@ func MarshalLuaShard(
 	return out, nil
 }
 
-func prepareLuaShardRecords(entries []LuaRouteEntry) ([]string, []string, []luaRouteRow, error) {
+func formatLuaRateLimitLine(rl *RateLimit) (string, error) {
+	if rl == nil || rl.MaxConnections <= 0 {
+		return "", nil
+	}
+	if rl.WindowSeconds <= 0 {
+		return "", fmt.Errorf("marshal lua shard: invalid rateLimit windowSeconds %d", rl.WindowSeconds)
+	}
+	maxIPs := rl.MaxTrackedIPs
+	if maxIPs <= 0 {
+		maxIPs = DefaultRateLimitMaxTrackedIPs
+	}
+	ignoreCIDRs, err := ParseIPOrCIDRToCIDRList(rl.IgnoreCIDRs)
+	if err != nil {
+		return "", fmt.Errorf("marshal lua shard: invalid rateLimit ignoreCIDRs: %w", err)
+	}
+	ignoreCSV, err := joinCleanCSV(ignoreCIDRs, "rateLimit ignoreCIDR")
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("L\t%d\t%d\t%d\t%s", rl.MaxConnections, rl.WindowSeconds, maxIPs, ignoreCSV), nil
+}
+
+func prepareLuaShardRecords(
+	entries []LuaRouteEntry,
+) ([]string, []string, []luaPolicyRow, []luaRouteRow, error) {
 	if len(entries) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
 	keysetMap := make(map[string]int, min(len(entries), 256))
 	hostKeyMap := make(map[string]int, min(len(entries), 256))
+	policyMap := make(map[string]int, 16)
 	keysets := make([]string, 0, min(len(entries), 256))
 	hostKeys := make([]string, 0, min(len(entries), 256))
+	var policies []luaPolicyRow
 	rows := make([]luaRouteRow, 0, len(entries))
 
 	for i := range entries {
 		e := &entries[i]
 		if len(e.Usernames) == 0 {
-			return nil, nil, nil, errors.New("marshal lua shard: route entry has no usernames")
+			return nil, nil, nil, nil, errors.New("marshal lua shard: route entry has no usernames")
 		}
 		usersCSV, err := joinCleanCSV(e.Usernames, "username")
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		if e.Backend == "" || hasForbiddenTSVChars(e.Backend) {
-			return nil, nil, nil, fmt.Errorf("marshal lua shard: invalid backend %q", e.Backend)
+			return nil, nil, nil, nil, fmt.Errorf("marshal lua shard: invalid backend %q", e.Backend)
 		}
 		if e.BackendUser == "" || hasForbiddenTSVChars(e.BackendUser) {
-			return nil, nil, nil, fmt.Errorf("marshal lua shard: invalid backendUser %q", e.BackendUser)
+			return nil, nil, nil, nil, fmt.Errorf("marshal lua shard: invalid backendUser %q", e.BackendUser)
 		}
 		if len(e.WireKeysHex) == 0 {
-			return nil, nil, nil, errors.New("marshal lua shard: route entry has no wire keys")
+			return nil, nil, nil, nil, errors.New("marshal lua shard: route entry has no wire keys")
 		}
 		ksVal, err := joinWireKeysHex(e.WireKeysHex)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		if e.KnownHostsLine == "" || hasForbiddenTSVChars(e.KnownHostsLine) {
-			return nil, nil, nil, fmt.Errorf("marshal lua shard: invalid knownHostsLine %q", e.KnownHostsLine)
+			return nil, nil, nil, nil, fmt.Errorf("marshal lua shard: invalid knownHostsLine %q", e.KnownHostsLine)
 		}
 		allowCSV, err := joinCleanCSV(e.AllowedCIDRs, "allowedCIDR")
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		denyCSV, err := joinCleanCSV(e.DeniedCIDRs, "deniedCIDR")
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
+		policyIDsCSV, nextPolicies, err := encodeRoutePolicies(e.AccessPolicies, policyMap, policies)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		policies = nextPolicies
 
 		kid, ok := keysetMap[ksVal]
 		if !ok {
@@ -204,20 +289,81 @@ func prepareLuaShardRecords(entries []LuaRouteEntry) ([]string, []string, []luaR
 			hostKeyID:    hid,
 			allowCSV:     allowCSV,
 			denyCSV:      denyCSV,
+			policyIDsCSV: policyIDsCSV,
 		})
 	}
-	return keysets, hostKeys, rows, nil
+	return keysets, hostKeys, policies, rows, nil
+}
+
+func encodeRoutePolicies(
+	in []AccessPolicy,
+	policyMap map[string]int,
+	policies []luaPolicyRow,
+) (string, []luaPolicyRow, error) {
+	if len(in) == 0 {
+		return "", policies, nil
+	}
+	var b strings.Builder
+	var seen map[int]struct{}
+	if len(in) > 1 {
+		seen = make(map[int]struct{}, len(in))
+	}
+	for i := range in {
+		p := &in[i]
+		if !p.AllowListMode && len(p.AllowedCIDRs) == 0 && len(p.DeniedCIDRs) == 0 {
+			continue
+		}
+		var allowToken string
+		if p.AllowListMode && len(p.AllowedCIDRs) == 0 {
+			allowToken = luaPolicyDenyAllToken
+		} else {
+			var err error
+			allowToken, err = joinCleanCSV(p.AllowedCIDRs, "policy allowedCIDR")
+			if err != nil {
+				return "", nil, err
+			}
+			if allowToken == luaPolicyDenyAllToken {
+				return "", nil, errors.New("marshal lua shard: invalid policy allowedCIDR NONE")
+			}
+		}
+		denyCSV, err := joinCleanCSV(p.DeniedCIDRs, "policy deniedCIDR")
+		if err != nil {
+			return "", nil, err
+		}
+		dedupKey := allowToken + "\t" + denyCSV
+		pid, ok := policyMap[dedupKey]
+		if !ok {
+			pid = len(policies)
+			policyMap[dedupKey] = pid
+			policies = append(policies, luaPolicyRow{allowToken: allowToken, denyCSV: denyCSV})
+		}
+		if seen != nil {
+			if _, dup := seen[pid]; dup {
+				continue
+			}
+			seen[pid] = struct{}{}
+		}
+		if b.Len() > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.Itoa(pid))
+	}
+	return b.String(), policies, nil
 }
 
 func estimatePreparedLuaShardBytes(
 	shardIndex int,
-	gwAllowCSV, gwDenyCSV string,
+	gwAllowCSV, gwDenyCSV, rateLimitLine string,
 	keysets, hostKeys []string,
+	policies []luaPolicyRow,
 	rows []luaRouteRow,
 ) int {
 	n := 0
 	if shardIndex == 0 {
 		n += 16 + len(gwAllowCSV) + len(gwDenyCSV)
+		if rateLimitLine != "" {
+			n += len(rateLimitLine) + 1
+		}
 	}
 	for _, ks := range keysets {
 		n += 12 + len(ks)
@@ -225,9 +371,13 @@ func estimatePreparedLuaShardBytes(
 	for _, hk := range hostKeys {
 		n += 12 + len(hk)
 	}
+	for i := range policies {
+		n += 12 + len(policies[i].allowToken) + len(policies[i].denyCSV)
+	}
 	for i := range rows {
 		r := &rows[i]
-		n += 24 + len(r.usernamesCSV) + len(r.backend) + len(r.backendUser) + len(r.allowCSV) + len(r.denyCSV)
+		n += 24 + len(r.usernamesCSV) + len(r.backend) + len(r.backendUser) +
+			len(r.allowCSV) + len(r.denyCSV) + len(r.policyIDsCSV) + 1
 	}
 	return n
 }
@@ -279,14 +429,19 @@ func isValidLowerHexKey(s string) bool {
 // MarshalLuaSharded hash-partitions plan.LuaRoutes into a power-of-two number
 // of compact shards (1..MaxConfigShards), each at most maxShardBytes bytes.
 // When plan.LuaRoutes is empty, a single shard 0 ("routes-00.dat") carrying the
-// gateway header line is still emitted.
+// gateway header line (and optional rate-limit line) is still emitted.
 func MarshalLuaSharded(plan Plan, maxShardBytes int) ([]ConfigShard, error) {
 	if maxShardBytes <= 0 {
 		maxShardBytes = DefaultMaxShardBytes
 	}
+	opts := LuaShardOptions{
+		GatewayAllowedCIDRs: plan.GatewayAllowedCIDRs,
+		GatewayDeniedCIDRs:  plan.GatewayDeniedCIDRs,
+		GatewayRateLimit:    plan.GatewayRateLimit,
+	}
 	entries := plan.LuaRoutes
 	if len(entries) == 0 {
-		data, err := MarshalLuaShard(0, 1, plan.GatewayAllowedCIDRs, plan.GatewayDeniedCIDRs, nil)
+		data, err := MarshalLuaShardWithOptions(0, 1, opts, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -303,14 +458,14 @@ func MarshalLuaSharded(plan Plan, maxShardBytes int) ([]ConfigShard, error) {
 		}}, nil
 	}
 
-	estTotal := estimateLuaRouteEntriesBytes(entries, plan.GatewayAllowedCIDRs, plan.GatewayDeniedCIDRs)
+	estTotal := estimateLuaRouteEntriesBytes(entries, opts)
 	shardCount := 1
 	for shardCount < MaxConfigShards && estTotal > shardCount*maxShardBytes {
 		shardCount *= 2
 	}
 
 	for {
-		shards, overflow, err := tryMarshalLuaShards(plan, shardCount, maxShardBytes)
+		shards, overflow, err := tryMarshalLuaShards(plan, opts, shardCount, maxShardBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -327,7 +482,11 @@ func MarshalLuaSharded(plan Plan, maxShardBytes int) ([]ConfigShard, error) {
 	}
 }
 
-func tryMarshalLuaShards(plan Plan, shardCount, maxShardBytes int) ([]ConfigShard, bool, error) {
+func tryMarshalLuaShards(
+	plan Plan,
+	opts LuaShardOptions,
+	shardCount, maxShardBytes int,
+) ([]ConfigShard, bool, error) {
 	buckets := make([][]LuaRouteEntry, shardCount)
 	perCap := max(len(plan.LuaRoutes)/shardCount+4, 4)
 	for i := range buckets {
@@ -340,11 +499,11 @@ func tryMarshalLuaShards(plan Plan, shardCount, maxShardBytes int) ([]ConfigShar
 
 	shards := make([]ConfigShard, shardCount)
 	for i := range shardCount {
-		var gwAllow, gwDeny []string
+		var shardOpts LuaShardOptions
 		if i == 0 {
-			gwAllow, gwDeny = plan.GatewayAllowedCIDRs, plan.GatewayDeniedCIDRs
+			shardOpts = opts
 		}
-		data, err := MarshalLuaShard(i, shardCount, gwAllow, gwDeny, buckets[i])
+		data, err := MarshalLuaShardWithOptions(i, shardCount, shardOpts, buckets[i])
 		if err != nil {
 			return nil, false, err
 		}
@@ -360,17 +519,24 @@ func tryMarshalLuaShards(plan Plan, shardCount, maxShardBytes int) ([]ConfigShar
 	return shards, false, nil
 }
 
-func estimateLuaRouteEntriesBytes(entries []LuaRouteEntry, gwAllow, gwDeny []string) int {
+func estimateLuaRouteEntriesBytes(entries []LuaRouteEntry, opts LuaShardOptions) int {
 	total := 128
-	for _, c := range gwAllow {
+	for _, c := range opts.GatewayAllowedCIDRs {
 		total += len(c) + 1
 	}
-	for _, c := range gwDeny {
+	for _, c := range opts.GatewayDeniedCIDRs {
 		total += len(c) + 1
 	}
-	// Deduplicate keyset/hostkey lengths across entries for a tight estimate.
+	if opts.GatewayRateLimit != nil && opts.GatewayRateLimit.MaxConnections > 0 {
+		total += 32
+		for _, c := range opts.GatewayRateLimit.IgnoreCIDRs {
+			total += len(c) + 5
+		}
+	}
+	// Deduplicate keyset/hostkey/policy lengths across entries for a tight estimate.
 	seenKeys := make(map[string]struct{}, min(len(entries), 128))
 	seenHosts := make(map[string]struct{}, min(len(entries), 128))
+	seenPolicies := make(map[string]struct{}, 16)
 	for i := range entries {
 		e := &entries[i]
 		total += 28 + len(e.Backend) + len(e.BackendUser)
@@ -396,6 +562,14 @@ func estimateLuaRouteEntriesBytes(entries []LuaRouteEntry, gwAllow, gwDeny []str
 		if _, ok := seenHosts[e.KnownHostsLine]; !ok {
 			seenHosts[e.KnownHostsLine] = struct{}{}
 			total += 12 + len(e.KnownHostsLine)
+		}
+		for j := range e.AccessPolicies {
+			total += 4
+			pk := accessPolicyKey(e.AccessPolicies[j])
+			if _, ok := seenPolicies[pk]; !ok {
+				seenPolicies[pk] = struct{}{}
+				total += 12 + len(pk)
+			}
 		}
 	}
 	return total
@@ -472,6 +646,13 @@ local state = {
   users = {},
   gw_allow = nil,
   gw_deny = nil,
+  gw_rate = nil,
+  gw_rate_sig = "",
+  rl_buckets = {},
+  rl_count = 0,
+  host_ip_loaded = false,
+  host_ip_fam = nil,
+  host_ip_val = nil,
   load_err = "route config not loaded",
   id_checked_at = -1,
   identity_pem = nil,
@@ -813,6 +994,187 @@ local function parse_conn_ip(conn)
   return fam, ip, nil
 end
 
+local function ip_equal(fam1, ip1, fam2, ip2)
+  if fam1 ~= fam2 then
+    return false
+  end
+  if fam1 == 4 then
+    return ip1 == ip2
+  end
+  for i = 1, 8 do
+    if ip1[i] ~= ip2[i] then
+      return false
+    end
+  end
+  return true
+end
+
+local function is_loopback_ip(fam, ip)
+  if fam == 4 then
+    return ip == 2130706433
+  end
+  return ip[1] == 0 and ip[2] == 0 and ip[3] == 0 and ip[4] == 0 and
+    ip[5] == 0 and ip[6] == 0 and ip[7] == 0 and ip[8] == 1
+end
+
+local function ensure_host_ip()
+  if state.host_ip_loaded then
+    return
+  end
+  state.host_ip_loaded = true
+  if os and type(os.getenv) == "function" then
+    local raw = os.getenv("HOST_IP")
+    if type(raw) == "string" and raw ~= "" then
+      local ip_str = extract_ip(raw)
+      if ip_str then
+        local fam, ip = parse_ip(ip_str)
+        if fam then
+          state.host_ip_fam = fam
+          state.host_ip_val = ip
+        end
+      end
+    end
+  end
+end
+
+local function is_rate_limit_ignored(fam, ip, ignore_list)
+  if is_loopback_ip(fam, ip) then
+    return true
+  end
+  ensure_host_ip()
+  if state.host_ip_fam and ip_equal(fam, ip, state.host_ip_fam, state.host_ip_val) then
+    return true
+  end
+  return matches_any(fam, ip, ignore_list)
+end
+
+local function ip_bucket_key(fam, ip)
+  if fam == 4 then
+    return "4:" .. tostring(ip)
+  end
+  return string.format(
+    "6:%x:%x:%x:%x:%x:%x:%x:%x",
+    ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7], ip[8]
+  )
+end
+
+local function evict_rate_limit_buckets(now, rl)
+  local max_conn = rl[1]
+  local window = rl[2]
+  local max_ips = rl[3]
+  local kept = {}
+  local kept_n = 0
+  for k, v in pairs(state.rl_buckets) do
+    if now >= v[1] and (now - v[1]) < window then
+      kept[k] = v
+      kept_n = kept_n + 1
+    end
+  end
+  if kept_n >= max_ips then
+    local blocked = {}
+    local blocked_n = 0
+    for k, v in pairs(kept) do
+      if v[2] >= max_conn then
+        blocked[k] = v
+        blocked_n = blocked_n + 1
+      end
+    end
+    kept = blocked
+    kept_n = blocked_n
+  end
+  if kept_n >= max_ips then
+    local halved = {}
+    local halved_n = 0
+    local keep_flag = false
+    for k, v in pairs(kept) do
+      if keep_flag then
+        halved[k] = v
+        halved_n = halved_n + 1
+      end
+      keep_flag = not keep_flag
+    end
+    kept = halved
+    kept_n = halved_n
+  end
+  state.rl_buckets = kept
+  state.rl_count = kept_n
+end
+
+local function allow_rate_limit(fam, ip, rl)
+  if is_rate_limit_ignored(fam, ip, rl[4]) then
+    return true
+  end
+  local now = os.time()
+  local key = ip_bucket_key(fam, ip)
+  local b = state.rl_buckets[key]
+  if b then
+    if now < b[1] or (now - b[1]) >= rl[2] then
+      b[1] = now
+      b[2] = 1
+      return true
+    end
+    if b[2] >= rl[1] then
+      return false
+    end
+    b[2] = b[2] + 1
+    return true
+  end
+  if state.rl_count >= rl[3] then
+    evict_rate_limit_buckets(now, rl)
+  end
+  state.rl_buckets[key] = { now, 1 }
+  state.rl_count = state.rl_count + 1
+  return true
+end
+
+local function matches_access_policies(fam, ip, plist)
+  for i = 1, #plist do
+    local p = plist[i]
+    if p[1] then
+      return false
+    end
+    if matches_any(fam, ip, p[3]) then
+      return false
+    end
+    if p[2] and not matches_any(fam, ip, p[2]) then
+      return false
+    end
+  end
+  return true
+end
+
+local function parse_policy_ids_csv(csv, policies)
+  if csv == "" then
+    return nil, true
+  end
+  local out = {}
+  local pos = 1
+  local len = #csv
+  while pos <= len do
+    local comma = csv:find(",", pos, true)
+    local tok
+    if comma then
+      tok = csv:sub(pos, comma - 1)
+      pos = comma + 1
+      if pos > len then
+        return nil, false
+      end
+    else
+      tok = csv:sub(pos)
+      pos = len + 1
+    end
+    local p = policies[tok]
+    if not p then
+      return nil, false
+    end
+    out[#out + 1] = p
+  end
+  if #out == 0 then
+    return nil, false
+  end
+  return out, true
+end
+
 local function parse_keyset_csv(csv)
   if csv == "" then
     return nil
@@ -877,6 +1239,8 @@ end
 local function parse_shard_body(f, is_shard0)
   local gw_allow = nil
   local gw_deny = nil
+  local gw_rate = nil
+  local gw_rate_sig = ""
   local shard_count = nil
   local cols = {}
   if is_shard0 then
@@ -905,6 +1269,7 @@ local function parse_shard_body(f, is_shard0)
 
   local keysets = {}
   local hostkeys = {}
+  local policies = {}
   local cidr_cache = {}
   local users = {}
   while true do
@@ -915,7 +1280,26 @@ local function parse_shard_body(f, is_shard0)
     if line ~= "" then
       local ncols = split_tabs_into(line, cols)
       local tag = cols[1]
-      if tag == "K" then
+      if tag == "L" then
+        if not is_shard0 or gw_rate ~= nil or ncols ~= 5 then
+          return nil, "malformed rate limit line"
+        end
+        if not cols[2]:match("^%d+$") or not cols[3]:match("^%d+$") or not cols[4]:match("^%d+$") then
+          return nil, "invalid rate limit numbers"
+        end
+        local max_conn = tonumber(cols[2])
+        local window = tonumber(cols[3])
+        local max_ips = tonumber(cols[4])
+        if max_conn < 1 or window < 1 or max_ips < 1 then
+          return nil, "rate limit values out of range"
+        end
+        local ig, iok = parse_cidr_list(cols[5])
+        if not iok then
+          return nil, "invalid rate limit ignore CIDR"
+        end
+        gw_rate = { max_conn, window, max_ips, ig }
+        gw_rate_sig = line
+      elseif tag == "K" then
         if ncols ~= 3 or cols[2] == "" then
           return nil, "malformed keyset line"
         end
@@ -929,8 +1313,22 @@ local function parse_shard_body(f, is_shard0)
           return nil, "malformed hostkey line"
         end
         hostkeys[cols[2]] = cols[3]
+      elseif tag == "P" then
+        if ncols ~= 4 or cols[2] == "" then
+          return nil, "malformed policy line"
+        end
+        local deny_all = (cols[3] == "NONE")
+        local pa, aok = nil, true
+        if not deny_all then
+          pa, aok = parse_cidr_cached(cols[3], cidr_cache)
+        end
+        local pd, dok = parse_cidr_cached(cols[4], cidr_cache)
+        if not aok or not dok then
+          return nil, "invalid policy CIDR"
+        end
+        policies[cols[2]] = { deny_all, pa, pd }
       elseif tag == "R" then
-        if ncols ~= 8 or cols[3] == "" or cols[4] == "" then
+        if (ncols ~= 8 and ncols ~= 9) or cols[3] == "" or cols[4] == "" then
           return nil, "malformed route line"
         end
         local ks = keysets[cols[5]]
@@ -943,11 +1341,21 @@ local function parse_shard_body(f, is_shard0)
         if not aok or not dok then
           return nil, "invalid route CIDR"
         end
+        local plist, pok = nil, true
+        if ncols == 9 then
+          if cols[9] == "" then
+            return nil, "malformed route policy list"
+          end
+          plist, pok = parse_policy_ids_csv(cols[9], policies)
+        end
+        if not pok then
+          return nil, "route references unknown policy"
+        end
         local entry
-        if ua == nil and ud == nil then
+        if ua == nil and ud == nil and plist == nil then
           entry = { cols[3], cols[4], ks, hk }
         else
-          entry = { cols[3], cols[4], ks, hk, ua, ud }
+          entry = { cols[3], cols[4], ks, hk, ua, ud, plist }
         end
         if not assign_users_csv(cols[2], entry, users) then
           return nil, "invalid username list in route line"
@@ -960,6 +1368,8 @@ local function parse_shard_body(f, is_shard0)
   return {
     gw_allow = gw_allow,
     gw_deny = gw_deny,
+    gw_rate = gw_rate,
+    gw_rate_sig = gw_rate_sig,
     shard_count = shard_count,
     users = users,
   }, nil
@@ -972,6 +1382,10 @@ local function fail_load(msg)
   state.users = {}
   state.gw_allow = nil
   state.gw_deny = nil
+  state.gw_rate = nil
+  state.gw_rate_sig = ""
+  state.rl_buckets = {}
+  state.rl_count = 0
   state.load_err = msg
 end
 
@@ -1007,6 +1421,8 @@ local function ensure_loaded()
   local new_shard_count = state.shard_count
   local new_gw_allow = state.gw_allow
   local new_gw_deny = state.gw_deny
+  local new_gw_rate = state.gw_rate
+  local new_gw_rate_sig = state.gw_rate_sig
   local any_changed = (state.load_err ~= nil)
 
   if rev0 ~= state.shard_revs[0] or state.load_err ~= nil or state.shard_users[0] == nil then
@@ -1019,6 +1435,8 @@ local function ensure_loaded()
     new_shard_count = parsed.shard_count
     new_gw_allow = parsed.gw_allow
     new_gw_deny = parsed.gw_deny
+    new_gw_rate = parsed.gw_rate
+    new_gw_rate_sig = parsed.gw_rate_sig
     pending_revs[0] = rev0
     pending_users[0] = parsed.users
     any_changed = true
@@ -1078,6 +1496,12 @@ local function ensure_loaded()
     state.users = merged
     state.gw_allow = new_gw_allow
     state.gw_deny = new_gw_deny
+    if new_gw_rate_sig ~= state.gw_rate_sig then
+      state.rl_buckets = {}
+      state.rl_count = 0
+    end
+    state.gw_rate = new_gw_rate
+    state.gw_rate_sig = new_gw_rate_sig
     state.load_err = nil
   end
 end
@@ -1117,7 +1541,7 @@ function sshpiper_on_new_connection(conn)
   if state.load_err ~= nil then
     return "sshgw router error: " .. state.load_err
   end
-  if not state.gw_allow and not state.gw_deny then
+  if not state.gw_allow and not state.gw_deny and not state.gw_rate then
     return true
   end
   local fam, ip, iperr = parse_conn_ip(conn)
@@ -1129,6 +1553,9 @@ function sshpiper_on_new_connection(conn)
   end
   if state.gw_allow and not matches_any(fam, ip, state.gw_allow) then
     return "sshgw router: source IP not allowed by gateway policy"
+  end
+  if state.gw_rate and not allow_rate_limit(fam, ip, state.gw_rate) then
+    return "sshgw router: rate limit exceeded for source IP"
   end
   return true
 end
@@ -1158,7 +1585,8 @@ function sshpiper_on_publickey(conn, key)
   end
   local u_allow = u[5]
   local u_deny = u[6]
-  if state.gw_allow or state.gw_deny or u_allow or u_deny then
+  local u_policies = u[7]
+  if state.gw_allow or state.gw_deny or u_allow or u_deny or u_policies then
     local fam, ip = parse_conn_ip(conn)
     if not fam then
       return nil
@@ -1167,6 +1595,9 @@ function sshpiper_on_publickey(conn, key)
       return nil
     end
     if state.gw_allow and not matches_any(fam, ip, state.gw_allow) then
+      return nil
+    end
+    if u_policies and not matches_access_policies(fam, ip, u_policies) then
       return nil
     end
     if matches_any(fam, ip, u_deny) then

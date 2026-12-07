@@ -136,6 +136,7 @@ func (r *SSHGatewayReconciler) marshalShards(gwName string, plan sshgateway.Plan
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgatewayclasses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshroutes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshreferencegrants,verbs=get;list;watch
+// +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshaccesspolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=services;secrets;configmaps;namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
@@ -303,7 +304,12 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1.SSHGateway) (
 	}
 	planDuration := time.Since(planStart)
 
-	shards, err := r.marshalShards(gw.Name, planRes.plan)
+	plan := planRes.plan
+	plan.GatewayAllowedCIDRs = cfg.allowedCIDRs
+	plan.GatewayDeniedCIDRs = cfg.deniedCIDRs
+	plan.GatewayRateLimit = cfg.rateLimit
+
+	shards, err := r.marshalShards(gw.Name, plan)
 	if err != nil {
 		if errors.Is(err, sshgateway.ErrConfigTooLarge) {
 			// Preserve Accepted=True and current serving state (Ready, Addresses,
@@ -840,6 +846,9 @@ func (r *SSHGatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	forRefGrant := func(ctx context.Context, obj client.Object) []reconcile.Request {
 		return gatewaysForRoutes(r.GatewayNamespace, routesForReferenceGrant(ctx, c, obj))
 	}
+	forAccessPolicy := func(ctx context.Context, obj client.Object) []reconcile.Request {
+		return gatewaysForRoutes(r.GatewayNamespace, routesForAccessPolicy(ctx, c, obj))
+	}
 	forNamespace := func(ctx context.Context, _ client.Object) []reconcile.Request {
 		return gatewayRequestsForSelectorNamespaces(ctx, c, r.GatewayNamespace)
 	}
@@ -863,7 +872,9 @@ func (r *SSHGatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(forAuthKeysCM),
 			builder.WithPredicates(authorizedKeysConfigMapPredicate(r.GatewayNamespace))).
 		Watches(&v1.SSHReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(forRefGrant),
-			builder.WithPredicates(referenceGrantSpecChangedPredicate()))
+			builder.WithPredicates(referenceGrantSpecChangedPredicate())).
+		Watches(&v1.SSHAccessPolicy{}, handler.EnqueueRequestsFromMapFunc(forAccessPolicy),
+			builder.WithPredicates(accessPolicySpecChangedPredicate()))
 	if r.WatchNamespace == "" {
 		b = b.
 			Watches(&v1.SSHGatewayClass{}, handler.EnqueueRequestsFromMapFunc(forClass),

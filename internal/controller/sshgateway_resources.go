@@ -98,6 +98,13 @@ const (
 	defaultMetricsPort                   int32 = 9000
 	defaultFailToBanMaxFailures          int32 = 5
 	defaultFailToBanDuration                   = 60 * time.Minute
+	defaultRateLimitMaxConnections       int32 = 20
+	maxRateLimitMaxConnections           int32 = 10000
+	defaultRateLimitWindow                     = time.Minute
+	minRateLimitWindow                         = time.Second
+	maxRateLimitWindow                         = time.Hour
+	minRateLimitMaxTrackedIPs            int32 = 64
+	maxRateLimitMaxTrackedIPs            int32 = 65536
 	defaultTerminationGracePeriodSeconds int64 = 300
 	minLoginGraceTime                          = time.Second
 	maxLoginGraceTime                          = 10 * time.Minute
@@ -125,6 +132,9 @@ var (
 type validatedGatewayConfig struct {
 	listener            v1.SSHListener
 	sourceRanges        []string
+	allowedCIDRs        []string
+	deniedCIDRs         []string
+	rateLimit           *sshgateway.RateLimit
 	proxyAllowedAddrs   []string
 	failToBanIgnores    []string
 	extraHostKeyPub     ssh.PublicKey
@@ -174,8 +184,18 @@ func (r *SSHGatewayReconciler) validateGatewaySpec(
 		return validatedGatewayConfig{}, v1.SSHReasonInvalidCIDR,
 			fmt.Sprintf("invalid loadBalancerSourceRanges: %s", err), nil
 	}
+	allowedCIDRs, err := sshgateway.ParseCIDRList(gw.Spec.AllowedCIDRs)
+	if err != nil {
+		return validatedGatewayConfig{}, v1.SSHReasonInvalidCIDR,
+			fmt.Sprintf("invalid allowedCIDRs: %s", err), nil
+	}
+	deniedCIDRs, err := sshgateway.ParseCIDRList(gw.Spec.DeniedCIDRs)
+	if err != nil {
+		return validatedGatewayConfig{}, v1.SSHReasonInvalidCIDR,
+			fmt.Sprintf("invalid deniedCIDRs: %s", err), nil
+	}
 
-	proxyAddrs, ftbIgnores, reason, msg := validateGatewayOptions(gw, listener)
+	proxyAddrs, ftbIgnores, rateLimit, reason, msg := validateGatewayOptions(gw, listener)
 	if reason != "" {
 		return validatedGatewayConfig{}, reason, msg, nil
 	}
@@ -188,6 +208,9 @@ func (r *SSHGatewayReconciler) validateGatewaySpec(
 	return validatedGatewayConfig{
 		listener:            listener,
 		sourceRanges:        sourceRanges,
+		allowedCIDRs:        allowedCIDRs,
+		deniedCIDRs:         deniedCIDRs,
+		rateLimit:           rateLimit,
 		proxyAllowedAddrs:   proxyAddrs,
 		failToBanIgnores:    ftbIgnores,
 		extraHostKeyPub:     extraPub,
@@ -249,31 +272,72 @@ func validateGatewayIPFamilies(gw *v1.SSHGateway) (string, string) {
 	return "", ""
 }
 
-func validateGatewayOptions(gw *v1.SSHGateway, listener v1.SSHListener) ([]string, []string, string, string) {
+func validateGatewayOptions(gw *v1.SSHGateway, listener v1.SSHListener) ([]string, []string, *sshgateway.RateLimit, string, string) {
 	if gw.Spec.LoginGraceTime != nil {
 		d := gw.Spec.LoginGraceTime.Duration
 		if d < minLoginGraceTime || d > maxLoginGraceTime {
-			return nil, nil, v1.SSHReasonInvalid, "loginGraceTime must be between 1s and 10m"
+			return nil, nil, nil, v1.SSHReasonInvalid, "loginGraceTime must be between 1s and 10m"
 		}
 	}
 	if strings.ContainsRune(gw.Spec.BannerText, '\x00') {
-		return nil, nil, v1.SSHReasonInvalid, "bannerText must not contain NUL bytes"
+		return nil, nil, nil, v1.SSHReasonInvalid, "bannerText must not contain NUL bytes"
 	}
 	proxyAddrs, reason, msg := validateProxyProtocol(gw.Spec.ProxyProtocol)
 	if reason != "" {
-		return nil, nil, reason, msg
+		return nil, nil, nil, reason, msg
 	}
 	ftbIgnores, reason, msg := validateFailToBan(gw.Spec.FailToBan)
 	if reason != "" {
-		return nil, nil, reason, msg
+		return nil, nil, nil, reason, msg
+	}
+	rateLimit, reason, msg := validateRateLimit(gw.Spec.RateLimit)
+	if reason != "" {
+		return nil, nil, nil, reason, msg
 	}
 	if metricsEnabled(gw) && metricsPort(gw) == listener.Port {
-		return nil, nil, v1.SSHReasonInvalid, "metrics.port must not equal the listener port"
+		return nil, nil, nil, v1.SSHReasonInvalid, "metrics.port must not equal the listener port"
 	}
 	if reason, msg := validateAuditAndPDB(gw); reason != "" {
-		return nil, nil, reason, msg
+		return nil, nil, nil, reason, msg
 	}
-	return proxyAddrs, ftbIgnores, "", ""
+	return proxyAddrs, ftbIgnores, rateLimit, "", ""
+}
+
+func validateRateLimit(rl *v1.SSHGatewayRateLimitSpec) (*sshgateway.RateLimit, string, string) {
+	if rl == nil || !rl.Enabled {
+		return nil, "", ""
+	}
+	maxConn := rl.MaxConnections
+	if maxConn == 0 {
+		maxConn = defaultRateLimitMaxConnections
+	}
+	if maxConn < 1 || maxConn > maxRateLimitMaxConnections {
+		return nil, v1.SSHReasonInvalid, "rateLimit.maxConnections must be between 1 and 10000"
+	}
+	win := defaultRateLimitWindow
+	if rl.Window != nil {
+		win = rl.Window.Duration
+	}
+	if win < minRateLimitWindow || win > maxRateLimitWindow || win%time.Second != 0 {
+		return nil, v1.SSHReasonInvalid, "rateLimit.window must be a whole number of seconds between 1s and 1h"
+	}
+	maxIPs := rl.MaxTrackedIPs
+	if maxIPs == 0 {
+		maxIPs = sshgateway.DefaultRateLimitMaxTrackedIPs
+	}
+	if maxIPs < minRateLimitMaxTrackedIPs || maxIPs > maxRateLimitMaxTrackedIPs {
+		return nil, v1.SSHReasonInvalid, "rateLimit.maxTrackedIPs must be between 64 and 65536"
+	}
+	ignores, err := sshgateway.ParseIPOrCIDRToCIDRList(rl.IgnoreIPs)
+	if err != nil {
+		return nil, v1.SSHReasonInvalidCIDR, fmt.Sprintf("invalid rateLimit.ignoreIPs: %s", err)
+	}
+	return &sshgateway.RateLimit{
+		MaxConnections: int(maxConn),
+		WindowSeconds:  int(win / time.Second),
+		MaxTrackedIPs:  int(maxIPs),
+		IgnoreCIDRs:    ignores,
+	}, "", ""
 }
 
 func validateProxyProtocol(pp *v1.SSHGatewayProxyProtocolSpec) ([]string, string, string) {
@@ -399,6 +463,10 @@ func metricsPort(gw *v1.SSHGateway) int32 {
 
 func failToBanEnabled(gw *v1.SSHGateway) bool {
 	return gw.Spec.FailToBan != nil && gw.Spec.FailToBan.Enabled
+}
+
+func rateLimitEnabled(gw *v1.SSHGateway) bool {
+	return gw.Spec.RateLimit != nil && gw.Spec.RateLimit.Enabled
 }
 
 func auditEnabled(gw *v1.SSHGateway) bool {
@@ -1044,7 +1112,7 @@ func sshpiperDeployment(
 	}
 
 	var env []corev1.EnvVar
-	if failToBanEnabled(gw) {
+	if failToBanEnabled(gw) || rateLimitEnabled(gw) {
 		env = []corev1.EnvVar{{
 			Name: "HOST_IP",
 			ValueFrom: &corev1.EnvVarSource{

@@ -37,6 +37,9 @@ const (
 	MaxPipeBytes = 64 * 1024
 	// MaxTotalConfigBytes caps total planned gateway YAML bytes across all shards.
 	MaxTotalConfigBytes = MaxConfigShards * DefaultMaxShardBytes
+	// DefaultRateLimitMaxTrackedIPs bounds the in-memory per-IP rate-limit table
+	// in router.lua when MaxTrackedIPs is unset.
+	DefaultRateLimitMaxTrackedIPs = 8192
 )
 
 // ErrConfigTooLarge is returned by Config.MarshalSharded when the serialized
@@ -86,6 +89,27 @@ type Route struct {
 	Rules       []Rule
 }
 
+// AccessPolicy enforces an independent source-CIDR policy on a route rule
+// (for example, a namespace-level SSHAccessPolicy). All policies attached to a
+// rule are intersected (AND): every policy must allow the client source IP.
+type AccessPolicy struct {
+	// AllowListMode requires the client IP to match AllowedCIDRs. When true and
+	// AllowedCIDRs is empty (e.g. all temporary entries expired or the policy is
+	// malformed), the policy fails closed and denies all connections ("NONE").
+	AllowListMode bool
+	AllowedCIDRs  []string
+	DeniedCIDRs   []string
+}
+
+// RateLimit configures bounded-memory per-IP connection rate limiting enforced
+// by router.lua in sshpiper_on_new_connection.
+type RateLimit struct {
+	MaxConnections int
+	WindowSeconds  int
+	MaxTrackedIPs  int
+	IgnoreCIDRs    []string
+}
+
 // Rule is one SSHRouteRule with its backend resolved.
 type Rule struct {
 	Disabled       bool
@@ -97,6 +121,9 @@ type Rule struct {
 	AuthorizedKeySets []AuthorizedKeySet
 	AllowedCIDRs      []string
 	DeniedCIDRs       []string
+	// AccessPolicies holds additional independent source-CIDR policies (such as
+	// target-namespace SSHAccessPolicies) intersected with AllowedCIDRs/DeniedCIDRs.
+	AccessPolicies []AccessPolicy
 	// RefNotPermitted indicates a cross-namespace backend reference was not
 	// permitted by any SSHReferenceGrant.
 	RefNotPermitted bool
@@ -176,6 +203,9 @@ type Plan struct {
 	// source CIDR policies serialized into shard 0 ("routes-00.dat").
 	GatewayAllowedCIDRs []string
 	GatewayDeniedCIDRs  []string
+	// GatewayRateLimit holds optional gateway-level per-IP connection rate
+	// limiting serialized into shard 0 ("routes-00.dat").
+	GatewayRateLimit *RateLimit
 }
 
 // IsValidUsername reports whether name satisfies the POSIX SSH username
@@ -228,12 +258,13 @@ func isValidBackendAddr(addr string) bool {
 }
 
 type preparedRule struct {
-	rule         Rule
-	authorized   string
-	wireKeysHex  []string
-	allowedCIDRs []string
-	deniedCIDRs  []string
-	estBytes     int
+	rule           Rule
+	authorized     string
+	wireKeysHex    []string
+	allowedCIDRs   []string
+	deniedCIDRs    []string
+	accessPolicies []AccessPolicy
+	estBytes       int
 }
 
 type wireHexCache struct {
@@ -415,6 +446,13 @@ func prepareRule(
 			Message: fmt.Sprintf("source CIDR ACL: %v", err),
 		}, true
 	}
+	cleanPolicies, err := prepareAccessPolicies(rule.AccessPolicies)
+	if err != nil {
+		return preparedRule{}, Problem{
+			Reason:  ReasonInvalidCIDR,
+			Message: fmt.Sprintf("access policy CIDR ACL: %v", err),
+		}, true
+	}
 	for _, u := range rule.Usernames {
 		if !IsValidUsername(u) {
 			return preparedRule{}, Problem{
@@ -451,13 +489,43 @@ func prepareRule(
 		}, true
 	}
 	return preparedRule{
-		rule:         rule,
-		authorized:   authEncoded,
-		wireKeysHex:  wireHex,
-		allowedCIDRs: cleanAllowed,
-		deniedCIDRs:  cleanDenied,
-		estBytes:     estBytes,
+		rule:           rule,
+		authorized:     authEncoded,
+		wireKeysHex:    wireHex,
+		allowedCIDRs:   cleanAllowed,
+		deniedCIDRs:    cleanDenied,
+		accessPolicies: cleanPolicies,
+		estBytes:       estBytes,
 	}, Problem{}, false
+}
+
+func prepareAccessPolicies(in []AccessPolicy) ([]AccessPolicy, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make([]AccessPolicy, 0, len(in))
+	for i := range in {
+		allow, err := ParseCIDRList(in[i].AllowedCIDRs)
+		if err != nil {
+			return nil, err
+		}
+		deny, err := ParseCIDRList(in[i].DeniedCIDRs)
+		if err != nil {
+			return nil, err
+		}
+		if !in[i].AllowListMode && len(allow) == 0 && len(deny) == 0 {
+			continue
+		}
+		out = append(out, AccessPolicy{
+			AllowListMode: in[i].AllowListMode,
+			AllowedCIDRs:  allow,
+			DeniedCIDRs:   deny,
+		})
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 func prepareRuleAuthorizedKeys(
@@ -698,6 +766,7 @@ func Build(privateKey string, routes []Route) Plan {
 	wcache := newWireHexCache()
 	seenKeySets := make(map[string]struct{}, 64)
 	seenHostKeys := make(map[string]struct{}, 64)
+	seenPolicies := make(map[string]struct{}, 16)
 	totalEstBytes := 96 // shard 0 revision header + gateway header line
 
 	for i := range ordered {
@@ -715,7 +784,7 @@ func Build(privateKey string, routes []Route) Plan {
 		}
 		routeEst := 0
 		for j := range prepared {
-			routeEst += estimateLuaRouteDeltaBytes(prepared[j], seenKeySets, seenHostKeys)
+			routeEst += estimateLuaRouteDeltaBytes(prepared[j], seenKeySets, seenHostKeys, seenPolicies)
 		}
 		if totalEstBytes+routeEst > MaxTotalConfigBytes {
 			plan.Problems[key(route)] = Problem{
@@ -737,6 +806,9 @@ func Build(privateKey string, routes []Route) Plan {
 			khLine := knownHostsLine(pr.rule.Backend, pr.rule.HostKey)
 			seenKeySets[pr.authorized] = struct{}{}
 			seenHostKeys[khLine] = struct{}{}
+			for k := range pr.accessPolicies {
+				seenPolicies[accessPolicyKey(pr.accessPolicies[k])] = struct{}{}
+			}
 			plan.Config.Pipes = append(plan.Config.Pipes, buildPipe(pr, privateKey))
 			plan.LuaRoutes = append(plan.LuaRoutes, LuaRouteEntry{
 				Usernames:      slices.Clone(pr.rule.Usernames),
@@ -746,6 +818,7 @@ func Build(privateKey string, routes []Route) Plan {
 				KnownHostsLine: khLine,
 				AllowedCIDRs:   pr.allowedCIDRs,
 				DeniedCIDRs:    pr.deniedCIDRs,
+				AccessPolicies: pr.accessPolicies,
 			})
 		}
 		if !route.Expired {
@@ -756,12 +829,36 @@ func Build(privateKey string, routes []Route) Plan {
 	return plan
 }
 
+func accessPolicyKey(p AccessPolicy) string {
+	var b strings.Builder
+	if p.AllowListMode {
+		b.WriteByte('A')
+	} else {
+		b.WriteByte('D')
+	}
+	b.WriteByte('\x00')
+	for i, c := range p.AllowedCIDRs {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(c)
+	}
+	b.WriteByte('\x00')
+	for i, c := range p.DeniedCIDRs {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(c)
+	}
+	return b.String()
+}
+
 // estimateLuaRouteDeltaBytes estimates the incremental routes-NN.dat byte cost
-// of a single prepared rule, accounting for per-shard keyset (K) and hostkey
-// (H) deduplication so large shared-key gateways scale to 100k+ routes.
+// of a single prepared rule, accounting for per-shard keyset (K), hostkey (H),
+// and policy (P) deduplication so large shared-key gateways scale to 100k+ routes.
 func estimateLuaRouteDeltaBytes(
 	pr preparedRule,
-	seenKeySets, seenHostKeys map[string]struct{},
+	seenKeySets, seenHostKeys, seenPolicies map[string]struct{},
 ) int {
 	n := 16 + len(pr.rule.Backend) + len(pr.rule.BackendUser)
 	for _, u := range pr.rule.Usernames {
@@ -782,6 +879,14 @@ func estimateLuaRouteDeltaBytes(
 	khLine := knownHostsLine(pr.rule.Backend, pr.rule.HostKey)
 	if _, ok := seenHostKeys[khLine]; !ok {
 		n += 8 + len(khLine)
+	}
+	for i := range pr.accessPolicies {
+		p := &pr.accessPolicies[i]
+		n += 4 // policy ID reference on R row
+		pk := accessPolicyKey(*p)
+		if _, ok := seenPolicies[pk]; !ok {
+			n += 12 + len(pk)
+		}
 	}
 	return n
 }

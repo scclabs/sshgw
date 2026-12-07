@@ -61,9 +61,10 @@ func newTestFakeClient(t *testing.T, objs ...client.Object) client.Client {
 		WithIndex(&v1.SSHRoute{}, indexRouteParent, routeParentIndexFunc(configNamespace)).
 		WithIndex(&v1.SSHRoute{}, indexRouteUsername, routeUsernameIndexFunc).
 		WithIndex(&v1.SSHRoute{}, indexRouteBackendNamespace, routeBackendNamespaceIndexFunc).
+		WithIndex(&v1.SSHRoute{}, indexRouteAllBackendNamespaces, routeAllBackendNamespacesIndexFunc).
 		WithIndex(&v1.SSHRoute{}, indexRouteAuthKeysConfigMap, routeAuthKeysConfigMapIndexFunc).
 		WithIndex(&v1.SSHRoute{}, indexRouteAuthKeysSecret, routeAuthKeysSecretIndexFunc).
-		WithStatusSubresource(&v1.SSHGatewayClass{}, &v1.SSHGateway{}, &v1.SSHRoute{}).
+		WithStatusSubresource(&v1.SSHGatewayClass{}, &v1.SSHGateway{}, &v1.SSHRoute{}, &v1.SSHAccessPolicy{}).
 		Build()
 }
 

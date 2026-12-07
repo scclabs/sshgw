@@ -91,6 +91,7 @@ rules:
 - apiGroups:
   - sshgw.scclabs.dev
   resources:
+  - sshaccesspolicies
   {{- if not .Values.rbac.namespaced }}
   - sshgatewayclasses
   {{- end }}
@@ -104,6 +105,7 @@ rules:
 - apiGroups:
   - sshgw.scclabs.dev
   resources:
+  - sshaccesspolicies/status
   {{- if not .Values.rbac.namespaced }}
   - sshgatewayclasses/status
   {{- end }}
