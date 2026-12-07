@@ -68,7 +68,7 @@ const (
 	testAnnPromScrape           = "prometheus.io/scrape"
 	testAnnPromPort             = "prometheus.io/port"
 	testAnnPromPath             = "prometheus.io/path"
-	testFlagConfig              = "--config"
+	testFlagScript              = "--script"
 	testFlagServerKey           = "--server-key"
 	testFlagScreenRecDir        = "--screen-recording-dir"
 	testFlagUsernameAsRecordDir = "--username-as-recorddir"
@@ -76,6 +76,11 @@ const (
 	testFlagBannerText          = "--banner-text"
 	testFlagLoginGrace          = "--login-grace-time"
 	testFlagLogLevel            = "--log-level"
+	testRouterScriptPath        = sshpiperConfigDir + "/" + sshgateway.RouterScriptFileName
+	testLegacyYAMLPluginPath    = "/sshpiperd/plugins/yaml"
+	testHostKeyHash             = "hostkey-hash-v1"
+	testHostKeyFP               = "SHA256:host"
+	testKeepFinalizer           = "example.com/keep-identity"
 	testMetricRoutesTotal       = "sshgw_routes_total"
 	testMetricPipes             = "sshgw_gateway_pipes"
 	testMetricReady             = "sshgw_gateway_ready"
@@ -374,7 +379,8 @@ func TestBugFix2_ServiceMatchesFastPath(t *testing.T) {
 	}
 }
 
-func TestBugFix3_RejectClearsStaleStatusAndInvalidSelector(t *testing.T) {
+func assertRejectClearsStatus(t *testing.T) {
+	t.Helper()
 	const gwName = "bf3-gw"
 	defer clearGatewayMetrics(gwName)
 
@@ -382,7 +388,7 @@ func TestBugFix3_RejectClearsStaleStatusAndInvalidSelector(t *testing.T) {
 	gw.Status = v1.SSHGatewayStatus{
 		Addresses:                        []string{testExtHostAddr},
 		Listeners:                        []v1.SSHListenerStatus{{Name: sshPortName, AttachedRoutes: 3}},
-		HostKeyFingerprint:               "SHA256:host",
+		HostKeyFingerprint:               testHostKeyFP,
 		ExtraHostKeyFingerprint:          "SHA256:extra",
 		IdentityPublicKeyFingerprint:     "SHA256:id",
 		NextIdentityPublicKeyFingerprint: "SHA256:next",
@@ -406,12 +412,43 @@ func TestBugFix3_RejectClearsStaleStatusAndInvalidSelector(t *testing.T) {
 		cond.Reason != v1.SSHReasonInvalid {
 		t.Fatalf("Programmed = %+v, want Invalid", cond)
 	}
+}
 
-	r.reject(gw, v1.SSHReasonConfigTooLarge, "exceeded limit")
-	if cond := meta.FindStatusCondition(gw.Status.Conditions, v1.SSHConditionProgrammed); cond == nil ||
-		cond.Reason != v1.SSHReasonConfigTooLarge {
-		t.Fatalf("Programmed(ConfigTooLarge) = %+v, want ConfigTooLarge", cond)
+func assertMarkProgrammedFailurePreservesStatus(t *testing.T) {
+	t.Helper()
+	r := &SSHGatewayReconciler{GatewayNamespace: configNamespace}
+	gwServe := makeUnitGateway("bf3-progfail")
+	gwServe.Status = v1.SSHGatewayStatus{
+		Addresses:          []string{testExtHostAddr},
+		HostKeyFingerprint: testHostKeyFP,
+		ConfigShards:       2,
+		Conditions: []metav1.Condition{{
+			Type:   v1.SSHConditionReady,
+			Status: metav1.ConditionTrue,
+			Reason: v1.SSHReasonReady,
+		}},
 	}
+	r.markProgrammedFailure(gwServe, v1.SSHReasonConfigTooLarge, "exceeded limit")
+	if cond := meta.FindStatusCondition(gwServe.Status.Conditions, v1.SSHConditionAccepted); cond == nil ||
+		cond.Status != metav1.ConditionTrue || cond.Reason != v1.SSHReasonAccepted {
+		t.Fatalf("Accepted(ConfigTooLarge) = %+v, want True/Accepted", cond)
+	}
+	if cond := meta.FindStatusCondition(gwServe.Status.Conditions, v1.SSHConditionProgrammed); cond == nil ||
+		cond.Status != metav1.ConditionFalse || cond.Reason != v1.SSHReasonConfigTooLarge {
+		t.Fatalf("Programmed(ConfigTooLarge) = %+v, want False/ConfigTooLarge", cond)
+	}
+	if cond := meta.FindStatusCondition(gwServe.Status.Conditions, v1.SSHConditionReady); cond == nil ||
+		cond.Status != metav1.ConditionTrue {
+		t.Fatalf("Ready(ConfigTooLarge) = %+v, want preserved True", cond)
+	}
+	if len(gwServe.Status.Addresses) != 1 || gwServe.Status.HostKeyFingerprint != testHostKeyFP || gwServe.Status.ConfigShards != 2 {
+		t.Fatalf("markProgrammedFailure() cleared active serving fields: %+v", gwServe.Status)
+	}
+}
+
+func TestBugFix3_RejectClearsStaleStatusAndInvalidSelector(t *testing.T) {
+	assertRejectClearsStatus(t)
+	assertMarkProgrammedFailurePreservesStatus(t)
 
 	// Reconcile invalid selector & invalid externalHost via fake client + FakeRecorder.
 	badSelGW := makeUnitGateway("bf3-badsel")
@@ -503,7 +540,7 @@ func TestP0_HAAndSchedulingBuilders(t *testing.T) {
 	deploy := sshpiperDeployment(
 		gw, gwResName, testGatewayImage,
 		validatedGatewayConfig{listener: gw.Spec.Listeners[0]},
-		naming.SSHHostKeySecret(gwResName), 1,
+		naming.SSHHostKeySecret(gwResName), testHostKeyHash,
 	)
 	setControllerOwner(gw, deploy)
 
@@ -526,7 +563,8 @@ func TestP0_HAAndSchedulingBuilders(t *testing.T) {
 	if deploy.Spec.Template.Labels[naming.LabelSSHGateway] != gw.Name || deploy.Spec.Template.Labels["team"] != "platform" {
 		t.Fatalf("podLabels = %v, selector label must not be overridden", deploy.Spec.Template.Labels)
 	}
-	if deploy.Spec.Template.Annotations["custom.io/pod"] != "annotated" {
+	if deploy.Spec.Template.Annotations["custom.io/pod"] != "annotated" ||
+		deploy.Spec.Template.Annotations[naming.AnnotationHostKeyHash] != testHostKeyHash {
 		t.Fatalf("podAnnotations = %v", deploy.Spec.Template.Annotations)
 	}
 
@@ -538,10 +576,43 @@ func TestP0_HAAndSchedulingBuilders(t *testing.T) {
 	if !deploymentMatches(gw, withRestart, deploy) {
 		t.Fatal("deploymentMatches() failed to tolerate kubectl.kubernetes.io/restartedAt")
 	}
-	drifted := deploy.DeepCopy()
-	drifted.Spec.Template.Spec.TerminationGracePeriodSeconds = new(int64(30))
-	if deploymentMatches(gw, drifted, deploy) {
-		t.Fatal("deploymentMatches() missed TerminationGracePeriodSeconds drift")
+	gwUpdated := gw.DeepCopy()
+	gwUpdated.Spec.TerminationGracePeriodSeconds = new(int64(30))
+	desiredUpdated := sshpiperDeployment(
+		gwUpdated, gwResName, testGatewayImage,
+		validatedGatewayConfig{listener: gwUpdated.Spec.Listeners[0]},
+		naming.SSHHostKeySecret(gwResName), testHostKeyHash,
+	)
+	if deploymentMatches(gwUpdated, deploy, desiredUpdated) {
+		t.Fatal("deploymentMatches() missed TerminationGracePeriodSeconds spec change")
+	}
+	desiredNewHostKey := sshpiperDeployment(
+		gw, gwResName, testGatewayImage,
+		validatedGatewayConfig{listener: gw.Spec.Listeners[0]},
+		naming.SSHHostKeySecret(gwResName), "hostkey-hash-v2",
+	)
+	if deploymentMatches(gw, deploy, desiredNewHostKey) {
+		t.Fatal("deploymentMatches() missed hostKeyHash annotation change")
+	}
+
+	// Default PDB is created only when replicas > 1 unless explicitly configured.
+	for _, tc := range []struct {
+		name     string
+		replicas int32
+		pdbSpec  *v1.SSHGatewayPDBSpec
+		want     bool
+	}{
+		{"default replicas=1", 1, nil, false},
+		{"default replicas=2", 2, nil, true},
+		{"explicit disabled replicas=2", 2, &v1.SSHGatewayPDBSpec{Enabled: false}, false},
+		{"explicit enabled replicas=1", 1, &v1.SSHGatewayPDBSpec{Enabled: true}, true},
+	} {
+		cand := makeUnitGateway("pdb-check")
+		cand.Spec.Replicas = new(tc.replicas)
+		cand.Spec.PodDisruptionBudget = tc.pdbSpec
+		if got := shouldCreatePDB(cand); got != tc.want {
+			t.Fatalf("shouldCreatePDB(%s) = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 
 	// PDB default minAvailable=1, custom maxUnavailable=1, and pdbMatches.
@@ -619,28 +690,49 @@ func TestP0_EventRecorderTransitions(t *testing.T) {
 	if _, err := routeRec.Reconcile(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
-	evs := drainEvents(rec)
-	if !hasEvent(evs, corev1.EventTypeNormal, v1.SSHReasonAccepted) ||
-		!hasEvent(evs, corev1.EventTypeNormal, v1.SSHReasonResolvedRefs) ||
-		!hasEvent(evs, corev1.EventTypeNormal, v1.SSHReasonNotExpired) {
-		t.Fatalf("healthy route events = %v, want Accepted/ResolvedRefs/NotExpired", evs)
+	// Initial happy-path route events are suppressed to avoid API Event storms at scale.
+	if evs := drainEvents(rec); len(evs) != 0 {
+		t.Fatalf("initial healthy route emitted %v, want none", evs)
 	}
 
-	// Expiry transition emits Warning Expired.
+	// Expiry transition emits Warning Expired prefixed with the parent gateway name.
 	curTime = now.Add(6 * time.Minute)
 	if _, err := routeRec.Reconcile(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
-	if evs = drainEvents(rec); !hasEvent(evs, corev1.EventTypeWarning, v1.SSHReasonExpired) {
+	evs := drainEvents(rec)
+	if !hasEvent(evs, corev1.EventTypeWarning, v1.SSHReasonExpired) {
 		t.Fatalf("expired route events = %v, want Warning Expired", evs)
 	}
+	if !slices.ContainsFunc(evs, func(ev string) bool { return strings.Contains(ev, "gateway ev-gw: ") }) {
+		t.Fatalf("expired route events missing parent gateway prefix: %v", evs)
+	}
 
-	// Gateway condition transitions & identity events.
+	// Extending expiresAt recovers from Warning to healthy, emitting Normal recovery events.
+	latestRoute := &v1.SSHRoute{}
+	if err := cl.Get(t.Context(), req.NamespacedName, latestRoute); err != nil {
+		t.Fatal(err)
+	}
+	latestRoute.Spec.ExpiresAt = new(metav1.NewTime(now.Add(15 * time.Minute)))
+	latestRoute.Generation = 2
+	if err := cl.Update(t.Context(), latestRoute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := routeRec.Reconcile(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if evs = drainEvents(rec); !hasEvent(evs, corev1.EventTypeNormal, v1.SSHReasonAccepted) ||
+		!hasEvent(evs, corev1.EventTypeNormal, v1.SSHReasonNotExpired) {
+		t.Fatalf("recovered route events = %v, want Normal Accepted and NotExpired", evs)
+	}
+
+	// Gateway condition transitions & identity Secret events.
 	prevConds := []metav1.Condition{{Type: v1.SSHConditionReady, Status: metav1.ConditionFalse, Reason: v1.SSHReasonNotReady}}
 	currConds := []metav1.Condition{{Type: v1.SSHConditionReady, Status: metav1.ConditionTrue, Reason: v1.SSHReasonReady, Message: "ok"}}
 	emitConditionTransitionEvents(rec, gw, prevConds, currConds)
-	emitIdentityEvent(rec, gw, &IdentityResult{EventReason: eventReasonIdentityCreated, EventMessage: "created"})
-	emitIdentityEvent(rec, gw, &IdentityResult{EventReason: eventReasonIdentityRotationRejected, EventMessage: "bad", EventWarning: true})
+	idSec := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: configNamespace, Name: naming.SSHIdentitySecretName}}
+	emitIdentitySecretEvent(rec, &IdentityResult{Secret: idSec, EventReason: eventReasonIdentityCreated, EventMessage: "created"})
+	emitIdentitySecretEvent(rec, &IdentityResult{Secret: idSec, EventReason: eventReasonIdentityRotationRejected, EventMessage: "bad", EventWarning: true})
 	evs = drainEvents(rec)
 	if !hasEvent(evs, corev1.EventTypeNormal, v1.SSHReasonReady) ||
 		!hasEvent(evs, corev1.EventTypeNormal, eventReasonIdentityCreated) ||
@@ -729,15 +821,21 @@ func TestP1_PluginOrderFailToBanTuningAndProxyProtocol(t *testing.T) {
 	}
 
 	gwResName := naming.SSHGatewayName(gw.Name)
-	deploy := sshpiperDeployment(gw, gwResName, testGatewayImage, vcfg, naming.SSHHostKeySecret(gwResName), 1)
+	deploy := sshpiperDeployment(gw, gwResName, testGatewayImage, vcfg, naming.SSHHostKeySecret(gwResName), testHostKeyHash)
 	c := deploy.Spec.Template.Spec.Containers[0]
 	args := c.Args
 
-	yamlIdx := slices.Index(args, sshpiperPluginPath)
+	if slices.Contains(args, testLegacyYAMLPluginPath) {
+		t.Fatalf("args must not include legacy yaml plugin %q: %v", testLegacyYAMLPluginPath, args)
+	}
+	luaIdx := slices.Index(args, sshpiperLuaPluginPath)
 	metricsIdx := slices.Index(args, sshpiperMetricsPluginPath)
 	ftbIdx := slices.Index(args, sshpiperFailToBanPluginPath)
-	if yamlIdx < 0 || metricsIdx < 0 || ftbIdx < 0 || yamlIdx >= metricsIdx || metricsIdx >= ftbIdx {
-		t.Fatalf("plugin order invalid (yaml=%d metrics=%d ftb=%d): %v", yamlIdx, metricsIdx, ftbIdx, args)
+	if luaIdx < 0 || metricsIdx < 0 || ftbIdx < 0 || luaIdx >= metricsIdx || metricsIdx >= ftbIdx {
+		t.Fatalf("plugin order invalid (lua=%d metrics=%d ftb=%d): %v", luaIdx, metricsIdx, ftbIdx, args)
+	}
+	if !slices.Contains(args, testFlagScript) || !slices.Contains(args, testRouterScriptPath) {
+		t.Fatalf("args missing lua router script %q: %v", testRouterScriptPath, args)
 	}
 	if len(c.Env) != 1 || c.Env[0].Name != testEnvHostIP ||
 		c.Env[0].ValueFrom == nil || c.Env[0].ValueFrom.FieldRef == nil ||
@@ -869,22 +967,70 @@ func TestP1_ServiceExtensionsAndNetworkPolicy(t *testing.T) {
 		t.Fatalf("metrics Service = %+v", mSvc)
 	}
 
-	// Default Same listener + cross-ns backend adds namespace peer via kubernetes.io/metadata.name.
+	assertGatewayNetworkPolicyRules(t, gw)
+	assertGatewayNetworkPolicyDefaultPeers(t, gw)
+}
+
+func assertGatewayNetworkPolicyRules(t *testing.T, gw *v1.SSHGateway) {
+	t.Helper()
+	// DNS egress allows ports 53 & 5353 (UDP/TCP) with empty To (CoreDNS & NodeLocal DNSCache);
+	// default backend egress is scoped to planned namespaces with empty Ports (post-DNAT targetPort compatibility).
 	sameListener := v1.SSHListener{Name: sshPortName, Port: 2222}
-	np := sshpiperNetworkPolicy(gw, naming.SSHGatewayName(gw.Name), sameListener, []string{testTargetNS})
+	np := sshpiperNetworkPolicy(
+		gw, naming.SSHGatewayName(gw.Name), sameListener,
+		[]string{testTenantNS, testTargetNS},
+	)
 	setControllerOwner(gw, np)
 	if len(np.Spec.Ingress) != 2 || np.Spec.Ingress[0].Ports[0].Port.IntVal != 2222 || np.Spec.Ingress[1].Ports[0].Port.IntVal != 9101 {
 		t.Fatalf("NetworkPolicy Ingress = %+v, want SSH + metrics rules", np.Spec.Ingress)
 	}
-	if len(np.Spec.Egress) != 2 || len(np.Spec.Egress[0].Ports) != 2 || np.Spec.Egress[0].Ports[0].Port.IntVal != 53 {
-		t.Fatalf("NetworkPolicy Egress DNS = %+v", np.Spec.Egress)
+	wantDNSPorts := []struct {
+		proto corev1.Protocol
+		port  int32
+	}{
+		{corev1.ProtocolUDP, 53},
+		{corev1.ProtocolTCP, 53},
+		{corev1.ProtocolUDP, 5353},
+		{corev1.ProtocolTCP, 5353},
+	}
+	if len(np.Spec.Egress) != 2 ||
+		len(np.Spec.Egress[0].To) != 0 ||
+		len(np.Spec.Egress[0].Ports) != len(wantDNSPorts) {
+		t.Fatalf("NetworkPolicy Egress DNS = %+v, want empty To with 4 DNS ports (53 & 5353 UDP/TCP)", np.Spec.Egress)
+	}
+	for i, want := range wantDNSPorts {
+		p := np.Spec.Egress[0].Ports[i]
+		if p.Protocol == nil || *p.Protocol != want.proto || p.Port == nil || p.Port.IntVal != want.port {
+			t.Fatalf("NetworkPolicy Egress DNS port[%d] = %+v, want %s/%d", i, p, want.proto, want.port)
+		}
 	}
 	if len(np.Spec.Egress[1].To) != 2 ||
-		np.Spec.Egress[1].To[1].NamespaceSelector.MatchLabels[labelNamespaceMetadataName] != testTargetNS {
-		t.Fatalf("NetworkPolicy Egress backends = %+v", np.Spec.Egress[1].To)
+		np.Spec.Egress[1].To[0].NamespaceSelector.MatchLabels[labelNamespaceMetadataName] != testTargetNS ||
+		np.Spec.Egress[1].To[1].NamespaceSelector.MatchLabels[labelNamespaceMetadataName] != testTenantNS ||
+		len(np.Spec.Egress[1].Ports) != 0 {
+		t.Fatalf("NetworkPolicy Egress backends = %+v, want sorted backend namespaces with empty Ports", np.Spec.Egress[1])
 	}
 	if !networkPolicyMatches(gw, np.DeepCopy(), np) {
 		t.Fatal("networkPolicyMatches() = false for identical NetworkPolicy")
+	}
+}
+
+func assertGatewayNetworkPolicyDefaultPeers(t *testing.T, gw *v1.SSHGateway) {
+	t.Helper()
+	// Default metricsIngressFrom (nil) scopes metrics ingress to gw.Namespace; no backends => DNS-only egress.
+	sameListener := v1.SSHListener{Name: sshPortName, Port: 2222}
+	gwDefaultNP := gw.DeepCopy()
+	gwDefaultNP.Spec.NetworkPolicy = &v1.SSHGatewayNetworkPolicySpec{Enabled: true}
+	npDefault := sshpiperNetworkPolicy(gwDefaultNP, naming.SSHGatewayName(gwDefaultNP.Name), sameListener, nil)
+	if len(npDefault.Spec.Ingress) != 2 ||
+		len(npDefault.Spec.Ingress[1].From) != 1 ||
+		npDefault.Spec.Ingress[1].From[0].NamespaceSelector.MatchLabels[labelNamespaceMetadataName] != configNamespace {
+		t.Fatalf("default metrics ingress peers = %+v, want namespace=%s", npDefault.Spec.Ingress, configNamespace)
+	}
+	if len(npDefault.Spec.Egress) != 1 ||
+		len(npDefault.Spec.Egress[0].To) != 0 ||
+		len(npDefault.Spec.Egress[0].Ports) != 4 {
+		t.Fatalf("egress with no planned backends = %+v, want 1 DNS-only rule (empty To, 4 ports)", npDefault.Spec.Egress)
 	}
 }
 
@@ -997,32 +1143,43 @@ func TestP2_ConfigTooLargeGatewayRejection(t *testing.T) {
 
 	priv, _ := mustGenEd25519(t)
 	var keyBlock strings.Builder
-	for range sshgateway.MaxAuthorizedKeysPerRule {
+	for range sshgateway.MaxAuthorizedKeysPerRule - 1 {
 		_, pub := mustGenEd25519(t)
 		keyBlock.WriteString(pub)
 		keyBlock.WriteByte('\n')
 	}
-	matches := make([]v1.SSHRouteMatch, 30)
-	for i := range matches {
-		matches[i] = v1.SSHRouteMatch{Username: fmt.Sprintf("biguser_%02d", i)}
+
+	// Build 36 individually valid 256-key rules (~26.4 KiB each in routes-00.dat)
+	// whose usernames all hash to shard 0 mod MaxConfigShards so shard 0 exceeds
+	// DefaultMaxShardBytes (~950 KiB > 768 KiB) even at MaxConfigShards.
+	const (
+		routeCount    = 3
+		rulesPerRoute = 12
+		totalRules    = routeCount * rulesPerRoute
+	)
+	bucket0Users := make([]string, 0, totalRules)
+	for k := 0; len(bucket0Users) < totalRules; k++ {
+		cand := fmt.Sprintf("b0_%d", k)
+		if sshgateway.ShardIndexForKey(cand, sshgateway.MaxConfigShards) == 0 {
+			bucket0Users = append(bucket0Users, cand)
+		}
 	}
 
 	gw := makeUnitGateway(gwName)
-	route := &v1.SSHRoute{
-		ObjectMeta: metav1.ObjectMeta{Name: "huge-route", Namespace: testTenantNS},
-		Spec: v1.SSHRouteSpec{
-			ParentRefs: []v1.ParentReference{{Name: gwName}},
-			Rules: []v1.SSHRouteRule{{
-				Matches: matches,
-				AuthorizedKeysFrom: []v1.SSHAuthorizedKeysSource{{
-					ConfigMapRef: &v1.SSHObjectKeySelector{Name: "huge-keys"},
-				}},
-				BackendRefs: []v1.SSHBackendRef{{Name: testBackendSvc, Username: testBackendUser}},
-			}},
+	gw.Status = v1.SSHGatewayStatus{
+		Addresses:          []string{testExtHostAddr},
+		HostKeyFingerprint: "SHA256:existing",
+		ConfigShards:       1,
+		Conditions: []metav1.Condition{
+			{Type: v1.SSHConditionAccepted, Status: metav1.ConditionTrue, Reason: v1.SSHReasonAccepted},
+			{Type: v1.SSHConditionProgrammed, Status: metav1.ConditionTrue, Reason: v1.SSHReasonProgrammed},
+			{Type: v1.SSHConditionReady, Status: metav1.ConditionTrue, Reason: v1.SSHReasonReady},
 		},
 	}
-	cl := newTestFakeClient(t,
-		gw, route,
+
+	objs := make([]client.Object, 0, 5+routeCount)
+	objs = append(objs,
+		gw,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS}},
 		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS}},
 		&corev1.Secret{
@@ -1035,6 +1192,30 @@ func TestP2_ConfigTooLargeGatewayRejection(t *testing.T) {
 			Data:       map[string]string{sshgateway.DefaultAuthorizedKeysDataKey: keyBlock.String()},
 		},
 	)
+	userIdx := 0
+	for rIdx := range routeCount {
+		rules := make([]v1.SSHRouteRule, rulesPerRoute)
+		for i := range rules {
+			_, uniqPub := mustGenEd25519(t)
+			rules[i] = v1.SSHRouteRule{
+				Matches:        []v1.SSHRouteMatch{{Username: bucket0Users[userIdx]}},
+				AuthorizedKeys: []string{uniqPub},
+				AuthorizedKeysFrom: []v1.SSHAuthorizedKeysSource{{
+					ConfigMapRef: &v1.SSHObjectKeySelector{Name: "huge-keys"},
+				}},
+				BackendRefs: []v1.SSHBackendRef{{Name: testBackendSvc, Username: testBackendUser}},
+			}
+			userIdx++
+		}
+		objs = append(objs, &v1.SSHRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("huge-route-%d", rIdx), Namespace: testTenantNS},
+			Spec: v1.SSHRouteSpec{
+				ParentRefs: []v1.ParentReference{{Name: gwName}},
+				Rules:      rules,
+			},
+		})
+	}
+	cl := newTestFakeClient(t, objs...)
 
 	rec := events.NewFakeRecorder(16)
 	r := &SSHGatewayReconciler{
@@ -1050,11 +1231,20 @@ func TestP2_ConfigTooLargeGatewayRejection(t *testing.T) {
 	}
 	acc := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionAccepted)
 	prog := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionProgrammed)
-	if acc == nil || acc.Reason != v1.SSHReasonConfigTooLarge || prog == nil || prog.Reason != v1.SSHReasonConfigTooLarge {
-		t.Fatalf("conditions = (Accepted=%+v, Programmed=%+v), want ConfigTooLarge", acc, prog)
+	ready := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionReady)
+	if acc == nil || acc.Status != metav1.ConditionTrue || acc.Reason != v1.SSHReasonAccepted {
+		t.Fatalf("Accepted = %+v, want True/Accepted", acc)
 	}
-	if got.Status.ConfigShards != 0 {
-		t.Fatalf("ConfigShards = %d, want 0", got.Status.ConfigShards)
+	if prog == nil || prog.Status != metav1.ConditionFalse || prog.Reason != v1.SSHReasonConfigTooLarge {
+		t.Fatalf("Programmed = %+v, want False/ConfigTooLarge", prog)
+	}
+	if ready == nil || ready.Status != metav1.ConditionTrue {
+		t.Fatalf("Ready = %+v, want preserved True", ready)
+	}
+	if !slices.Equal(got.Status.Addresses, []string{testExtHostAddr}) ||
+		got.Status.HostKeyFingerprint != "SHA256:existing" ||
+		got.Status.ConfigShards != 1 {
+		t.Fatalf("ConfigTooLarge cleared active serving status: %+v", got.Status)
 	}
 	if evs := drainEvents(rec); !hasEvent(evs, corev1.EventTypeWarning, v1.SSHReasonConfigTooLarge) {
 		t.Fatalf("events = %v, want Warning ConfigTooLarge", evs)
@@ -1173,37 +1363,37 @@ func TestP2_IdentityCreationSafetyAndInvalidRotation(t *testing.T) {
 	cl := newTestFakeClient(t)
 	testCtx := t.Context()
 
-	res0, err := ensureSSHIdentity(testCtx, cl, configNamespace)
+	res0, err := ensureSSHIdentity(testCtx, cl, nil, configNamespace)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res0.EventReason != eventReasonIdentityCreated || res0.ActivePublicKey == nil || res0.NextPublicKey != nil {
 		t.Fatalf("initial ensureSSHIdentity = %+v", res0)
 	}
-	priv1 := slices.Clone(res0.Secret.Data[sshPrivateKeyKey])
+	priv1 := slices.Clone(res0.Secret.Data[sshgateway.SSHIdentityPrivateKeyKey])
 	pub1Line := sshgateway.AuthorizedKeyLine(res0.ActivePublicKey)
 	if got := string(res0.Secret.Data[sshgateway.SSHIdentityAuthorizedKeysKey]); got != pub1Line+"\n" {
 		t.Fatalf("initial authorized-publickeys = %q, want %q", got, pub1Line+"\n")
 	}
 
 	// Steady-state calls must never regenerate existing keys.
-	resRepeat, err := ensureSSHIdentity(testCtx, cl, configNamespace)
+	resRepeat, err := ensureSSHIdentity(testCtx, cl, nil, configNamespace)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resRepeat.EventReason != "" || !bytes.Equal(resRepeat.Secret.Data[sshPrivateKeyKey], priv1) {
+	if resRepeat.EventReason != "" || !bytes.Equal(resRepeat.Secret.Data[sshgateway.SSHIdentityPrivateKeyKey], priv1) {
 		t.Fatalf("steady-state ensureSSHIdentity mutated key or emitted event: %+v", resRepeat)
 	}
 
 	// Promote without prepare & unknown action must fail safely without mutating K1.
 	for _, badAction := range []string{rotateActionPromote, "bogus-action"} {
 		annotateIdentitySecret(t, cl, badAction)
-		badRes, err := ensureSSHIdentity(testCtx, cl, configNamespace)
+		badRes, err := ensureSSHIdentity(testCtx, cl, nil, configNamespace)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !badRes.EventWarning || badRes.EventReason != eventReasonIdentityRotationRejected ||
-			!bytes.Equal(badRes.Secret.Data[sshPrivateKeyKey], priv1) {
+			!bytes.Equal(badRes.Secret.Data[sshgateway.SSHIdentityPrivateKeyKey], priv1) {
 			t.Fatalf("bad action %q result = %+v", badAction, badRes)
 		}
 	}
@@ -1213,16 +1403,16 @@ func TestP2_IdentityRotationPreparePromoteFinalize(t *testing.T) {
 	cl := newTestFakeClient(t)
 	testCtx := t.Context()
 
-	res0, err := ensureSSHIdentity(testCtx, cl, configNamespace)
+	res0, err := ensureSSHIdentity(testCtx, cl, nil, configNamespace)
 	if err != nil {
 		t.Fatal(err)
 	}
-	priv1 := slices.Clone(res0.Secret.Data[sshPrivateKeyKey])
+	priv1 := slices.Clone(res0.Secret.Data[sshgateway.SSHIdentityPrivateKeyKey])
 	pub1Line := sshgateway.AuthorizedKeyLine(res0.ActivePublicKey)
 
 	// Step 1: prepare generates K2 while keeping K1 active.
 	annotateIdentitySecret(t, cl, rotateActionPrepare)
-	prep, err := ensureSSHIdentity(testCtx, cl, configNamespace)
+	prep, err := ensureSSHIdentity(testCtx, cl, nil, configNamespace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1230,7 +1420,7 @@ func TestP2_IdentityRotationPreparePromoteFinalize(t *testing.T) {
 		t.Fatalf("prepare result = %+v", prep)
 	}
 	pub2Line := sshgateway.AuthorizedKeyLine(prep.NextPublicKey)
-	if pub2Line == pub1Line || !bytes.Equal(prep.Secret.Data[sshPrivateKeyKey], priv1) ||
+	if pub2Line == pub1Line || !bytes.Equal(prep.Secret.Data[sshgateway.SSHIdentityPrivateKeyKey], priv1) ||
 		string(prep.Secret.Data[sshgateway.SSHIdentityAuthorizedKeysKey]) != pub1Line+"\n"+pub2Line+"\n" ||
 		prep.Secret.Annotations[naming.AnnotationIdentityRotationPhase] != rotationPhasePrepared {
 		t.Fatalf("prepared state invalid: ann=%v", prep.Secret.Annotations)
@@ -1238,7 +1428,7 @@ func TestP2_IdentityRotationPreparePromoteFinalize(t *testing.T) {
 
 	// Step 2: promote activates K2 and moves K1 to previous.
 	annotateIdentitySecret(t, cl, rotateActionPromote)
-	prom, err := ensureSSHIdentity(testCtx, cl, configNamespace)
+	prom, err := ensureSSHIdentity(testCtx, cl, nil, configNamespace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1256,7 +1446,7 @@ func TestP2_IdentityRotationPreparePromoteFinalize(t *testing.T) {
 
 	// Step 3: finalize drops K1 and clears rotation annotations.
 	annotateIdentitySecret(t, cl, rotateActionFinalize)
-	fin, err := ensureSSHIdentity(testCtx, cl, configNamespace)
+	fin, err := ensureSSHIdentity(testCtx, cl, nil, configNamespace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1269,7 +1459,10 @@ func TestP2_IdentityRotationPreparePromoteFinalize(t *testing.T) {
 }
 
 func TestP2_ExtraHostKeyValidationAndAudit(t *testing.T) {
-	const ed25519SecName = "ed25519-hostkey"
+	const (
+		ed25519SecName    = "ed25519-hostkey"
+		ecdsaKeyedSecName = "ecdsa-keyed-hostkey"
+	)
 	ed25519Priv, _ := mustGenEd25519(t)
 	extraPriv, extraPubLine := mustGenECDSAP256(t)
 	gw := makeUnitGateway("extra-audit-gw")
@@ -1279,6 +1472,11 @@ func TestP2_ExtraHostKeyValidationAndAudit(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: testExtraHostKeyName, Namespace: configNamespace},
 			Type:       corev1.SecretTypeOpaque,
 			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: extraPriv},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: ecdsaKeyedSecName, Namespace: configNamespace},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{sshHostECDSAKey: extraPriv},
 		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: ed25519SecName, Namespace: configNamespace},
@@ -1291,6 +1489,7 @@ func TestP2_ExtraHostKeyValidationAndAudit(t *testing.T) {
 			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: []byte("not-a-pem")},
 		},
 	)
+	r := &SSHGatewayReconciler{Client: cl, Scheme: cl.Scheme(), GatewayNamespace: configNamespace}
 
 	for _, badName := range []string{
 		naming.SSHIdentitySecretName,
@@ -1301,7 +1500,7 @@ func TestP2_ExtraHostKeyValidationAndAudit(t *testing.T) {
 	} {
 		cand := gw.DeepCopy()
 		cand.Spec.ExtraHostKeySecretName = badName
-		_, reason, msg, err := validateExtraHostKey(t.Context(), cl, cand)
+		_, _, reason, msg, err := r.validateExtraHostKey(t.Context(), cand)
 		if err != nil || reason != v1.SSHReasonInvalid {
 			t.Fatalf("validateExtraHostKey(%q) = (%q, %v), want Invalid", badName, reason, err)
 		}
@@ -1310,10 +1509,17 @@ func TestP2_ExtraHostKeyValidationAndAudit(t *testing.T) {
 		}
 	}
 
+	gwECDSA := gw.DeepCopy()
+	gwECDSA.Spec.ExtraHostKeySecretName = ecdsaKeyedSecName
+	ecdsaPub, ecdsaKeyName, ecdsaReason, _, err := r.validateExtraHostKey(t.Context(), gwECDSA)
+	if err != nil || ecdsaReason != "" || ecdsaKeyName != sshHostECDSAKey || sshgateway.AuthorizedKeyLine(ecdsaPub) != extraPubLine {
+		t.Fatalf("validateExtraHostKey(ecdsa key) = (%v, %q, %q, %v)", ecdsaPub, ecdsaKeyName, ecdsaReason, err)
+	}
+
 	gw.Spec.ExtraHostKeySecretName = testExtraHostKeyName
-	pub, reason, _, err := validateExtraHostKey(t.Context(), cl, gw)
-	if err != nil || reason != "" || sshgateway.AuthorizedKeyLine(pub) != extraPubLine {
-		t.Fatalf("validateExtraHostKey(valid) = (%v, %q, %v)", pub, reason, err)
+	pub, keyName, reason, _, err := r.validateExtraHostKey(t.Context(), gw)
+	if err != nil || reason != "" || keyName != sshgateway.SSHHostKeyKey || sshgateway.AuthorizedKeyLine(pub) != extraPubLine {
+		t.Fatalf("validateExtraHostKey(valid) = (%v, %q, %q, %v)", pub, keyName, reason, err)
 	}
 
 	// Audit emptyDir mode with dual host keys.
@@ -1325,8 +1531,8 @@ func TestP2_ExtraHostKeyValidationAndAudit(t *testing.T) {
 	gwResName := naming.SSHGatewayName(gw.Name)
 	deployEmpty := sshpiperDeployment(
 		gw, gwResName, testGatewayImage,
-		validatedGatewayConfig{listener: gw.Spec.Listeners[0], extraHostKeyPub: pub},
-		naming.SSHHostKeySecret(gwResName), 1,
+		validatedGatewayConfig{listener: gw.Spec.Listeners[0], extraHostKeyPub: pub, extraHostKeyDataKey: keyName},
+		naming.SSHHostKeySecret(gwResName), testHostKeyHash,
 	)
 	cEmpty := deployEmpty.Spec.Template.Spec.Containers[0]
 	for _, want := range []string{
@@ -1352,8 +1558,8 @@ func TestP2_ExtraHostKeyValidationAndAudit(t *testing.T) {
 	}
 	deployPVC := sshpiperDeployment(
 		gw, gwResName, testGatewayImage,
-		validatedGatewayConfig{listener: gw.Spec.Listeners[0], extraHostKeyPub: pub},
-		naming.SSHHostKeySecret(gwResName), 1,
+		validatedGatewayConfig{listener: gw.Spec.Listeners[0], extraHostKeyPub: pub, extraHostKeyDataKey: keyName},
+		naming.SSHHostKeySecret(gwResName), testHostKeyHash,
 	)
 	if deployPVC.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType {
 		t.Fatalf("PVC audit replicas=1 strategy = %v, want Recreate", deployPVC.Spec.Strategy.Type)
@@ -1380,24 +1586,43 @@ func TestP2_ExtraHostKeyValidationAndAudit(t *testing.T) {
 
 func TestP2_CacheTransforms(t *testing.T) {
 	priv, pub := mustGenEd25519(t)
-	cmTransform := transformConfigMap(configNamespace)
-	secTransform := transformSecret(configNamespace)
-	svcTransform := transformService(configNamespace)
+	assertConfigMapCacheTransform(t, priv, pub)
+	assertSecretCacheTransform(t, priv, pub)
+	assertServiceCacheTransform(t)
 
-	// ConfigMap: gwNS shard kept, authorizedKeys (>64 KiB, <256 KiB) kept, private key / oversized / unrelated stripped.
+	opts := CacheOptions(configNamespace, "")
+	if len(opts.ByObject) < 10 {
+		t.Fatalf("CacheOptions ByObject count = %d, want >= 10", len(opts.ByObject))
+	}
+}
+
+func assertConfigMapCacheTransform(t *testing.T, priv []byte, pub string) {
+	t.Helper()
+	cmTransform := transformConfigMap(configNamespace)
+
+	// ConfigMap: managed gwNS shard Data hashed in-transform, non-last-applied annotations kept, BinaryData stripped.
+	shard1Key := sshgateway.RouteShardFileName(1)
+	shard1Body := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
 	gwCMObj, err := cmTransform(&corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "sshgw-main-shard-1", Namespace: configNamespace,
-			Annotations: map[string]string{lastAppliedAnnotation: "drop"},
+			Labels: map[string]string{naming.LabelManagedBy: naming.ManagedBy},
+			Annotations: map[string]string{
+				naming.AnnotationConfigHash: "h1",
+				lastAppliedAnnotation:       "drop",
+			},
 		},
-		Data:       map[string]string{"sshpiperd-shard-1.yaml": "pipes: []\n"},
+		Data:       map[string]string{shard1Key: shard1Body},
 		BinaryData: map[string][]byte{"bin": {1, 2}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	gwCM := gwCMObj.(*corev1.ConfigMap)
-	if gwCM.Data["sshpiperd-shard-1.yaml"] == "" || gwCM.BinaryData != nil || gwCM.Annotations != nil {
+	if gwCM.Data[shard1Key] != configMapDataDigest(shard1Body) ||
+		gwCM.BinaryData != nil ||
+		gwCM.Annotations[naming.AnnotationConfigHash] != "h1" ||
+		gwCM.Annotations[lastAppliedAnnotation] != "" {
 		t.Fatalf("gw shard ConfigMap transform invalid: %+v", gwCM)
 	}
 
@@ -1420,12 +1645,18 @@ func TestP2_CacheTransforms(t *testing.T) {
 		tenantCM.Data["detected-pub"] != largePubBlock {
 		t.Fatalf("tenant ConfigMap Data = %v, want only authorized_keys and detected-pub", tenantCM.Data)
 	}
+}
 
-	// Secret: sshgw-identity preserves rotation annotations & all 7 identity keys.
+func assertSecretCacheTransform(t *testing.T, priv []byte, pub string) {
+	t.Helper()
+	secTransform := transformSecret(configNamespace)
+
+	// Secret in gwNS: preserves Finalizers, non-last-applied Annotations, and all Data keys.
 	idObj, err := secTransform(&corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      naming.SSHIdentitySecretName,
-			Namespace: configNamespace,
+			Name:       naming.SSHIdentitySecretName,
+			Namespace:  configNamespace,
+			Finalizers: []string{testKeepFinalizer},
 			Annotations: map[string]string{
 				naming.AnnotationRotateIdentity:        rotateActionPrepare,
 				naming.AnnotationIdentityRotationPhase: rotationPhasePrepared,
@@ -1442,7 +1673,7 @@ func TestP2_CacheTransforms(t *testing.T) {
 			sshgateway.SSHIdentityPrevPrivateKeyKey: priv,
 			sshgateway.SSHIdentityPrevPublicKeyKey:  []byte(pub),
 			sshgateway.SSHIdentityAuthorizedKeysKey: []byte(pub),
-			"extraneous":                            []byte("strip-me"),
+			"extra-key":                             []byte("keep-me"),
 		},
 	})
 	if err != nil {
@@ -1452,8 +1683,10 @@ func TestP2_CacheTransforms(t *testing.T) {
 	if idSec.Annotations[naming.AnnotationRotateIdentity] != rotateActionPrepare ||
 		idSec.Annotations[naming.AnnotationIdentityRotationPhase] != rotationPhasePrepared ||
 		idSec.Annotations[lastAppliedAnnotation] != "" ||
-		len(idSec.Data) != 7 || idSec.Data["extraneous"] != nil {
-		t.Fatalf("identity Secret transform invalid: ann=%v keys=%d", idSec.Annotations, len(idSec.Data))
+		idSec.ManagedFields != nil ||
+		!slices.Equal(idSec.Finalizers, []string{testKeepFinalizer}) ||
+		len(idSec.Data) != 8 || string(idSec.Data["extra-key"]) != "keep-me" {
+		t.Fatalf("identity Secret transform invalid: ann=%v fin=%v keys=%d", idSec.Annotations, idSec.Finalizers, len(idSec.Data))
 	}
 
 	// Secret outside gwNS: preserves authorizedKeysFrom public key and strips private keys.
@@ -1476,6 +1709,11 @@ func TestP2_CacheTransforms(t *testing.T) {
 	if len(authSec.Data) != 1 || string(authSec.Data["keys.pub"]) != pub {
 		t.Fatalf("authorizedKeys Secret Data = %v, want only keys.pub", authSec.Data)
 	}
+}
+
+func assertServiceCacheTransform(t *testing.T) {
+	t.Helper()
+	svcTransform := transformService(configNamespace)
 
 	// Service: preserves extended fields & foreign annotations in gwNS; strips outside gwNS.
 	gwSvcObj, err := svcTransform(&corev1.Service{
@@ -1511,18 +1749,22 @@ func TestP2_CacheTransforms(t *testing.T) {
 			Name: testBackendSvc, Namespace: testTenantNS,
 			Annotations: map[string]string{"a": "b"},
 		},
-		Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP, ClusterIP: "10.96.0.1"},
+		Spec: corev1.ServiceSpec{
+			Type:      corev1.ServiceTypeClusterIP,
+			ClusterIP: "10.96.0.1",
+			Selector:  map[string]string{testLabelApp: testBackendSvc},
+			Ports:     []corev1.ServicePort{{Name: sshPortName, Port: 22}},
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	extSvc := extSvcObj.(*corev1.Service)
-	if extSvc.Spec.Type != corev1.ServiceTypeClusterIP || extSvc.Spec.ClusterIP != "" || extSvc.Annotations != nil {
+	if extSvc.Spec.Type != corev1.ServiceTypeClusterIP ||
+		extSvc.Spec.ClusterIP != "10.96.0.1" ||
+		extSvc.Spec.Ports != nil ||
+		extSvc.Spec.Selector != nil ||
+		extSvc.Annotations != nil {
 		t.Fatalf("outside gwNS Service transform invalid: %+v", extSvc)
-	}
-
-	opts := CacheOptions(configNamespace)
-	if len(opts.ByObject) < 10 {
-		t.Fatalf("CacheOptions ByObject count = %d, want >= 10", len(opts.ByObject))
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -44,6 +45,9 @@ func TestE2E(t *testing.T) {
 }
 
 var _ = BeforeSuite(func() {
+	configureKubectlKubeRC()
+	verifyKindContext()
+
 	By("building the manager image")
 	cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", managerImage))
 	_, err := utils.Run(cmd)
@@ -52,9 +56,56 @@ var _ = BeforeSuite(func() {
 	By("loading the manager image on Kind")
 	err = utils.LoadImageToKindClusterWithName(managerImage)
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the manager image into Kind")
-
-	configureKubectlKubeRC()
 })
+
+func kindBinary() string {
+	if v := strings.TrimSpace(os.Getenv("KIND")); v != "" {
+		return v
+	}
+	return "kind"
+}
+
+func kindClusterName() string {
+	if v := strings.TrimSpace(os.Getenv("KIND_CLUSTER")); v != "" {
+		return v
+	}
+	return "kind"
+}
+
+func kindKubeContext() string {
+	return "kind-" + kindClusterName()
+}
+
+func kubectlCmd(args ...string) *exec.Cmd {
+	full := make([]string, 0, len(args)+2)
+	full = append(full, "--context", kindKubeContext())
+	full = append(full, args...)
+	return exec.Command("kubectl", full...)
+}
+
+func makeKubeContextArg() string {
+	return fmt.Sprintf("KUBECONTEXT=%s", kindKubeContext())
+}
+
+// verifyKindContext refuses to run e2e tests unless the targeted context is a
+// verified isolated Kind cluster (never a shared dev or production cluster).
+func verifyKindContext() {
+	cluster := kindClusterName()
+	kubeCtx := kindKubeContext()
+	ExpectWithOffset(1, kubeCtx).To(HavePrefix("kind-"),
+		"e2e tests must only target a kind-* kubectl context")
+
+	By(fmt.Sprintf("verifying isolated Kind cluster %q (context %q)", cluster, kubeCtx))
+	clustersOut, err := utils.Run(exec.Command(kindBinary(), "get", "clusters"))
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to list Kind clusters")
+	ExpectWithOffset(1, utils.GetNonEmptyLines(clustersOut)).To(ContainElement(cluster),
+		fmt.Sprintf("Kind cluster %q not found; refusing to run e2e tests", cluster))
+
+	contextsOut, err := utils.Run(exec.Command("kubectl", "config", "get-contexts", "-o", "name"))
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to list kubectl contexts")
+	ExpectWithOffset(1, utils.GetNonEmptyLines(contextsOut)).To(ContainElement(kubeCtx),
+		fmt.Sprintf("kubectl context %q not found; refusing to run e2e tests", kubeCtx))
+}
 
 // Disable kubectl kuberc by default for test isolation.
 func configureKubectlKubeRC() {

@@ -24,6 +24,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -194,6 +195,7 @@ func TestNormalizeExternalHostRejectsInjection(t *testing.T) {
 func TestSSHPiperDeploymentSecurityHardening(t *testing.T) {
 	gw := &v1.SSHGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: sshGatewayName, Namespace: configNamespace},
+		Spec:       v1.SSHGatewaySpec{BannerText: "Welcome $USER $(HOME)"},
 	}
 	gwName := naming.SSHGatewayName(sshGatewayName)
 	deploy := sshpiperDeployment(
@@ -202,35 +204,89 @@ func TestSSHPiperDeploymentSecurityHardening(t *testing.T) {
 		sshgateway.DefaultGatewayImage,
 		validatedGatewayConfig{listener: v1.SSHListener{Name: sshPortName, Port: 2222}},
 		naming.SSHHostKeySecret(gwName),
-		1,
+		testHostKeyHash,
 	)
-	podSpec := deploy.Spec.Template.Spec
+	assertPodSecurityHardening(t, deploy)
+	assertSSHPiperHardenedArgs(t, deploy.Spec.Template.Spec.Containers[0])
+	assertProjectedConfigShardVolume(t, deploy.Spec.Template.Spec)
+}
 
+func assertPodSecurityHardening(t *testing.T, deploy *appsv1.Deployment) {
+	t.Helper()
+	podSpec := deploy.Spec.Template.Spec
 	if podSpec.AutomountServiceAccountToken == nil || *podSpec.AutomountServiceAccountToken {
 		t.Fatal("AutomountServiceAccountToken must be false")
 	}
+	if podSpec.EnableServiceLinks == nil || *podSpec.EnableServiceLinks {
+		t.Fatal("EnableServiceLinks must be false")
+	}
 	if podSpec.SecurityContext == nil ||
 		podSpec.SecurityContext.RunAsNonRoot == nil || !*podSpec.SecurityContext.RunAsNonRoot ||
+		podSpec.SecurityContext.RunAsUser == nil || *podSpec.SecurityContext.RunAsUser != sshpiperUID ||
+		podSpec.SecurityContext.RunAsGroup == nil || *podSpec.SecurityContext.RunAsGroup != sshpiperUID ||
+		podSpec.SecurityContext.FSGroup == nil || *podSpec.SecurityContext.FSGroup != sshpiperUID ||
 		podSpec.SecurityContext.SeccompProfile == nil ||
 		podSpec.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
 		t.Fatalf("PodSecurityContext not hardened: %+v", podSpec.SecurityContext)
 	}
+	if deploy.Spec.Template.Annotations[naming.AnnotationHostKeyHash] != testHostKeyHash {
+		t.Fatalf("pod hostkey hash annotation = %q, want %q",
+			deploy.Spec.Template.Annotations[naming.AnnotationHostKeyHash], testHostKeyHash)
+	}
+}
 
-	c := podSpec.Containers[0]
+func assertSSHPiperHardenedArgs(t *testing.T, c corev1.Container) {
+	t.Helper()
 	if c.SecurityContext == nil ||
 		c.SecurityContext.AllowPrivilegeEscalation == nil || *c.SecurityContext.AllowPrivilegeEscalation ||
 		c.SecurityContext.ReadOnlyRootFilesystem == nil || !*c.SecurityContext.ReadOnlyRootFilesystem ||
 		c.SecurityContext.Capabilities == nil || !slices.Equal(c.SecurityContext.Capabilities.Drop, []corev1.Capability{"ALL"}) {
 		t.Fatalf("Container SecurityContext not hardened: %+v", c.SecurityContext)
 	}
-	for _, forbidden := range []string{"--enable-proxy-protocol", "--allow-bad-username"} {
+	for _, forbidden := range []string{"--enable-proxy-protocol", "--allow-bad-username", testLegacyYAMLPluginPath} {
 		if slices.Contains(c.Args, forbidden) {
 			t.Fatalf("sshpiper args must not contain %q: %v", forbidden, c.Args)
 		}
 	}
-	for _, required := range []string{"--disable-local-forwarding", "--disable-remote-forwarding"} {
+	for _, required := range []string{
+		"--disable-local-forwarding", "--disable-remote-forwarding",
+		testFlagBannerText, "Welcome $$USER $$(HOME)",
+		sshpiperLuaPluginPath, testFlagScript, testRouterScriptPath,
+	} {
 		if !slices.Contains(c.Args, required) {
 			t.Fatalf("sshpiper args missing %q: %v", required, c.Args)
+		}
+	}
+	luaIdx := slices.Index(c.Args, sshpiperLuaPluginPath)
+	if luaIdx < 0 || luaIdx+2 >= len(c.Args) ||
+		c.Args[luaIdx+1] != testFlagScript || c.Args[luaIdx+2] != testRouterScriptPath {
+		t.Fatalf("lua router plugin must be primary with --script %s: %v", testRouterScriptPath, c.Args)
+	}
+}
+
+func assertProjectedConfigShardVolume(t *testing.T, podSpec corev1.PodSpec) {
+	t.Helper()
+	var cfgVol *corev1.Volume
+	for i := range podSpec.Volumes {
+		if podSpec.Volumes[i].Name == sshpiperConfigVolume {
+			cfgVol = &podSpec.Volumes[i]
+			break
+		}
+	}
+	if cfgVol == nil || cfgVol.Projected == nil || len(cfgVol.Projected.Sources) != sshgateway.MaxConfigShards {
+		t.Fatalf("config volume must pre-project %d shard slots: %+v", sshgateway.MaxConfigShards, cfgVol)
+	}
+	shard0Proj := cfgVol.Projected.Sources[0].ConfigMap
+	if shard0Proj == nil || shard0Proj.Optional != nil || len(shard0Proj.Items) != 2 ||
+		shard0Proj.Items[0].Path != sshgateway.RouterScriptFileName ||
+		shard0Proj.Items[1].Path != sshgateway.RouteShardFileName(0) {
+		t.Fatalf("shard 0 projection must require router.lua and routes-00.dat: %+v", shard0Proj)
+	}
+	for i := 1; i < sshgateway.MaxConfigShards; i++ {
+		cmProj := cfgVol.Projected.Sources[i].ConfigMap
+		if cmProj == nil || cmProj.Optional == nil || !*cmProj.Optional ||
+			len(cmProj.Items) != 1 || cmProj.Items[0].Path != sshgateway.RouteShardFileName(i) {
+			t.Fatalf("shard %d projection invalid: %+v", i, cmProj)
 		}
 	}
 }
@@ -433,7 +489,7 @@ func TestDeploymentMatchesDetectsTemplateAndContainerDrift(t *testing.T) {
 		sshgateway.DefaultGatewayImage,
 		validatedGatewayConfig{listener: v1.SSHListener{Name: sshPortName, Port: 2222}},
 		naming.SSHHostKeySecret(gwName),
-		1,
+		testHostKeyHash,
 	)
 	desired.OwnerReferences = []metav1.OwnerReference{{
 		APIVersion: v1.GroupVersion.String(),
@@ -447,40 +503,59 @@ func TestDeploymentMatchesDetectsTemplateAndContainerDrift(t *testing.T) {
 		t.Fatal("deploymentMatches() returned false for identical Deployment")
 	}
 
-	driftPorts := desired.DeepCopy()
-	driftPorts.Spec.Template.Spec.Containers[0].Ports[0].ContainerPort = 2200
-	if deploymentMatches(gw, driftPorts, desired) {
-		t.Fatal("deploymentMatches() missed container Ports drift")
+	// Out-of-band tampering with security invariants must be detected even if AnnotationSpecHash matches.
+	tamperCases := []struct {
+		name   string
+		mutate func(*appsv1.Deployment)
+	}{
+		{"VolumeMounts", func(d *appsv1.Deployment) { d.Spec.Template.Spec.Containers[0].VolumeMounts = nil }},
+		{"Volumes", func(d *appsv1.Deployment) { d.Spec.Template.Spec.Volumes = nil }},
+		{"PodTemplate Labels", func(d *appsv1.Deployment) { d.Spec.Template.Labels["tampered"] = "yes" }},
+		{"HostKeyHash", func(d *appsv1.Deployment) { d.Spec.Template.Annotations[naming.AnnotationHostKeyHash] = "other" }},
+		{"EnableServiceLinks", func(d *appsv1.Deployment) { d.Spec.Template.Spec.EnableServiceLinks = new(true) }},
+		{"AutomountServiceAccountToken", func(d *appsv1.Deployment) { d.Spec.Template.Spec.AutomountServiceAccountToken = new(true) }},
+		{"HostNetwork", func(d *appsv1.Deployment) { d.Spec.Template.Spec.HostNetwork = true }},
+		{"RunAsNonRoot", func(d *appsv1.Deployment) { d.Spec.Template.Spec.SecurityContext.RunAsNonRoot = new(false) }},
+		{"Container Command", func(d *appsv1.Deployment) { d.Spec.Template.Spec.Containers[0].Command = []string{"/bin/sh"} }},
+		{"Container Args", func(d *appsv1.Deployment) { d.Spec.Template.Spec.Containers[0].Args = []string{"--port", "2222"} }},
+		{"Container Env", func(d *appsv1.Deployment) {
+			d.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "SSHPIPERD_PLUGINS", Value: "evil"}}
+		}},
+		{"Container EnvFrom", func(d *appsv1.Deployment) {
+			d.Spec.Template.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{
+				ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "evil"}},
+			}}
+		}},
+	}
+	for _, tc := range tamperCases {
+		drifted := desired.DeepCopy()
+		tc.mutate(drifted)
+		if deploymentMatches(gw, drifted, desired) {
+			t.Fatalf("deploymentMatches() missed out-of-band %s drift", tc.name)
+		}
 	}
 
-	driftMounts := desired.DeepCopy()
-	driftMounts.Spec.Template.Spec.Containers[0].VolumeMounts = nil
-	if deploymentMatches(gw, driftMounts, desired) {
-		t.Fatal("deploymentMatches() missed VolumeMounts drift")
+	// Gateway spec changes (port, resources) must invalidate AnnotationSpecHash.
+	desiredNewPort := sshpiperDeployment(
+		gw, gwName, sshgateway.DefaultGatewayImage,
+		validatedGatewayConfig{listener: v1.SSHListener{Name: sshPortName, Port: 2200}},
+		naming.SSHHostKeySecret(gwName), testHostKeyHash,
+	)
+	if deploymentMatches(gw, desired, desiredNewPort) {
+		t.Fatal("deploymentMatches() missed listener port spec change")
 	}
 
-	driftVolumes := desired.DeepCopy()
-	driftVolumes.Spec.Template.Spec.Volumes = nil
-	if deploymentMatches(gw, driftVolumes, desired) {
-		t.Fatal("deploymentMatches() missed Volumes drift")
+	gwRes := gw.DeepCopy()
+	gwRes.Spec.Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")},
 	}
-
-	driftLabels := desired.DeepCopy()
-	driftLabels.Spec.Template.Labels["tampered"] = "yes"
-	if deploymentMatches(gw, driftLabels, desired) {
-		t.Fatal("deploymentMatches() missed PodTemplate Labels drift")
-	}
-
-	driftProbe := desired.DeepCopy()
-	driftProbe.Spec.Template.Spec.Containers[0].ReadinessProbe = nil
-	if deploymentMatches(gw, driftProbe, desired) {
-		t.Fatal("deploymentMatches() missed ReadinessProbe drift")
-	}
-
-	driftResources := desired.DeepCopy()
-	driftResources.Spec.Template.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
-	if deploymentMatches(gw, driftResources, desired) {
-		t.Fatal("deploymentMatches() missed container Resources drift")
+	desiredNewRes := sshpiperDeployment(
+		gwRes, gwName, sshgateway.DefaultGatewayImage,
+		validatedGatewayConfig{listener: v1.SSHListener{Name: sshPortName, Port: 2222}},
+		naming.SSHHostKeySecret(gwName), testHostKeyHash,
+	)
+	if deploymentMatches(gwRes, desired, desiredNewRes) {
+		t.Fatal("deploymentMatches() missed container Resources spec change")
 	}
 }
 

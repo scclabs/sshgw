@@ -21,79 +21,104 @@ kubectl -n sshgw-system get secret sshgw-main-hostkey \
   | ssh-keygen -yf /dev/stdin | ssh-keygen -lf -
 ```
 
-查看控制器发出的 Kubernetes Events（仅在状态条件转换、密钥轮换与分片生命周期动作时产生，避免事件风暴）：
+### Kubernetes Events
+
+控制器发出以下显式生命周期事件及状态条件转换事件：
+
+| 事件对象 | Reason | 类型 | 触发时机 |
+| --- | --- | --- | --- |
+| `SSHGateway` | `HostKeyCreated` | Normal | 首次创建 `sshgw-<gateway>-hostkey` Secret |
+| `SSHGateway` | `ConfigShardsChanged` | Normal | 网关分片数发生变化（如 `1 → 2`、`2 → 4`） |
+| `SSHGateway` / `SSHGatewayClass` | 条件 Reason（`Accepted`/`Ready`/`ConfigTooLarge` 等） | Normal / Warning | 状态条件发生转换 |
+| `Secret/sshgw-identity` | `IdentityKeyCreated` | Normal | 首次创建 `sshgw-identity` Secret |
+| `Secret/sshgw-identity` | `IdentityKeyPrepared` / `IdentityKeyPromoted` / `IdentityKeyFinalized` | Normal | 三阶段身份密钥轮换推进成功 |
+| `Secret/sshgw-identity` | `IdentityKeyRotationRejected` | Warning | 轮换前置条件不满足或注解动作非法 |
+| `SSHRoute` | 条件 Reason（`UsernameConflict`/`RefNotPermitted`/`Expired` 等） | Warning / Normal（仅恢复） | 异常或冲突时始终发出 Warning（消息带 `gateway <name>:` 前缀）；首次正常上线抑制 Normal 事件以避免大规模接入事件风暴，仅在从异常恢复为正常时发出 Normal 恢复事件 |
+
+常用查询命令：
 
 ```bash
 kubectl -n sshgw-system describe sshgateway main
-kubectl -n project-demo describe sshroute agent-login
+kubectl -n sshgw-system describe secret sshgw-identity
+kubectl -n demo describe sshroute app-ssh
 kubectl -n sshgw-system get events --field-selector reportingComponent=sshgw --sort-by=.lastTimestamp
 ```
 
-## 查看分片路由表
+## 查看分片路由表与 Lua 路由脚本
+
+分片 0（`sshgw-<gateway>`）包含纯公钥路由脚本 `router.lua` 与主路由分片 `routes-00.dat`（含网关级 `G` 元数据、去重公钥表 `K`、主机密钥表 `H` 与路由/CIDR 条目 `R`），后续分片（`sshgw-<gateway>-shard-1..N-1`）分别包含 `routes-01.dat..routes-31.dat`。所有分片槽位已通过 `optional: true` 预投影到 Deployment 卷中，数据面每秒按分片首行 SHA-256 修订哈希增量热重载，分片数扩缩与路由变更均**不会重启 Pod**：
 
 ```bash
-# 单分片场景（status.configShards == 1）
-kubectl -n sshgw-system get configmap sshgw-main -o jsonpath='{.data.sshpiperd\.yaml}'
+# 查看主分片紧凑路由与 CIDR 数据表（routes-00.dat）
+kubectl -n sshgw-system get configmap sshgw-main -o jsonpath='{.data.routes-00\.dat}'
 
-# 多分片场景（列出全部 ConfigMap 分片）
+# 列出全部 ConfigMap 分片
 kubectl -n sshgw-system get configmap -l sshgw.scclabs.dev/ssh-gateway=main,sshgw.scclabs.dev/config-shard
 ```
 
 ## 可控零中断密钥轮换
 
-控制器在常规调谐中**绝不会自动重建已有密钥**；所有轮换均由运维人员显式触发，分阶段无中断完成。
+控制器在常规调谐中**绝不会自动重建已有密钥**；所有轮换均由运维人员显式触发，分阶段无中断完成。若已有 `sshgw-identity` 或 `sshgw-<gateway>-hostkey` 中的私钥损坏，控制器将置 `Programmed=False` 并发出 Warning 事件，而不会覆盖原 Secret。
 
-### 1. 后端身份密钥 `sshgw-identity` 三阶段轮换
+### 1. 网关后端身份密钥 `sshgw-identity` 三阶段轮换
+
+控制器在进程内对 `sshgw-identity` 轮换加锁串行化并采用乐观锁局部 Patch（保留原有 Finalizers 与自定义键），所有身份轮换事件均记录在 `Secret/sshgw-identity` 对象上：
 
 1. **准备阶段（`prepare`）**：生成下一代密钥 K2 并写入聚合公钥 `authorized-publickeys`（含 K1 与 K2）：
    ```bash
    kubectl -n sshgw-system annotate secret sshgw-identity \
      sshgw.scclabs.dev/rotate-identity=prepare --overwrite
    ```
-   确认事件 `IdentityKeyPrepared`、`sshgw.scclabs.dev/identity-rotation-phase=prepared` 以及 `SSHGateway.status.nextIdentityPublicKeyFingerprint`；将 `sshgw-identity` 的 `authorized-publickeys` 同步到所有后端 `sshd`，使后端同时信任 K1 与 K2。
+   通过 `kubectl -n sshgw-system describe secret sshgw-identity` 确认 `IdentityKeyPrepared` 事件、`sshgw.scclabs.dev/identity-rotation-phase=prepared` 注解以及 `SSHGateway.status.nextIdentityPublicKeyFingerprint`；将 `sshgw-identity` 的 `authorized-publickeys` 同步到所有后端 `sshd`，使后端同时信任 K1 与 K2。
 
-2. **切换阶段（`promote`）**：确认所有后端已信任 K2 后，将 K2 晋升为活跃私钥（K1 移入 `*-previous`，`authorized-publickeys` 仍保留 K2 与 K1）：
+2. **切换阶段（`promote`）**：确认所有后端已信任 K2 且当前处于 `prepared` 阶段后，将 K2 晋升为活跃私钥（K1 移入 `*-previous`，`authorized-publickeys` 仍保留 K2 与 K1）：
    ```bash
    kubectl -n sshgw-system annotate secret sshgw-identity \
      sshgw.scclabs.dev/rotate-identity=promote --overwrite
    ```
-   确认事件 `IdentityKeyPromoted` 与 `identity-rotation-phase=promoted`；kubelet 同步挂载后，新建立的 SSH 连接自动使用 K2 登录后端。
+   在 `Secret/sshgw-identity` 上确认 `IdentityKeyPromoted` 事件与 `identity-rotation-phase=promoted`；kubelet 同步挂载后，`router.lua` 每 5 秒自动热重载身份私钥（零 Pod 重启），新建立的 SSH 连接自动使用 K2 登录后端。
 
 3. **清理阶段（`finalize`）**：确认业务稳定后移除旧密钥 K1，结束轮换：
    ```bash
    kubectl -n sshgw-system annotate secret sshgw-identity \
      sshgw.scclabs.dev/rotate-identity=finalize --overwrite
    ```
-   确认事件 `IdentityKeyFinalized`、`authorized-publickeys` 仅剩 K2、阶段注解已清除；后端可安全撤销旧公钥 K1。
+   确认 `IdentityKeyFinalized` 事件、`authorized-publickeys` 仅剩 K2、阶段注解已清除；后端可安全撤销旧公钥 K1。
 
-若前置阶段缺失（例如 `promoted` 阶段尚未 `finalize` 就再次触发 `prepare`）或触发注解值非法，控制器记录 Warning 事件 `IdentityKeyRotationRejected` 且不会破坏现有密钥。
+若前置阶段缺失（例如未处于 `prepared` 阶段就执行 `promote`，或 `promoted` 阶段尚未 `finalize` 就再次触发 `prepare`）或触发注解值非法，控制器在 `Secret/sshgw-identity` 上记录 Warning 事件 `IdentityKeyRotationRejected` 且不会破坏现有密钥。
 
 ### 2. 网关主机密钥 `sshgw-<gateway>-hostkey` 多算法双密钥平滑轮换
 
-OpenSSH 与 Go `ssh.ServerConfig.AddHostKey` 为每种主机密钥算法仅保留一把密钥。由于主密钥 `sshgw-<gateway>-hostkey` 为 `ed25519`，`extraHostKeySecretName` **必须使用不同算法**（如 ECDSA 或 RSA；传入 `ed25519` 会被控制器拒绝以避免静默覆盖主密钥），作为零中断切换的过渡密钥：
+OpenSSH 与 Go `ssh.ServerConfig.AddHostKey` 为每种主机密钥算法仅保留一把密钥。由于主密钥 `sshgw-<gateway>-hostkey` 为 `ed25519`，`extraHostKeySecretName` **必须使用不同算法**（ECDSA 或 RSA；传入 `ed25519` 会被控制器拒绝以避免静默覆盖主密钥），作为零中断切换的过渡密钥：
 
-1. 在网关命名空间创建 `type: Opaque` 的附加主机密钥 Secret（例如使用 `ssh-keygen -t ecdsa -b 256` 生成 ECDSA 或 RSA 私钥，存入键名 `ssh_host_ed25519_key`，Secret 名称不得为 `sshgw-identity` 或 `sshgw-<gateway>-hostkey`）。
-2. 在 `SSHGateway.spec.extraHostKeySecretName` 中引用该 Secret：网关通过 `--server-key /etc/sshpiper/ssh_host_*` 同时对外提供主 `ed25519` 与附加 `ECDSA`/`RSA` 两把主机密钥，`status.extraHostKeyFingerprint` 公布附加密钥指纹，客户端可先将附加算法指纹加入 `known_hosts`。
-3. 如需轮换主 `ed25519` 密钥：待客户端完成附加算法指纹信任后，用新 `ed25519` 私钥替换 `sshgw-<gateway>-hostkey` 的 `ssh_host_ed25519_key` 并滚动重启网关 Deployment；待客户端更新新 `ed25519` 指纹后，再清空 `spec.extraHostKeySecretName`。
+1. 在网关命名空间创建 `type: Opaque` 的附加主机密钥 Secret（例如使用 `ssh-keygen -t ecdsa -b 256` 生成 ECDSA 或 RSA 私钥，存入键名 `ssh_host_ecdsa_key` 或 `ssh_host_rsa_key`，亦兼容旧键名 `ssh_host_ed25519_key`；Secret 名称不得为 `sshgw-identity` 或 `sshgw-<gateway>-hostkey`）。
+2. 在 `SSHGateway.spec.extraHostKeySecretName` 中引用该 Secret：网关通过 `--server-key /etc/sshpiper/ssh_host_*` 同时对外提供主 `ed25519` 与附加 `ECDSA`/`RSA` 两把主机密钥，Pod 模板自动更新 `sshgw.scclabs.dev/hostkey-hash` 触发滚动生效，`status.extraHostKeyFingerprint` 公布附加密钥指纹，客户端可先将附加算法指纹加入 `known_hosts`。
+3. 如需轮换主 `ed25519` 密钥：待客户端完成附加算法指纹信任后，用新 `ed25519` 私钥替换 `sshgw-<gateway>-hostkey` 的 `ssh_host_ed25519_key`。控制器检测到指纹变化后会自动更新 Pod 模板上的 `sshgw.scclabs.dev/hostkey-hash` 触发滚动更新（无需手工 `kubectl rollout restart`）；待客户端更新新 `ed25519` 指纹后，再清空 `spec.extraHostKeySecretName`。
 
-## 安全与会话审计运维
+## 安全、审计与大规模调优
 
-- **`failToBan`**：已自动将 `127.0.0.1/32`、`::1/128` 及节点 `$(HOST_IP)` 加入白名单以保护 kubelet TCP 探针；如前端存在共享 NAT 出口 IP，建议先开启 `logOnly: true` 观察日志或将其加入 `ignoreIPs`。
+- **`externalTrafficPolicy: Local`（来源 CIDR ACL 与 `failToBan` 必需）**：`SSHRoute` 的 `allowedCIDRs`/`deniedCIDRs`（由 `router.lua` 在认证阶段 fail-closed 强制执行）以及 `failToBan` 均依赖真实客户端源 IP。对于 `LoadBalancer`/`NodePort` Service 必须保持 `externalTrafficPolicy: Local`（默认）；若设为 `Cluster`，kube-proxy 会将来源 IP SNAT 为节点 IP，导致 CIDR ACL 误拦截/误放行以及 `failToBan` 封禁节点 IP。若网关位于 L4 负载均衡器或代理之后（如 `ClusterIP` 配合上游代理），请启用 `spec.proxyProtocol` 并配置可信代理网段 `allowedAddresses`。
+- **`failToBan`**：已自动将 `127.0.0.1/32`、`::1/128` 及节点 `$(HOST_IP)` 加入白名单以保护 kubelet TCP 探针；如前端存在共享 NAT 出口 IP 或双栈辅助节点 IP，建议先开启 `logOnly: true` 观察日志或将其加入 `ignoreIPs`。
 - **`proxyProtocol`**：仅在上游四层代理（如 HAProxy、NLB、Nginx Stream）确实发送 PROXY protocol 头时启用，并将代理源网段填入 `allowedAddresses`；启用后绕过代理的直连握手会失败。
 - **`audit` 会话录屏**：录屏保存在容器 `/var/log/sshpiper/recordings`（`usernameAsSubdir: true` 时按用户名分子目录），`asciicast` 可用 `asciinema play` 回放，`typescript` 可用 `scriptreplay` 回放。生产持久化请使用 `persistentVolumeClaimName`（多副本需 `ReadWriteMany` PVC；单副本挂 PVC 时 Deployment 自动采用 `Recreate` 策略）。
-- **`networkPolicy`**：开启后自动放行 SSH 端口入站、指标端口入站（启用 `metrics` 时）与 DNS（TCP/UDP 53）出站；未配置 `egressTo` 时默认放行允许接入及已规划的后端命名空间，配置 `egressTo` 将替换默认后端出站目标（DNS 保持放行），同时可通过 `ingressFrom`、`metricsIngressFrom` 收紧入站来源。
+- **`networkPolicy`**：开启后自动放行 SSH 端口入站、指标端口入站（`metricsIngressFrom` 留空时默认仅放行网关自身命名空间）与 DNS 出站（TCP/UDP `53` 与 `5353`，兼容 CoreDNS 与 NodeLocal DNSCache）；未配置 `egressTo` 时仅放行当前已规划的后端命名空间（不按 Service 端口过滤，确保 Cilium/Calico 等 post-DNAT CNI 下非 22 Pod `targetPort` 正常连通），配置 `egressTo` 将替换默认后端出站目标（DNS 保持放行）。
+- **大规模集群并发与 API 限流调优**：当单集群路由数量达到数千至数万条或多网关并行时，可按需调高控制器参数：
+  - `--gateway-max-concurrent-reconciles`（Chart `manager.gatewayMaxConcurrentReconciles`，默认 `4`）控制多网关并发规划数；
+  - `--max-concurrent-reconciles`（默认 `8`）控制 `SSHRoute` 状态调谐并发数；
+  - `--kube-api-qps`（默认 `50`）与 `--kube-api-burst`（默认 `100`）控制访问 apiserver 的客户端限流（可在 Chart `manager.args` 中追加）。
 
 ## 排障
 
 | 现象 | 排查方向 |
 | --- | --- |
-| `ssh: handshake failed: no matching keys` / `Permission denied` | 客户端公钥是否在 `authorizedKeys` 或 `authorizedKeysFrom` 中；`allowedCIDRs`/`deniedCIDRs` 是否拦截了来源 IP；是否被 `failToBan` 临时封禁。 |
+| `ssh: handshake failed: no matching keys` / `Permission denied` | 客户端公钥是否在 `authorizedKeys` 或 `authorizedKeysFrom` 中；是否被 `failToBan` 临时封禁。 |
+| 连接被 Lua 路由/CIDR ACL 拒绝 | 查看 `kubectl -n sshgw-system logs deploy/sshgw-<gateway>` 与分片 `routes-00.dat` 内容；核对 `allowedCIDRs`/`deniedCIDRs`；若经 `Cluster` 流量策略或未启用 `proxyProtocol` 导致看到节点/代理 IP，请切换 `externalTrafficPolicy: Local` 或启用 `proxyProtocol`；若提示分片不可读或格式非法，检查主分片 ConfigMap `sshgw-<gateway>` 是否包含完整 `router.lua` 与 `routes-00.dat`。 |
 | 连接被拒绝或握手超时 | `kubectl -n sshgw-system logs deploy/sshgw-<gateway>`；确认 `SSHGateway` 为 `Ready=True`、Service 有地址；若启用 `proxyProtocol`，核对上游代理源 IP 是否在 `allowedAddresses` 且确实发送了 PROXY 头。 |
-| 路由未生效（`Accepted=False`） | `kubectl describe sshroute` 查看条件 reason：`Disabled`（路由或全部规则已停用）、`Expired`（超过 `expiresAt`）、`UsernameConflict`（用户名被更早创建的活跃路由占用）、`InvalidAuthorizedKeys`、`InvalidCIDR`、`NotAllowedByListeners`、`NoMatchingParent`。 |
-| `ResolvedRefs=False` | 查看 reason：`RefNotPermitted`（跨命名空间后端缺少目标命名空间的 `SSHReferenceGrant` 或规则不匹配）、`BackendNotFound`（后端 Service 缺失或为 `ExternalName`）、`HostKeyNotFound`（内联 `hostKey` 非法或 `<service>-hostkey` 缺失）、`AuthorizedKeysSourceNotFound`（同命名空间 `authorizedKeysFrom` 引用的 ConfigMap/`type: Opaque` Secret 或 key 不存在）。 |
+| 路由未生效（`Accepted=False`） | `kubectl describe sshroute` 查看条件 reason：`ParentNotAccepted`（目标父网关未就绪/被拒）、`Disabled`（路由或全部规则已停用）、`Expired`（超过 `expiresAt`）、`UsernameConflict`（用户名被更早创建的路由占用，或同一路由跨规则重复）、`ConfigTooLarge`（单条规则序列化超过 64 KiB）、`Invalid`、`InvalidAuthorizedKeys`（含 RSA 不在 2048–8192 位）、`InvalidCIDR`、`NotAllowedByListeners`、`NoMatchingParent`。 |
+| `ResolvedRefs=False` | 查看 reason：`RefNotPermitted`（跨命名空间后端缺少目标命名空间的 `SSHReferenceGrant`，或后端 `username`/`port` 不在授权范围内）、`BackendNotFound`（后端 Service 缺失或为 `ExternalName`）、`HostKeyNotFound`（内联 `hostKey` 非法或 `<service>-hostkey` 缺失）、`AuthorizedKeysSourceNotFound`（同命名空间 `authorizedKeysFrom` 引用的 ConfigMap/`type: Opaque` Secret 或 key 不存在；确保外部源带有 `sshgw.scclabs.dev/authorized-keys: "true"` 标签以免非法公钥内容被缓存裁剪）。 |
 | 后端报 `Permission denied (publickey)` | 后端 `sshd` 未信任 `sshgw-identity` 的活跃 `ssh-publickey`（轮换期间检查是否同步了 `authorized-publickeys`），或 `backendRefs[].username` 账号不存在。 |
-| 后端主机密钥校验失败 | `hostKey` 或 `<service>-hostkey` 与后端 `sshd` 实际主机密钥不一致（后端重建后常见），需重新同步。 |
-| 网关未创建或未更新数据面 | 查看 `SSHGateway` 条件与事件：`NotGatewayNamespace`（不在 `--gateway-namespace`）、`Invalid`（字段配置非法，如 `selector`/`loginGraceTime`/`proxyProtocol`/`failToBan`/`extraHostKeySecretName` 含同算法 ed25519 等）、`InvalidCIDR`、`ConfigTooLarge`（超过 32 × 768 KiB 分片上限，需拆分到多个 `SSHGateway`）。 |
+| 后端主机密钥校验失败 | `hostKey` 或 `<service>-hostkey` 与后端 `sshd` 实际主机密钥不一致（后端重建后常见），需重新同步；若后端同时暴露 ECDSA 与 Ed25519 主机密钥，Go `x/crypto/ssh` 会优先协商 `ecdsa-sha2-nistp256`，请仅在后端保留 Ed25519 `HostKey` 或改用实际协商的主机公钥。 |
+| 网关未创建或未更新数据面 | 查看 `SSHGateway` 条件与事件：`NotGatewayNamespace`（不在 `--gateway-namespace`）、`Invalid`（网关名 >49 字符或字段配置非法，如 `loadBalancerIP`/`externalHost`/`selector`/`loginGraceTime`/`proxyProtocol`/`failToBan`/`extraHostKeySecretName` 等）、`InvalidCIDR`、`ConfigTooLarge`（`Programmed=False`，超过 32 × 768 KiB 分片上限，需拆分到多个 `SSHGateway`）；若 `Programmed=False` 且提示主主机密钥或 `sshgw-identity` 私钥损坏，请人工修复对应 Secret。 |
 
 ## 卸载与清理
 

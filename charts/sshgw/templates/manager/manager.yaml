@@ -86,10 +86,16 @@ spec:
         - --metrics-bind-address=0
         {{- end }}
         - --health-probe-bind-address=:{{ .Values.manager.healthProbe.port }}
-        - --gateway-namespace={{ .Values.gateway.namespace | default .Release.Namespace }}
+        - --gateway-namespace={{ include "sshgw.gatewayNamespace" . }}
         - --gateway-image={{ .Values.gateway.image }}
+        {{- if .Values.manager.gatewayMaxConcurrentReconciles }}
+        - --gateway-max-concurrent-reconciles={{ .Values.manager.gatewayMaxConcurrentReconciles }}
+        {{- end }}
+        {{- if .Values.rbac.namespaced }}
+        - --watch-namespace={{ include "sshgw.gatewayNamespace" . }}
+        {{- end }}
         {{- range .Values.manager.args }}
-        - {{ tpl . $ }}
+        - {{ tpl . $ | quote }}
         {{- end }}
         image: "{{ .Values.manager.image.repository | default "controller" }}{{- if not (contains "@" (.Values.manager.image.repository | default "controller")) }}:{{ .Values.manager.image.tag | default .Chart.AppVersion }}{{- end }}"
         {{- with .Values.manager.image.pullPolicy }}
@@ -154,7 +160,7 @@ spec:
         {{- if $hasMetricsTLS }}
         - name: metrics-certs
           secret:
-            secretName: {{ .Values.metrics.tlsSecretName }}
+            secretName: {{ .Values.metrics.tlsSecretName | quote }}
             optional: false
         {{- end }}
         {{- with .Values.manager.extraVolumes }}

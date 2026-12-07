@@ -31,16 +31,19 @@ spec:
     - jsonPath: .status.conditions[?(@.type=='Ready')].status
       name: Ready
       type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
     name: v1alpha1
     schema:
       openAPIV3Schema:
         description: |-
-          SSHGateway is a platform entry point for SSH into project pods, modelled on
+          SSHGateway is an entry point for SSH into backend Services, modelled on
           the Gateway API Gateway. The operator runs sshpiper for it; sshpiper routes
           each connection by username to the SSHRoute that matches, and authenticates
           the client with the route's authorized keys.
 
-          Gateways live in the gateway namespace. Routes attach from project
+          Gateways live in the gateway namespace. Routes attach from permitted
           namespaces when the listener's allowedRoutes admits them.
         properties:
           apiVersion:
@@ -988,6 +991,7 @@ spec:
                     anyOf:
                     - type: integer
                     - type: string
+                    default: 256Mi
                     description: |-
                       emptyDirSizeLimit sets the maximum size of the recording emptyDir volume
                       (defaults to 256Mi when emptyDir is true and omitted).
@@ -1038,6 +1042,10 @@ spec:
                   is specified) and used to build SSHRoute status endpoints.
                 maxLength: 512
                 type: string
+                x-kubernetes-validations:
+                - message: externalHost must be a valid host, IP, or host:port without
+                    whitespace, control characters, URI delimiters, or shell metacharacters
+                  rule: self == '' || isIP(self) || self.matches(r'^([A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9.])?|\[[0-9A-Fa-f:.]+\])(:[1-9][0-9]{0,4})?$')
               externalTrafficPolicy:
                 description: |-
                   externalTrafficPolicy controls source-IP preservation on LoadBalancer/NodePort
@@ -1049,9 +1057,10 @@ spec:
               extraHostKeySecretName:
                 description: |-
                   extraHostKeySecretName names an additional Secret in the gateway namespace
-                  holding a private host key (under ssh_host_ed25519_key) of a different
-                  algorithm (e.g. ECDSA or RSA) to serve alongside the primary Ed25519 host
-                  key. Ed25519 keys are rejected to prevent overwriting the primary host key.
+                  holding a private host key (under ssh_host_ecdsa_key, ssh_host_rsa_key, or
+                  fallback ssh_host_ed25519_key) of a different algorithm (e.g. ECDSA or RSA)
+                  to serve alongside the primary Ed25519 host key. Ed25519 keys are rejected
+                  to prevent overwriting the primary host key.
                 maxLength: 253
                 type: string
               failToBan:
@@ -1059,6 +1068,7 @@ spec:
                   protection plugin.
                 properties:
                   banDuration:
+                    default: 60m
                     description: |-
                       banDuration is how long a banned IP stays blocked (e.g. "60m"). Defaults to
                       60m when omitted.
@@ -1239,7 +1249,6 @@ spec:
                       type: string
                   required:
                   - name
-                  - port
                   type: object
                 maxItems: 1
                 minItems: 1
@@ -1256,6 +1265,9 @@ spec:
                   Service.
                 maxLength: 64
                 type: string
+                x-kubernetes-validations:
+                - message: loadBalancerIP must be a valid IPv4 or IPv6 address
+                  rule: self == '' || isIP(self)
               loadBalancerSourceRanges:
                 description: |-
                   loadBalancerSourceRanges restricts client IP CIDRs permitted to reach a
@@ -1312,9 +1324,11 @@ spec:
                   egressTo:
                     description: |-
                       egressTo configures destination peers the gateway pods may connect to (DNS
-                      egress on TCP/UDP port 53 is always allowed). When empty, egress defaults
-                      to DNS plus the gateway's allowed route namespaces and authorized backend
-                      namespaces; when non-empty, it replaces those default backend egress peers.
+                      egress on TCP/UDP ports 53 and 5353 is always allowed, supporting both
+                      CoreDNS and NodeLocal DNSCache). When empty, egress defaults to DNS plus
+                      the currently planned backend namespaces (without Service-port filtering so
+                      arbitrary backend Pod targetPorts work under post-DNAT CNIs); when
+                      non-empty, it replaces those default backend egress peers.
                     items:
                       description: |-
                         NetworkPolicyPeer describes a peer to allow traffic to/from. Only certain combinations of
@@ -1594,7 +1608,7 @@ spec:
                   metricsIngressFrom:
                     description: |-
                       metricsIngressFrom restricts peers allowed to scrape the metrics port when
-                      metrics are enabled.
+                      metrics are enabled. When empty, ingress defaults to the gateway namespace.
                     items:
                       description: |-
                         NetworkPolicyPeer describes a peer to allow traffic to/from. Only certain combinations of
@@ -1904,6 +1918,7 @@ spec:
                 - ClusterIP
                 type: string
               terminationGracePeriodSeconds:
+                default: 300
                 description: |-
                   terminationGracePeriodSeconds sets the graceful shutdown period for gateway
                   pods in seconds. Defaults to 300 when omitted.
@@ -2162,16 +2177,9 @@ spec:
                 && self.ipFamilyPolicy != ''SingleStack'')'
             - message: metrics.port must not equal the SSH listener port
               rule: '!(has(self.metrics) && has(self.metrics.enabled) && self.metrics.enabled)
-                || !has(self.listeners) || size(self.listeners) == 0 || !has(self.listeners[0].port)
-                || ((has(self.metrics.port) && self.metrics.port > 0 ? self.metrics.port
-                : 9000) != self.listeners[0].port)'
-            - message: externalHost must not contain whitespace, userinfo, path, query,
-                or fragment
-              rule: '!has(self.externalHost) || (!self.externalHost.contains('' '')
-                && !self.externalHost.contains(''\t'') && !self.externalHost.contains(''\n'')
-                && !self.externalHost.contains(''\r'') && !self.externalHost.contains(''@'')
-                && !self.externalHost.contains(''/'') && !self.externalHost.contains(''?'')
-                && !self.externalHost.contains(''#''))'
+                || !has(self.listeners) || size(self.listeners) == 0 || ((has(self.metrics.port)
+                && self.metrics.port > 0 ? self.metrics.port : 9000) != (has(self.listeners[0].port)
+                && self.listeners[0].port > 0 ? self.listeners[0].port : 2222))'
           status:
             description: status defines the observed state of SSHGateway
             properties:
@@ -2265,7 +2273,7 @@ spec:
               identityPublicKeyFingerprint:
                 description: |-
                   identityPublicKeyFingerprint is the SHA256 fingerprint of the active
-                  platform identity public key used to authenticate to backends.
+                  gateway identity public key used to authenticate to backends.
                 type: string
               listeners:
                 description: listeners reports the state of each listener.
@@ -2288,12 +2296,16 @@ spec:
               nextIdentityPublicKeyFingerprint:
                 description: |-
                   nextIdentityPublicKeyFingerprint is the SHA256 fingerprint of the staged
-                  next platform identity public key during a prepared key rotation.
+                  next gateway identity public key during a prepared key rotation.
                 type: string
             type: object
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: metadata.name must be a DNS label of at most 49 characters
+          rule: '!has(self.metadata.name) || size(self.metadata.name) == 0 || (size(self.metadata.name)
+            <= 49 && self.metadata.name.matches(''^[a-z0-9]([-a-z0-9]*[a-z0-9])?$''))'
     served: true
     storage: true
     subresources:

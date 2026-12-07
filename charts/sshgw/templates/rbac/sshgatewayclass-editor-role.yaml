@@ -1,14 +1,7 @@
-{{- if .Values.rbac.helpers.enabled }}
+{{- if and .Values.rbac.helpers.enabled (not .Values.rbac.namespaced) }}
 apiVersion: rbac.authorization.k8s.io/v1
-{{- if .Values.rbac.namespaced }}
-kind: Role
-{{- else }}
 kind: ClusterRole
-{{- end }}
 metadata:
-{{- if .Values.rbac.namespaced }}
-  namespace: {{ .Release.Namespace }}
-{{- end }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "sshgw.name" . }}

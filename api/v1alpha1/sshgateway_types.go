@@ -48,6 +48,7 @@ const (
 	SSHReasonInvalid                      = "Invalid"
 	SSHReasonNotGatewayNamespace          = "NotGatewayNamespace"
 	SSHReasonNoMatchingParent             = "NoMatchingParent"
+	SSHReasonParentNotAccepted            = "ParentNotAccepted"
 	SSHReasonNotAllowedByListeners        = "NotAllowedByListeners"
 	SSHReasonInvalidAuthorizedKeys        = "InvalidAuthorizedKeys"
 	SSHReasonInvalidCIDR                  = "InvalidCIDR"
@@ -143,7 +144,8 @@ type SSHListener struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
 	// +kubebuilder:default=2222
-	Port int32 `json:"port"`
+	// +optional
+	Port int32 `json:"port,omitempty"`
 	// protocol of the listener. Only SSH is offered, and only public-key
 	// authentication: passwords and keyboard-interactive logins are never
 	// accepted.
@@ -207,6 +209,7 @@ type SSHGatewayFailToBanSpec struct {
 	MaxFailures int32 `json:"maxFailures,omitempty"`
 	// banDuration is how long a banned IP stays blocked (e.g. "60m"). Defaults to
 	// 60m when omitted.
+	// +kubebuilder:default="60m"
 	// +optional
 	BanDuration *metav1.Duration `json:"banDuration,omitempty"`
 	// logOnly logs ban decisions without blocking connections when true.
@@ -248,14 +251,16 @@ type SSHGatewayNetworkPolicySpec struct {
 	// +optional
 	IngressFrom []networkingv1.NetworkPolicyPeer `json:"ingressFrom,omitempty"`
 	// metricsIngressFrom restricts peers allowed to scrape the metrics port when
-	// metrics are enabled.
+	// metrics are enabled. When empty, ingress defaults to the gateway namespace.
 	// +kubebuilder:validation:MaxItems=32
 	// +optional
 	MetricsIngressFrom []networkingv1.NetworkPolicyPeer `json:"metricsIngressFrom,omitempty"`
 	// egressTo configures destination peers the gateway pods may connect to (DNS
-	// egress on TCP/UDP port 53 is always allowed). When empty, egress defaults
-	// to DNS plus the gateway's allowed route namespaces and authorized backend
-	// namespaces; when non-empty, it replaces those default backend egress peers.
+	// egress on TCP/UDP ports 53 and 5353 is always allowed, supporting both
+	// CoreDNS and NodeLocal DNSCache). When empty, egress defaults to DNS plus
+	// the currently planned backend namespaces (without Service-port filtering so
+	// arbitrary backend Pod targetPorts work under post-DNAT CNIs); when
+	// non-empty, it replaces those default backend egress peers.
 	// +kubebuilder:validation:MaxItems=32
 	// +optional
 	EgressTo []networkingv1.NetworkPolicyPeer `json:"egressTo,omitempty"`
@@ -288,6 +293,7 @@ type SSHGatewayAuditSpec struct {
 	EmptyDir bool `json:"emptyDir,omitempty"`
 	// emptyDirSizeLimit sets the maximum size of the recording emptyDir volume
 	// (defaults to 256Mi when emptyDir is true and omitted).
+	// +kubebuilder:default="256Mi"
 	// +optional
 	EmptyDirSizeLimit *resource.Quantity `json:"emptyDirSizeLimit,omitempty"`
 }
@@ -300,8 +306,7 @@ type SSHGatewayAuditSpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.ipFamilies) || self.ipFamilies.all(f, f == 'IPv4' || f == 'IPv6')",message="ipFamilies entries must be IPv4 or IPv6"
 // +kubebuilder:validation:XValidation:rule="!has(self.ipFamilies) || size(self.ipFamilies) <= 1 || !((self.ipFamilies[0] == 'IPv4' && self.ipFamilies[1] == 'IPv4') || (self.ipFamilies[0] == 'IPv6' && self.ipFamilies[1] == 'IPv6'))",message="ipFamilies entries must be unique"
 // +kubebuilder:validation:XValidation:rule="!has(self.ipFamilies) || size(self.ipFamilies) <= 1 || (has(self.ipFamilyPolicy) && self.ipFamilyPolicy != 'SingleStack')",message="ipFamilyPolicy must be PreferDualStack or RequireDualStack when two ipFamilies are specified"
-// +kubebuilder:validation:XValidation:rule="!(has(self.metrics) && has(self.metrics.enabled) && self.metrics.enabled) || !has(self.listeners) || size(self.listeners) == 0 || !has(self.listeners[0].port) || ((has(self.metrics.port) && self.metrics.port > 0 ? self.metrics.port : 9000) != self.listeners[0].port)",message="metrics.port must not equal the SSH listener port"
-// +kubebuilder:validation:XValidation:rule="!has(self.externalHost) || (!self.externalHost.contains(' ') && !self.externalHost.contains('\\t') && !self.externalHost.contains('\\n') && !self.externalHost.contains('\\r') && !self.externalHost.contains('@') && !self.externalHost.contains('/') && !self.externalHost.contains('?') && !self.externalHost.contains('#'))",message="externalHost must not contain whitespace, userinfo, path, query, or fragment"
+// +kubebuilder:validation:XValidation:rule="!(has(self.metrics) && has(self.metrics.enabled) && self.metrics.enabled) || !has(self.listeners) || size(self.listeners) == 0 || ((has(self.metrics.port) && self.metrics.port > 0 ? self.metrics.port : 9000) != (has(self.listeners[0].port) && self.listeners[0].port > 0 ? self.listeners[0].port : 2222))",message="metrics.port must not equal the SSH listener port"
 type SSHGatewaySpec struct {
 	// gatewayClassName names the SSHGatewayClass that selects the controller.
 	// When omitted, this controller serves the gateway directly.
@@ -346,6 +351,7 @@ type SSHGatewaySpec struct {
 	// published first in status.addresses (using the listener port when no port
 	// is specified) and used to build SSHRoute status endpoints.
 	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:XValidation:rule="self == '' || isIP(self) || self.matches(r'^([A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9.])?|\\[[0-9A-Fa-f:.]+\\])(:[1-9][0-9]{0,4})?$')",message="externalHost must be a valid host, IP, or host:port without whitespace, control characters, URI delimiters, or shell metacharacters"
 	// +optional
 	ExternalHost string `json:"externalHost,omitempty"`
 
@@ -356,6 +362,7 @@ type SSHGatewaySpec struct {
 	// pods in seconds. Defaults to 300 when omitted.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=86400
+	// +kubebuilder:default=300
 	// +optional
 	TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds,omitempty"`
 	// imagePullSecrets lists Secrets used to pull the sshpiper container image.
@@ -401,6 +408,7 @@ type SSHGatewaySpec struct {
 	LoadBalancerClass *string `json:"loadBalancerClass,omitempty"`
 	// loadBalancerIP requests a specific IP address for a LoadBalancer Service.
 	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="self == '' || isIP(self)",message="loadBalancerIP must be a valid IPv4 or IPv6 address"
 	// +optional
 	LoadBalancerIP string `json:"loadBalancerIP,omitempty"`
 	// ipFamilyPolicy controls single-stack or dual-stack IP allocation on the
@@ -440,9 +448,10 @@ type SSHGatewaySpec struct {
 	// +optional
 	NetworkPolicy *SSHGatewayNetworkPolicySpec `json:"networkPolicy,omitempty"`
 	// extraHostKeySecretName names an additional Secret in the gateway namespace
-	// holding a private host key (under ssh_host_ed25519_key) of a different
-	// algorithm (e.g. ECDSA or RSA) to serve alongside the primary Ed25519 host
-	// key. Ed25519 keys are rejected to prevent overwriting the primary host key.
+	// holding a private host key (under ssh_host_ecdsa_key, ssh_host_rsa_key, or
+	// fallback ssh_host_ed25519_key) of a different algorithm (e.g. ECDSA or RSA)
+	// to serve alongside the primary Ed25519 host key. Ed25519 keys are rejected
+	// to prevent overwriting the primary host key.
 	// +kubebuilder:validation:MaxLength=253
 	// +optional
 	ExtraHostKeySecretName string `json:"extraHostKeySecretName,omitempty"`
@@ -476,11 +485,11 @@ type SSHGatewayStatus struct {
 	// +optional
 	ExtraHostKeyFingerprint string `json:"extraHostKeyFingerprint,omitempty"`
 	// identityPublicKeyFingerprint is the SHA256 fingerprint of the active
-	// platform identity public key used to authenticate to backends.
+	// gateway identity public key used to authenticate to backends.
 	// +optional
 	IdentityPublicKeyFingerprint string `json:"identityPublicKeyFingerprint,omitempty"`
 	// nextIdentityPublicKeyFingerprint is the SHA256 fingerprint of the staged
-	// next platform identity public key during a prepared key rotation.
+	// next gateway identity public key during a prepared key rotation.
 	// +optional
 	NextIdentityPublicKeyFingerprint string `json:"nextIdentityPublicKeyFingerprint,omitempty"`
 	// configShards is the number of ConfigMap shards holding the rendered
@@ -504,13 +513,15 @@ type SSHGatewayStatus struct {
 // +kubebuilder:printcolumn:name="Class",type=string,JSONPath=`.spec.gatewayClassName`
 // +kubebuilder:printcolumn:name="Address",type=string,JSONPath=`.status.addresses[0]`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='Ready')].status`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+// +kubebuilder:validation:XValidation:rule="!has(self.metadata.name) || size(self.metadata.name) == 0 || (size(self.metadata.name) <= 49 && self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'))",message="metadata.name must be a DNS label of at most 49 characters"
 
-// SSHGateway is a platform entry point for SSH into project pods, modelled on
+// SSHGateway is an entry point for SSH into backend Services, modelled on
 // the Gateway API Gateway. The operator runs sshpiper for it; sshpiper routes
 // each connection by username to the SSHRoute that matches, and authenticates
 // the client with the route's authorized keys.
 //
-// Gateways live in the gateway namespace. Routes attach from project
+// Gateways live in the gateway namespace. Routes attach from permitted
 // namespaces when the listener's allowedRoutes admits them.
 type SSHGateway struct {
 	metav1.TypeMeta `json:",inline"`

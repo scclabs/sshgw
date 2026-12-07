@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -48,54 +47,56 @@ var _ = Describe("Manager", Ordered, func() {
 	var controllerPodName string
 
 	BeforeAll(func() {
+		verifyKindContext()
+
 		By("creating manager namespace")
-		cmd := exec.Command("kubectl", "create", "ns", namespace)
+		cmd := kubectlCmd("create", "ns", namespace)
 		_, err := utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to create namespace")
 
 		By("labeling the namespace to enforce the restricted security policy")
-		cmd = exec.Command("kubectl", "label", "--overwrite", "ns", namespace,
+		cmd = kubectlCmd("label", "--overwrite", "ns", namespace,
 			"pod-security.kubernetes.io/enforce=restricted")
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to label namespace with restricted policy")
 
 		By("installing CRDs")
-		cmd = exec.Command("make", "install")
+		cmd = exec.Command("make", "install", makeKubeContextArg())
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
 
 		By("deploying the controller-manager")
-		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage))
+		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage), makeKubeContextArg())
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller-manager")
 	})
 
 	AfterAll(func() {
 		By("cleaning up e2e backend namespace and gateway class")
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", e2eBackendNS, "--ignore-not-found"))
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "sshgateway", "--all", "-n", namespace, "--ignore-not-found"))
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "sshgatewayclass", "e2e-class", "--ignore-not-found"))
+		_, _ = utils.Run(kubectlCmd("delete", "ns", e2eBackendNS, "--ignore-not-found"))
+		_, _ = utils.Run(kubectlCmd("delete", "sshgateway", "--all", "-n", namespace, "--ignore-not-found"))
+		_, _ = utils.Run(kubectlCmd("delete", "sshgatewayclass", "e2e-class", "--ignore-not-found"))
 
 		By("cleaning up the curl pod and metrics rolebinding")
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "pod", "curl-metrics", "-n", namespace, "--ignore-not-found"))
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "clusterrolebinding",
+		_, _ = utils.Run(kubectlCmd("delete", "pod", "curl-metrics", "-n", namespace, "--ignore-not-found"))
+		_, _ = utils.Run(kubectlCmd("delete", "clusterrolebinding",
 			metricsRoleBindingName, "--ignore-not-found"))
 
 		By("undeploying the controller-manager")
-		_, _ = utils.Run(exec.Command("make", "undeploy"))
+		_, _ = utils.Run(exec.Command("make", "undeploy", makeKubeContextArg()))
 
 		By("uninstalling CRDs")
-		_, _ = utils.Run(exec.Command("make", "uninstall"))
+		_, _ = utils.Run(exec.Command("make", "uninstall", makeKubeContextArg()))
 
 		By("removing manager namespace")
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", namespace, "--ignore-not-found"))
+		_, _ = utils.Run(kubectlCmd("delete", "ns", namespace, "--ignore-not-found"))
 	})
 
 	AfterEach(func() {
 		specReport := CurrentSpecReport()
 		if specReport.Failed() {
 			By("Fetching controller manager pod logs")
-			cmd := exec.Command("kubectl", "logs", controllerPodName, "-n", namespace)
+			cmd := kubectlCmd("logs", controllerPodName, "-n", namespace)
 			controllerLogs, err := utils.Run(cmd)
 			if err == nil {
 				_, _ = fmt.Fprintf(GinkgoWriter, "Controller logs:\n %s", controllerLogs)
@@ -104,7 +105,7 @@ var _ = Describe("Manager", Ordered, func() {
 			}
 
 			By("Fetching Kubernetes events")
-			cmd = exec.Command("kubectl", "get", "events", "-n", namespace, "--sort-by=.lastTimestamp")
+			cmd = kubectlCmd("get", "events", "-n", namespace, "--sort-by=.lastTimestamp")
 			eventsOutput, err := utils.Run(cmd)
 			if err == nil {
 				_, _ = fmt.Fprintf(GinkgoWriter, "Kubernetes events:\n%s", eventsOutput)
@@ -113,7 +114,7 @@ var _ = Describe("Manager", Ordered, func() {
 			}
 
 			By("Fetching controller manager pod description")
-			cmd = exec.Command("kubectl", "describe", "pod", controllerPodName, "-n", namespace)
+			cmd = kubectlCmd("describe", "pod", controllerPodName, "-n", namespace)
 			podDescription, err := utils.Run(cmd)
 			if err == nil {
 				fmt.Println("Pod description:\n", podDescription)
@@ -130,7 +131,7 @@ var _ = Describe("Manager", Ordered, func() {
 		It("should run successfully", func() {
 			By("validating that the controller-manager pod is running as expected")
 			verifyControllerUp := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get",
+				cmd := kubectlCmd("get",
 					"pods", "-l", "control-plane=controller-manager",
 					"-o", "go-template={{ range .items }}"+
 						"{{ if not .metadata.deletionTimestamp }}"+
@@ -146,7 +147,7 @@ var _ = Describe("Manager", Ordered, func() {
 				controllerPodName = podNames[0]
 				g.Expect(controllerPodName).To(ContainSubstring("controller-manager"))
 
-				cmd = exec.Command("kubectl", "get",
+				cmd = kubectlCmd("get",
 					"pods", controllerPodName, "-o", "jsonpath={.status.phase}",
 					"-n", namespace,
 				)
@@ -159,7 +160,7 @@ var _ = Describe("Manager", Ordered, func() {
 
 		It("should ensure the metrics endpoint is serving metrics", func() {
 			By("creating a ClusterRoleBinding for the service account to allow access to metrics")
-			cmd := exec.Command("kubectl", "create", "clusterrolebinding", metricsRoleBindingName,
+			cmd := kubectlCmd("create", "clusterrolebinding", metricsRoleBindingName,
 				"--clusterrole="+metricsClusterRoleName,
 				fmt.Sprintf("--serviceaccount=%s:%s", namespace, serviceAccountName),
 			)
@@ -167,7 +168,7 @@ var _ = Describe("Manager", Ordered, func() {
 			Expect(err).NotTo(HaveOccurred(), "Failed to create ClusterRoleBinding")
 
 			By("validating that the metrics service is available")
-			cmd = exec.Command("kubectl", "get", "service", metricsServiceName, "-n", namespace)
+			cmd = kubectlCmd("get", "service", metricsServiceName, "-n", namespace)
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred(), "Metrics service should exist")
 
@@ -178,7 +179,7 @@ var _ = Describe("Manager", Ordered, func() {
 
 			By("ensuring the controller pod is ready")
 			verifyControllerPodReady := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "pod", controllerPodName, "-n", namespace,
+				cmd := kubectlCmd("get", "pod", controllerPodName, "-n", namespace,
 					"-o", "jsonpath={.status.conditions[?(@.type=='Ready')].status}")
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
@@ -188,7 +189,7 @@ var _ = Describe("Manager", Ordered, func() {
 
 			By("verifying that the controller manager is serving the metrics server")
 			verifyMetricsServerStarted := func(g Gomega) {
-				cmd := exec.Command("kubectl", "logs", controllerPodName, "-n", namespace)
+				cmd := kubectlCmd("logs", controllerPodName, "-n", namespace)
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(output).To(ContainSubstring("Serving metrics server"),
@@ -202,7 +203,7 @@ var _ = Describe("Manager", Ordered, func() {
 					"https://%s.%s.svc.cluster.local:8443/metrics && exit 0 || sleep 2; done; exit 1",
 				token, metricsServiceName, namespace,
 			)
-			cmd = exec.Command("kubectl", "run", "curl-metrics", "--restart=Never",
+			cmd = kubectlCmd("run", "curl-metrics", "--restart=Never",
 				"--namespace", namespace,
 				"--image=curlimages/curl:latest",
 				"--overrides",
@@ -234,7 +235,7 @@ var _ = Describe("Manager", Ordered, func() {
 
 			By("waiting for the curl-metrics pod to complete")
 			verifyCurlUp := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "pods", "curl-metrics",
+				cmd := kubectlCmd("get", "pods", "curl-metrics",
 					"-o", "jsonpath={.status.phase}",
 					"-n", namespace)
 				output, err := utils.Run(cmd)
@@ -337,58 +338,68 @@ spec:
 `, namespace, e2eBackendNS, e2eBackendNS, e2eBackendNS, clientPub, hostPub, e2eBackendNS, clientPub)
 
 			By("applying SSHGatewayClass, SSHGateway, backend Service, and SSHRoutes")
-			applyFile := filepath.Join("/tmp", "sshgw-e2e-manifests.yaml")
-			Expect(os.WriteFile(applyFile, []byte(manifests), 0o600)).To(Succeed())
+			manifestFile, err := os.CreateTemp("", "sshgw-e2e-manifests-*.yaml")
+			Expect(err).NotTo(HaveOccurred())
+			applyFile := manifestFile.Name()
 			DeferCleanup(func() { _ = os.Remove(applyFile) })
+			_, err = manifestFile.WriteString(manifests)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(manifestFile.Close()).To(Succeed())
 
-			_, err = utils.Run(exec.Command("kubectl", "apply", "-f", applyFile))
+			_, err = utils.Run(kubectlCmd("apply", "-f", applyFile))
 			Expect(err).NotTo(HaveOccurred(), "Failed to apply e2e manifests")
 
 			By("verifying SSHGatewayClass is Accepted=True")
 			Eventually(func(g Gomega) {
-				out, err := utils.Run(exec.Command("kubectl", "get", "sshgatewayclass", "e2e-class",
+				out, cmdErr := utils.Run(kubectlCmd("get", "sshgatewayclass", "e2e-class",
 					"-o", "jsonpath={.status.conditions[?(@.type=='Accepted')].status}"))
-				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(cmdErr).NotTo(HaveOccurred())
 				g.Expect(out).To(Equal(conditionTrue))
 			}).Should(Succeed())
 
 			By("verifying SSHGateway data plane becomes Ready=True under restricted PSS")
 			Eventually(func(g Gomega) {
-				out, err := utils.Run(exec.Command("kubectl", "get", "sshgateway", "main", "-n", namespace,
+				out, cmdErr := utils.Run(kubectlCmd("get", "sshgateway", "main", "-n", namespace,
 					"-o", "jsonpath={.status.conditions[?(@.type=='Ready')].status}"))
-				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(cmdErr).NotTo(HaveOccurred())
 				g.Expect(out).To(Equal(conditionTrue))
 			}, 3*time.Minute, 2*time.Second).Should(Succeed())
 
 			By("verifying sshgw-identity and sshgw-main-hostkey Secrets exist")
-			_, err = utils.Run(exec.Command("kubectl", "get", "secret", "sshgw-identity", "-n", namespace))
+			_, err = utils.Run(kubectlCmd("get", "secret", "sshgw-identity", "-n", namespace))
 			Expect(err).NotTo(HaveOccurred())
-			_, err = utils.Run(exec.Command("kubectl", "get", "secret", "sshgw-main-hostkey", "-n", namespace))
+			_, err = utils.Run(kubectlCmd("get", "secret", "sshgw-main-hostkey", "-n", namespace))
 			Expect(err).NotTo(HaveOccurred())
 
 			By("verifying inline hostKey SSHRoute is accepted, publishes endpoint, and renders ConfigMap")
 			Eventually(func(g Gomega) {
-				ep, err := utils.Run(exec.Command("kubectl", "get", "sshroute", "inline-login", "-n", e2eBackendNS,
+				ep, cmdErr := utils.Run(kubectlCmd("get", "sshroute", "inline-login", "-n", e2eBackendNS,
 					"-o", "jsonpath={.status.endpoint}"))
-				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(cmdErr).NotTo(HaveOccurred())
 				g.Expect(ep).To(Equal("ssh://e2e-alice@ssh.e2e.local:2222"))
 
-				cfg, err := utils.Run(exec.Command("kubectl", "get", "configmap", "sshgw-main", "-n", namespace,
-					"-o", `jsonpath={.data.sshpiperd\.yaml}`))
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(cfg).To(ContainSubstring("username: e2e-alice"))
+				script, cmdErr := utils.Run(kubectlCmd("get", "configmap", "sshgw-main", "-n", namespace,
+					"-o", `go-template={{ index .data "router.lua" }}`))
+				g.Expect(cmdErr).NotTo(HaveOccurred())
+				g.Expect(script).To(ContainSubstring("sshpiper_on_publickey"))
+
+				routesDat, cmdErr := utils.Run(kubectlCmd("get", "configmap", "sshgw-main", "-n", namespace,
+					"-o", `go-template={{ index .data "routes-00.dat" }}`))
+				g.Expect(cmdErr).NotTo(HaveOccurred())
+				g.Expect(routesDat).To(ContainSubstring("e2e-alice"))
+				g.Expect(routesDat).To(ContainSubstring("sshd." + e2eBackendNS + ".svc:22"))
 			}).Should(Succeed())
 
 			By("verifying unresolved SSHRoute leaves status.endpoint empty")
 			Eventually(func(g Gomega) {
-				reason, err := utils.Run(exec.Command("kubectl", "get", "sshroute", "missing-backend", "-n", e2eBackendNS,
+				reason, cmdErr := utils.Run(kubectlCmd("get", "sshroute", "missing-backend", "-n", e2eBackendNS,
 					"-o", "jsonpath={.status.parents[0].conditions[?(@.type=='ResolvedRefs')].reason}"))
-				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(cmdErr).NotTo(HaveOccurred())
 				g.Expect(reason).To(Equal("BackendNotFound"))
 
-				ep, err := utils.Run(exec.Command("kubectl", "get", "sshroute", "missing-backend", "-n", e2eBackendNS,
+				ep, cmdErr := utils.Run(kubectlCmd("get", "sshroute", "missing-backend", "-n", e2eBackendNS,
 					"-o", "jsonpath={.status.endpoint}"))
-				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(cmdErr).NotTo(HaveOccurred())
 				g.Expect(strings.TrimSpace(ep)).To(BeEmpty())
 			}).Should(Succeed())
 		})
@@ -402,37 +413,44 @@ func serviceAccountToken() (string, error) {
 	}`
 
 	By("creating temporary file to store the token request")
-	secretName := fmt.Sprintf("%s-token-request", serviceAccountName)
-	tokenRequestFile := filepath.Join("/tmp", secretName)
-	err := os.WriteFile(tokenRequestFile, []byte(tokenRequestRawString), os.FileMode(0o644))
+	f, err := os.CreateTemp("", "sshgw-token-request-*.json")
 	if err != nil {
+		return "", err
+	}
+	tokenRequestFile := f.Name()
+	defer func() { _ = os.Remove(tokenRequestFile) }()
+	if _, err = f.WriteString(tokenRequestRawString); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err = f.Close(); err != nil {
 		return "", err
 	}
 
 	var out string
 	verifyTokenCreation := func(g Gomega) {
-		cmd := exec.Command("kubectl", "create", "--raw", fmt.Sprintf(
+		cmd := kubectlCmd("create", "--raw", fmt.Sprintf(
 			"/api/v1/namespaces/%s/serviceaccounts/%s/token",
 			namespace,
 			serviceAccountName,
 		), "-f", tokenRequestFile)
 
-		output, err := cmd.CombinedOutput()
-		g.Expect(err).NotTo(HaveOccurred())
+		output, cmdErr := cmd.CombinedOutput()
+		g.Expect(cmdErr).NotTo(HaveOccurred())
 
 		var token tokenRequest
-		err = json.Unmarshal(output, &token)
-		g.Expect(err).NotTo(HaveOccurred())
+		unmarshalErr := json.Unmarshal(output, &token)
+		g.Expect(unmarshalErr).NotTo(HaveOccurred())
 
 		out = token.Status.Token
 	}
 	Eventually(verifyTokenCreation).Should(Succeed())
 
-	return out, err
+	return out, nil
 }
 
 func getMetricsOutput() (string, error) {
-	cmd := exec.Command("kubectl", "logs", "curl-metrics", "-n", namespace)
+	cmd := kubectlCmd("logs", "curl-metrics", "-n", namespace)
 	return utils.Run(cmd)
 }
 

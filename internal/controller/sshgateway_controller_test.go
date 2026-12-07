@@ -29,7 +29,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/yaml"
 
 	v1 "github.com/scclabs/sshgw/api/v1alpha1"
 	"github.com/scclabs/sshgw/internal/naming"
@@ -98,10 +97,15 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 		}, timeout, interval).Should(Succeed())
 		args := deploy.Spec.Template.Spec.Containers[0].Args
 		// sshpiper forwards logins to backends only: no forwarding of any kind.
-		Expect(args).To(ContainElements("--disable-local-forwarding", "--disable-remote-forwarding", sshpiperPluginPath))
-		// The yaml plugin reads the routing table from the mounted ConfigMap.
-		Expect(args).To(ContainElements("--config", sshpiperConfigDir+"/"+sshgateway.ConfigKey, "--no-check-perm"))
+		Expect(args).To(ContainElements(
+			"--disable-local-forwarding", "--disable-remote-forwarding",
+			sshpiperLuaPluginPath, testFlagScript, testRouterScriptPath,
+		))
+		Expect(args).NotTo(ContainElement(testLegacyYAMLPluginPath))
+		Expect(deploy.Spec.Template.Spec.EnableServiceLinks).To(HaveValue(BeFalse()))
 		Expect(deploy.Spec.Template.Spec.SecurityContext.RunAsNonRoot).To(HaveValue(BeTrue()))
+		Expect(deploy.Spec.Template.Spec.SecurityContext.RunAsGroup).To(HaveValue(Equal(sshpiperUID)))
+		Expect(deploy.Spec.Template.Annotations).To(HaveKey(naming.AnnotationHostKeyHash))
 		Expect(deploy.Spec.Template.Spec.TerminationGracePeriodSeconds).To(
 			HaveValue(Equal(defaultTerminationGracePeriodSeconds)),
 		)
@@ -126,10 +130,15 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 		Eventually(func() error {
 			return k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, cm)
 		}, timeout, interval).Should(Succeed())
-		Expect(cm.Data).To(HaveKey(sshgateway.ConfigKey))
-		config := sshgateway.Config{}
-		Expect(yaml.Unmarshal([]byte(cm.Data[sshgateway.ConfigKey]), &config)).To(Succeed())
-		Expect(config.Version).To(Equal(sshgateway.ConfigVersion))
+		shard0File := sshgateway.RouteShardFileName(0)
+		Expect(cm.Data).To(HaveKey(sshgateway.RouterScriptFileName))
+		Expect(cm.Data).To(HaveKey(shard0File))
+		Expect(cm.Data).NotTo(HaveKey(sshgateway.ConfigKey))
+		Expect(cm.Data[sshgateway.RouterScriptFileName]).To(ContainSubstring("sshpiper_on_next_auth_methods"))
+		Expect(cm.Data[sshgateway.RouterScriptFileName]).To(ContainSubstring("sshpiper_on_publickey"))
+		Expect(cm.Data[sshgateway.RouterScriptFileName]).NotTo(ContainSubstring("sshpiper_on_password"))
+		_, err := parseLuaRouteShard(cm.Data[shard0File])
+		Expect(err).NotTo(HaveOccurred())
 
 		svc := &corev1.Service{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, svc)).To(Succeed())
@@ -205,7 +214,8 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 
 		cm := &corev1.ConfigMap{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: secondResName}, cm)).To(Succeed())
-		Expect(cm.Data).To(HaveKey(sshgateway.ConfigKey))
+		Expect(cm.Data).To(HaveKey(sshgateway.RouteShardFileName(0)))
+		Expect(cm.Data).To(HaveKey(sshgateway.RouterScriptFileName))
 
 		sec := &corev1.Secret{}
 		Expect(k8sClient.Get(ctx, client.ObjectKey{
@@ -285,7 +295,7 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, svc)).To(Succeed())
 			g.Expect(svc.Spec.Type).To(Equal(corev1.ServiceTypeLoadBalancer))
 			g.Expect(svc.Spec.ExternalTrafficPolicy).To(Equal(corev1.ServiceExternalTrafficPolicyLocal))
-			g.Expect(svc.Spec.LoadBalancerSourceRanges).To(Equal([]string{"10.0.0.0/8", "192.168.1.0/24"}))
+			g.Expect(svc.Spec.LoadBalancerSourceRanges).To(Equal([]string{testCIDR10, "192.168.1.0/24"}))
 			g.Expect(svc.Annotations).To(HaveKeyWithValue(awsNLBTargetTypeAnn, "ip"))
 		}, timeout, interval).Should(Succeed())
 

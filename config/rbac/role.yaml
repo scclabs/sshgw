@@ -8,20 +8,9 @@ rules:
   - ""
   resources:
   - configmaps
+  - namespaces
   - secrets
   - services
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - ""
-  resources:
-  - namespaces
   verbs:
   - get
   - list
@@ -34,6 +23,48 @@ rules:
   verbs:
   - create
   - patch
+- apiGroups:
+  - sshgw.scclabs.dev
+  resources:
+  - sshgatewayclasses
+  - sshgateways
+  - sshreferencegrants
+  - sshroutes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - sshgw.scclabs.dev
+  resources:
+  - sshgatewayclasses/status
+  - sshgateways/status
+  - sshroutes/status
+  verbs:
+  - get
+  - patch
+  - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: manager-role
+  namespace: system
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  - secrets
+  - services
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
 - apiGroups:
   - apps
   resources:
@@ -70,24 +101,3 @@ rules:
   - patch
   - update
   - watch
-- apiGroups:
-  - sshgw.scclabs.dev
-  resources:
-  - sshgatewayclasses
-  - sshgateways
-  - sshreferencegrants
-  - sshroutes
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - sshgw.scclabs.dev
-  resources:
-  - sshgatewayclasses/status
-  - sshgateways/status
-  - sshroutes/status
-  verbs:
-  - get
-  - patch
-  - update

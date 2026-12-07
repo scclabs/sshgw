@@ -4,8 +4,8 @@ metadata:
   labels:
     app.kubernetes.io/name: sshgw
     app.kubernetes.io/managed-by: kustomize
-  name: sshgateway
+  name: sshgw
 spec:
-  # The controller name the sshgateway operator answers to. A class with another
+  # The controller name the sshgw operator answers to. A class with another
   # controller name is ignored.
   controllerName: sshgw.scclabs.dev/ssh-gateway

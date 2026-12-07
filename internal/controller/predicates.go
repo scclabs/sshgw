@@ -35,8 +35,27 @@ import (
 
 	v1 "github.com/scclabs/sshgw/api/v1alpha1"
 	"github.com/scclabs/sshgw/internal/naming"
-	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
+
+func deletionChanged(oldObj, newObj client.Object) bool {
+	return oldObj.GetDeletionTimestamp().IsZero() != newObj.GetDeletionTimestamp().IsZero()
+}
+
+func updatePredicate[T client.Object](changed func(oldObj, newObj T) bool) predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return true },
+		DeleteFunc: func(event.DeleteEvent) bool { return true },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldObj, okOld := e.ObjectOld.(T)
+			newObj, okNew := e.ObjectNew.(T)
+			if !okOld || !okNew {
+				return true
+			}
+			return deletionChanged(oldObj, newObj) || changed(oldObj, newObj)
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
 
 func generationOrDeletionPredicate() predicate.Predicate {
 	return predicate.Or(
@@ -48,7 +67,7 @@ func generationOrDeletionPredicate() predicate.Predicate {
 				if e.ObjectOld == nil || e.ObjectNew == nil {
 					return true
 				}
-				return e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero()
+				return deletionChanged(e.ObjectOld, e.ObjectNew)
 			},
 			GenericFunc: func(event.GenericEvent) bool { return false },
 		},
@@ -56,227 +75,104 @@ func generationOrDeletionPredicate() predicate.Predicate {
 }
 
 func referenceGrantSpecChangedPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldGrant, okOld := e.ObjectOld.(*v1.SSHReferenceGrant)
-			newGrant, okNew := e.ObjectNew.(*v1.SSHReferenceGrant)
-			if !okOld || !okNew {
-				return true
-			}
-			return !equality.Semantic.DeepEqual(oldGrant.Spec, newGrant.Spec) ||
-				oldGrant.DeletionTimestamp.IsZero() != newGrant.DeletionTimestamp.IsZero()
-		},
-		GenericFunc: func(event.GenericEvent) bool { return false },
-	}
+	return updatePredicate(func(oldGrant, newGrant *v1.SSHReferenceGrant) bool {
+		return !equality.Semantic.DeepEqual(oldGrant.Spec, newGrant.Spec)
+	})
 }
 
 func serviceSpecChangedPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldSvc, okOld := e.ObjectOld.(*corev1.Service)
-			newSvc, okNew := e.ObjectNew.(*corev1.Service)
-			if !okOld || !okNew {
-				return true
-			}
-			return oldSvc.Spec.Type != newSvc.Spec.Type ||
-				oldSvc.DeletionTimestamp.IsZero() != newSvc.DeletionTimestamp.IsZero()
-		},
-		GenericFunc: func(event.GenericEvent) bool { return false },
-	}
+	return updatePredicate(func(oldSvc, newSvc *corev1.Service) bool {
+		return oldSvc.Spec.Type != newSvc.Spec.Type
+	})
 }
 
 func namespaceLabelsChangedPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			if e.ObjectOld == nil || e.ObjectNew == nil {
-				return true
-			}
-			return !maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels())
-		},
-		GenericFunc: func(event.GenericEvent) bool { return false },
-	}
+	return updatePredicate(func(oldObj, newObj client.Object) bool {
+		return !maps.Equal(oldObj.GetLabels(), newObj.GetLabels())
+	})
 }
 
 func gatewayOwnedDeploymentPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldDep, okOld := e.ObjectOld.(*appsv1.Deployment)
-			newDep, okNew := e.ObjectNew.(*appsv1.Deployment)
-			if !okOld || !okNew {
-				return true
-			}
-			return oldDep.Generation != newDep.Generation ||
-				(oldDep.Status.AvailableReplicas > 0) != (newDep.Status.AvailableReplicas > 0) ||
-				!maps.Equal(oldDep.Labels, newDep.Labels) ||
-				oldDep.DeletionTimestamp.IsZero() != newDep.DeletionTimestamp.IsZero()
-		},
-		GenericFunc: func(event.GenericEvent) bool { return false },
-	}
+	return updatePredicate(func(oldDep, newDep *appsv1.Deployment) bool {
+		return oldDep.Generation != newDep.Generation ||
+			(oldDep.Status.AvailableReplicas > 0) != (newDep.Status.AvailableReplicas > 0) ||
+			!maps.Equal(oldDep.Labels, newDep.Labels) ||
+			oldDep.Annotations[naming.AnnotationSpecHash] != newDep.Annotations[naming.AnnotationSpecHash]
+	})
 }
 
 func gatewayOwnedServicePredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldSvc, okOld := e.ObjectOld.(*corev1.Service)
-			newSvc, okNew := e.ObjectNew.(*corev1.Service)
-			if !okOld || !okNew {
-				return true
-			}
-			return !equality.Semantic.DeepEqual(oldSvc.Spec, newSvc.Spec) ||
-				!equality.Semantic.DeepEqual(oldSvc.Status.LoadBalancer.Ingress, newSvc.Status.LoadBalancer.Ingress) ||
-				!maps.Equal(oldSvc.Annotations, newSvc.Annotations) ||
-				!maps.Equal(oldSvc.Labels, newSvc.Labels) ||
-				oldSvc.DeletionTimestamp.IsZero() != newSvc.DeletionTimestamp.IsZero()
-		},
-		GenericFunc: func(event.GenericEvent) bool { return false },
-	}
+	return updatePredicate(func(oldSvc, newSvc *corev1.Service) bool {
+		return !equality.Semantic.DeepEqual(oldSvc.Spec, newSvc.Spec) ||
+			!equality.Semantic.DeepEqual(oldSvc.Status.LoadBalancer.Ingress, newSvc.Status.LoadBalancer.Ingress) ||
+			!maps.Equal(oldSvc.Annotations, newSvc.Annotations) ||
+			!maps.Equal(oldSvc.Labels, newSvc.Labels)
+	})
 }
 
 func gatewayOwnedConfigMapPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldCM, okOld := e.ObjectOld.(*corev1.ConfigMap)
-			newCM, okNew := e.ObjectNew.(*corev1.ConfigMap)
-			if !okOld || !okNew {
-				return true
-			}
-			return !maps.Equal(oldCM.Data, newCM.Data) ||
-				!maps.Equal(oldCM.Labels, newCM.Labels) ||
-				oldCM.DeletionTimestamp.IsZero() != newCM.DeletionTimestamp.IsZero()
-		},
-		GenericFunc: func(event.GenericEvent) bool { return false },
-	}
+	return updatePredicate(func(oldCM, newCM *corev1.ConfigMap) bool {
+		return !maps.Equal(oldCM.Data, newCM.Data) ||
+			!maps.Equal(oldCM.Labels, newCM.Labels) ||
+			oldCM.Annotations[naming.AnnotationConfigHash] != newCM.Annotations[naming.AnnotationConfigHash]
+	})
 }
 
 func gatewayOwnedSecretPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldSec, okOld := e.ObjectOld.(*corev1.Secret)
-			newSec, okNew := e.ObjectNew.(*corev1.Secret)
-			if !okOld || !okNew {
-				return true
-			}
-			return !bytes.Equal(oldSec.Data[sshgateway.SSHHostKeyKey], newSec.Data[sshgateway.SSHHostKeyKey]) ||
-				!maps.Equal(oldSec.Labels, newSec.Labels) ||
-				oldSec.DeletionTimestamp.IsZero() != newSec.DeletionTimestamp.IsZero()
-		},
-		GenericFunc: func(event.GenericEvent) bool { return false },
-	}
+	return updatePredicate(func(oldSec, newSec *corev1.Secret) bool {
+		return !maps.EqualFunc(oldSec.Data, newSec.Data, bytes.Equal) ||
+			!maps.Equal(oldSec.Labels, newSec.Labels)
+	})
+}
+
+func ownedMetaSpecPredicate[T client.Object](specEqual func(a, b T) bool) predicate.Predicate {
+	return updatePredicate(func(oldObj, newObj T) bool {
+		return oldObj.GetGeneration() != newObj.GetGeneration() ||
+			!specEqual(oldObj, newObj) ||
+			!maps.Equal(oldObj.GetLabels(), newObj.GetLabels()) ||
+			oldObj.GetAnnotations()[naming.AnnotationSpecHash] != newObj.GetAnnotations()[naming.AnnotationSpecHash]
+	})
 }
 
 func gatewayOwnedPDBPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldPDB, okOld := e.ObjectOld.(*policyv1.PodDisruptionBudget)
-			newPDB, okNew := e.ObjectNew.(*policyv1.PodDisruptionBudget)
-			if !okOld || !okNew {
-				return true
-			}
-			return oldPDB.Generation != newPDB.Generation ||
-				!equality.Semantic.DeepEqual(oldPDB.Spec, newPDB.Spec) ||
-				!maps.Equal(oldPDB.Labels, newPDB.Labels) ||
-				oldPDB.DeletionTimestamp.IsZero() != newPDB.DeletionTimestamp.IsZero()
-		},
-		GenericFunc: func(event.GenericEvent) bool { return false },
-	}
+	return ownedMetaSpecPredicate(func(a, b *policyv1.PodDisruptionBudget) bool {
+		return equality.Semantic.DeepEqual(a.Spec, b.Spec)
+	})
 }
 
 func gatewayOwnedNetworkPolicyPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldNP, okOld := e.ObjectOld.(*networkingv1.NetworkPolicy)
-			newNP, okNew := e.ObjectNew.(*networkingv1.NetworkPolicy)
-			if !okOld || !okNew {
-				return true
-			}
-			return oldNP.Generation != newNP.Generation ||
-				!equality.Semantic.DeepEqual(oldNP.Spec, newNP.Spec) ||
-				!maps.Equal(oldNP.Labels, newNP.Labels) ||
-				oldNP.DeletionTimestamp.IsZero() != newNP.DeletionTimestamp.IsZero()
-		},
-		GenericFunc: func(event.GenericEvent) bool { return false },
-	}
+	return ownedMetaSpecPredicate(func(a, b *networkingv1.NetworkPolicy) bool {
+		return equality.Semantic.DeepEqual(a.Spec, b.Spec)
+	})
 }
 
-func identitySecretPredicate(gwNS string) predicate.Predicate {
-	isIdentity := func(obj client.Object) bool {
-		return obj != nil &&
-			(gwNS == "" || obj.GetNamespace() == gwNS) &&
-			obj.GetName() == naming.SSHIdentitySecretName
+func isRouteSecretRelevant(sec *corev1.Secret) bool {
+	if sec == nil {
+		return false
 	}
-	return predicate.Funcs{
-		CreateFunc: func(e event.CreateEvent) bool { return isIdentity(e.Object) },
-		DeleteFunc: func(e event.DeleteEvent) bool { return isIdentity(e.Object) },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			if !isIdentity(e.ObjectNew) {
-				return false
-			}
-			oldSec, okOld := e.ObjectOld.(*corev1.Secret)
-			newSec, okNew := e.ObjectNew.(*corev1.Secret)
-			if !okOld || !okNew {
-				return true
-			}
-			return oldSec.Annotations[naming.AnnotationRotateIdentity] != newSec.Annotations[naming.AnnotationRotateIdentity] ||
-				oldSec.Annotations[naming.AnnotationIdentityRotationPhase] != newSec.Annotations[naming.AnnotationIdentityRotationPhase] ||
-				!maps.EqualFunc(oldSec.Data, newSec.Data, bytes.Equal) ||
-				oldSec.DeletionTimestamp.IsZero() != newSec.DeletionTimestamp.IsZero()
-		},
-		GenericFunc: func(e event.GenericEvent) bool { return isIdentity(e.Object) },
-	}
+	return strings.HasSuffix(sec.Name, hostKeySecretSuffix) ||
+		len(sec.Data) > 0 ||
+		hasAuthorizedKeysLabel(sec.Labels)
 }
 
-func extraHostKeySecretPredicate(gwNS string) predicate.Predicate {
-	isCandidate := func(obj client.Object) bool {
-		return obj != nil &&
-			(gwNS == "" || obj.GetNamespace() == gwNS) &&
-			obj.GetName() != naming.SSHIdentitySecretName
-	}
-	return predicate.Funcs{
-		CreateFunc: func(e event.CreateEvent) bool { return isCandidate(e.Object) },
-		DeleteFunc: func(e event.DeleteEvent) bool { return isCandidate(e.Object) },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			if !isCandidate(e.ObjectNew) {
-				return false
-			}
-			oldSec, okOld := e.ObjectOld.(*corev1.Secret)
-			newSec, okNew := e.ObjectNew.(*corev1.Secret)
-			if !okOld || !okNew {
-				return true
-			}
-			return !bytes.Equal(oldSec.Data[sshgateway.SSHHostKeyKey], newSec.Data[sshgateway.SSHHostKeyKey]) ||
-				oldSec.DeletionTimestamp.IsZero() != newSec.DeletionTimestamp.IsZero()
-		},
-		GenericFunc: func(e event.GenericEvent) bool { return isCandidate(e.Object) },
-	}
+func isIdentitySecret(sec *corev1.Secret, gwNS string) bool {
+	return sec != nil &&
+		(gwNS == "" || sec.Namespace == gwNS) &&
+		sec.Name == naming.SSHIdentitySecretName
 }
 
-func secretForRoutesPredicate() predicate.Predicate {
+// gatewaySecretPredicate consolidates identity, extra-hostkey, and route-referenced
+// Secret predicates into a single watch filter for SSHGatewayReconciler.
+func gatewaySecretPredicate(gwNS string) predicate.Predicate {
+	inGWNS := func(sec *corev1.Secret) bool {
+		return sec != nil && (gwNS == "" || sec.Namespace == gwNS)
+	}
 	isRelevant := func(obj client.Object) bool {
 		sec, ok := obj.(*corev1.Secret)
 		if !ok || sec == nil {
 			return false
 		}
-		return strings.HasSuffix(sec.Name, hostKeySecretSuffix) ||
-			len(sec.Data) > 0 ||
-			hasAuthorizedKeysLabel(sec.Labels)
+		return inGWNS(sec) || isRouteSecretRelevant(sec)
 	}
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool { return isRelevant(e.Object) },
@@ -290,8 +186,37 @@ func secretForRoutesPredicate() predicate.Predicate {
 			if !isRelevant(oldSec) && !isRelevant(newSec) {
 				return false
 			}
-			return !maps.EqualFunc(oldSec.Data, newSec.Data, bytes.Equal) ||
-				oldSec.DeletionTimestamp.IsZero() != newSec.DeletionTimestamp.IsZero()
+			if deletionChanged(oldSec, newSec) || !maps.EqualFunc(oldSec.Data, newSec.Data, bytes.Equal) {
+				return true
+			}
+			if isIdentitySecret(newSec, gwNS) {
+				return oldSec.Annotations[naming.AnnotationRotateIdentity] != newSec.Annotations[naming.AnnotationRotateIdentity] ||
+					oldSec.Annotations[naming.AnnotationIdentityRotationPhase] != newSec.Annotations[naming.AnnotationIdentityRotationPhase]
+			}
+			return false
+		},
+		GenericFunc: func(e event.GenericEvent) bool { return isRelevant(e.Object) },
+	}
+}
+
+func secretForRoutesPredicate() predicate.Predicate {
+	isRelevant := func(obj client.Object) bool {
+		sec, ok := obj.(*corev1.Secret)
+		return ok && isRouteSecretRelevant(sec)
+	}
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool { return isRelevant(e.Object) },
+		DeleteFunc: func(e event.DeleteEvent) bool { return isRelevant(e.Object) },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldSec, okOld := e.ObjectOld.(*corev1.Secret)
+			newSec, okNew := e.ObjectNew.(*corev1.Secret)
+			if !okOld || !okNew {
+				return true
+			}
+			if !isRelevant(oldSec) && !isRelevant(newSec) {
+				return false
+			}
+			return deletionChanged(oldSec, newSec) || !maps.EqualFunc(oldSec.Data, newSec.Data, bytes.Equal)
 		},
 		GenericFunc: func(e event.GenericEvent) bool { return isRelevant(e.Object) },
 	}
@@ -327,41 +252,52 @@ func authorizedKeysConfigMapPredicate(gwNS string) predicate.Predicate {
 			if !isRelevant(oldCM) && !isRelevant(newCM) {
 				return false
 			}
-			return !maps.Equal(oldCM.Data, newCM.Data) ||
-				oldCM.DeletionTimestamp.IsZero() != newCM.DeletionTimestamp.IsZero()
+			return deletionChanged(oldCM, newCM) || !maps.Equal(oldCM.Data, newCM.Data)
 		},
 		GenericFunc: func(e event.GenericEvent) bool { return isRelevant(e.Object) },
 	}
 }
 
+func gatewayAcceptedKey(gw *v1.SSHGateway) (metav1.ConditionStatus, string) {
+	c := meta.FindStatusCondition(gw.Status.Conditions, v1.SSHConditionAccepted)
+	if c == nil {
+		return "", ""
+	}
+	return c.Status, c.Reason
+}
+
+// routeRelevantGatewayPredicate triggers SSHRoute reconciliation ONLY on
+// gateway changes that can affect route status (GatewayClassName, Listeners,
+// Status.Addresses, Accepted condition, or lifecycle), avoiding reconcile
+// storms on unrelated spec edits (replicas, resources, logLevel, bannerText).
+// Foreign-namespace gateways are NOT dropped on create/delete/class changes so
+// routes referencing them update promptly.
 func routeRelevantGatewayPredicate(gwNS string) predicate.Predicate {
 	inGWNS := func(obj client.Object) bool {
 		return obj != nil && (gwNS == "" || obj.GetNamespace() == gwNS)
 	}
-	acceptedStatus := func(gw *v1.SSHGateway) metav1.ConditionStatus {
-		c := meta.FindStatusCondition(gw.Status.Conditions, v1.SSHConditionAccepted)
-		if c == nil {
-			return ""
-		}
-		return c.Status
-	}
 	return predicate.Funcs{
-		CreateFunc: func(e event.CreateEvent) bool { return inGWNS(e.Object) },
-		DeleteFunc: func(e event.DeleteEvent) bool { return inGWNS(e.Object) },
+		CreateFunc: func(e event.CreateEvent) bool { return e.Object != nil },
+		DeleteFunc: func(e event.DeleteEvent) bool { return e.Object != nil },
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			if !inGWNS(e.ObjectNew) {
-				return false
-			}
 			oldGW, okOld := e.ObjectOld.(*v1.SSHGateway)
 			newGW, okNew := e.ObjectNew.(*v1.SSHGateway)
 			if !okOld || !okNew {
 				return true
 			}
-			return oldGW.Generation != newGW.Generation ||
-				oldGW.DeletionTimestamp.IsZero() != newGW.DeletionTimestamp.IsZero() ||
+			if deletionChanged(oldGW, newGW) || oldGW.Spec.GatewayClassName != newGW.Spec.GatewayClassName {
+				return true
+			}
+			if !inGWNS(newGW) {
+				return false
+			}
+			oldAcc, oldReason := gatewayAcceptedKey(oldGW)
+			newAcc, newReason := gatewayAcceptedKey(newGW)
+			return oldAcc != newAcc ||
+				oldReason != newReason ||
 				!slices.Equal(oldGW.Status.Addresses, newGW.Status.Addresses) ||
-				acceptedStatus(oldGW) != acceptedStatus(newGW)
+				!equality.Semantic.DeepEqual(oldGW.Spec.Listeners, newGW.Spec.Listeners)
 		},
-		GenericFunc: func(e event.GenericEvent) bool { return inGWNS(e.Object) },
+		GenericFunc: func(e event.GenericEvent) bool { return e.Object != nil },
 	}
 }

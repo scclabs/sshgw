@@ -5,13 +5,14 @@ metadata:
     app.kubernetes.io/name: sshgw
     app.kubernetes.io/managed-by: kustomize
   # Gateways are served in the gateway namespace (--gateway-namespace). Multiple
-  # SSHGateways may coexist independently in that namespace.
+  # SSHGateways may coexist independently in that namespace. Names must be DNS
+  # labels of at most 49 characters.
   name: main
   namespace: sshgw-system
 spec:
   # Optional: omit to let sshgw serve the gateway by default, or reference an
   # SSHGatewayClass with controllerName: sshgw.scclabs.dev/ssh-gateway.
-  gatewayClassName: sshgateway
+  gatewayClassName: sshgw
   replicas: 1
   listeners:
     - name: ssh
@@ -28,8 +29,9 @@ spec:
   # externalHost: ssh.example.com:2222
   # --- Optional Service extensions ---
   # nodePort: 30222                 # Only for NodePort / LoadBalancer
-  # externalTrafficPolicy: Local    # Only for NodePort / LoadBalancer
+  # externalTrafficPolicy: Local    # Recommended for NodePort / LoadBalancer to preserve client IP
   # loadBalancerClass: metallb.io/metallb
+  # loadBalancerIP: 203.0.113.10
   # loadBalancerSourceRanges:
   #   - 203.0.113.0/24
   # ipFamilyPolicy: PreferDualStack
@@ -61,7 +63,7 @@ spec:
   # networkPolicy:
   #   enabled: true
   # --- Optional dual host key rotation & session recording ---
-  # extraHostKeySecretName: sshgw-main-hostkey-next
+  # extraHostKeySecretName: sshgw-main-hostkey-ecdsa
   # audit:
   #   enabled: true
   #   format: asciicast

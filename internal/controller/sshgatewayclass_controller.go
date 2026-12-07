@@ -20,14 +20,17 @@ import (
 	"context"
 
 	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	v1alpha1 "github.com/scclabs/sshgw/api/v1alpha1"
+	v1 "github.com/scclabs/sshgw/api/v1alpha1"
 )
+
+const acceptedGatewayClassMessage = "the SSHGatewayClass is served"
 
 // SSHGatewayClassReconciler marks SSHGatewayClasses targeting this controller
 // as Accepted so their status reflects controller readiness.
@@ -44,17 +47,24 @@ type SSHGatewayClassReconciler struct {
 
 // Reconcile updates Accepted=True on SSHGatewayClasses owned by this controller.
 func (r *SSHGatewayClassReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	orig := &v1alpha1.SSHGatewayClass{}
+	orig := &v1.SSHGatewayClass{}
 	if err := r.Get(ctx, req.NamespacedName, orig); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if !orig.DeletionTimestamp.IsZero() || orig.Spec.ControllerName != v1alpha1.SSHGatewayControllerName {
+	if !orig.DeletionTimestamp.IsZero() || orig.Spec.ControllerName != v1.SSHGatewayControllerName {
+		return ctrl.Result{}, nil
+	}
+	if cond := meta.FindStatusCondition(orig.Status.Conditions, v1.SSHConditionAccepted); cond != nil &&
+		cond.Status == metav1.ConditionTrue &&
+		cond.Reason == v1.SSHReasonAccepted &&
+		cond.Message == acceptedGatewayClassMessage &&
+		cond.ObservedGeneration == orig.Generation {
 		return ctrl.Result{}, nil
 	}
 	// Cache has UnsafeDisableDeepCopy enabled on SSHGatewayClass; copy before mutating.
 	class := orig.DeepCopy()
-	setSSHCondition(&class.Status.Conditions, class.Generation, v1alpha1.SSHConditionAccepted,
-		metav1.ConditionTrue, v1alpha1.SSHReasonAccepted, "the SSHGatewayClass is served")
+	setSSHCondition(&class.Status.Conditions, class.Generation, v1.SSHConditionAccepted,
+		metav1.ConditionTrue, v1.SSHReasonAccepted, acceptedGatewayClassMessage)
 	if equality.Semantic.DeepEqual(orig.Status, class.Status) {
 		return ctrl.Result{}, nil
 	}
@@ -69,6 +79,6 @@ func (r *SSHGatewayClassReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 func (r *SSHGatewayClassReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("sshgatewayclass").
-		For(&v1alpha1.SSHGatewayClass{}, builder.WithPredicates(generationOrDeletionPredicate())).
+		For(&v1.SSHGatewayClass{}, builder.WithPredicates(generationOrDeletionPredicate())).
 		Complete(r)
 }

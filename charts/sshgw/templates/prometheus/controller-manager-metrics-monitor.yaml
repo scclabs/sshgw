@@ -1,4 +1,4 @@
-{{- if .Values.prometheus.enabled }}
+{{- if and .Values.prometheus.enabled .Values.metrics.enabled }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -21,27 +21,18 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   endpoints:
-  - {{- if .Values.metrics.secure }}
-    bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
-    {{- end }}
-    path: /metrics
+  - path: /metrics
     port: {{ if .Values.metrics.secure }}https{{ else }}http{{ end }}
     scheme: {{ if .Values.metrics.secure }}https{{ else }}http{{ end }}
     {{- if .Values.metrics.secure }}
+    bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
     tlsConfig:
       serverName: {{ include "sshgw.resourceName" (dict "suffix" "controller-manager-metrics-service" "context" $) }}.{{ .Release.Namespace }}.svc
       {{- if .Values.metrics.tlsSecretName }}
       ca:
         secret:
-          name: {{ .Values.metrics.tlsSecretName }}
+          name: {{ .Values.metrics.tlsSecretName | quote }}
           key: ca.crt
-      cert:
-        secret:
-          name: {{ .Values.metrics.tlsSecretName }}
-          key: tls.crt
-      keySecret:
-        name: {{ .Values.metrics.tlsSecretName }}
-        key: tls.key
       {{- else }}
       insecureSkipVerify: true
       {{- end }}

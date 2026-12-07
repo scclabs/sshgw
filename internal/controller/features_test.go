@@ -17,7 +17,6 @@ limitations under the License.
 package controller
 
 import (
-	"encoding/base64"
 	"fmt"
 	"slices"
 	"strings"
@@ -36,7 +35,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/yaml"
 
 	v1 "github.com/scclabs/sshgw/api/v1alpha1"
 	"github.com/scclabs/sshgw/internal/naming"
@@ -100,7 +98,7 @@ func updateGatewaySpec(gwName string, mutate func(*v1.SSHGatewaySpec)) {
 	})).To(Succeed())
 }
 
-func readAllGatewayPipes(gwName string) ([]sshgateway.ConfigPipe, int, error) {
+func readAllGatewayLuaRoutes(gwName string) ([]sshgateway.LuaRouteEntry, int, error) {
 	list := &corev1.ConfigMapList{}
 	if err := k8sClient.List(ctx, list,
 		client.InNamespace(configNamespace),
@@ -108,17 +106,20 @@ func readAllGatewayPipes(gwName string) ([]sshgateway.ConfigPipe, int, error) {
 	); err != nil {
 		return nil, 0, err
 	}
-	var pipes []sshgateway.ConfigPipe
+	var entries []sshgateway.LuaRouteEntry
 	for i := range list.Items {
-		for _, raw := range list.Items[i].Data {
-			cfg := sshgateway.Config{}
-			if err := yaml.Unmarshal([]byte(raw), &cfg); err != nil {
+		for key, raw := range list.Items[i].Data {
+			if !strings.HasPrefix(key, "routes-") || !strings.HasSuffix(key, ".dat") {
+				continue
+			}
+			parsed, err := parseLuaRouteShard(raw)
+			if err != nil {
 				return nil, len(list.Items), err
 			}
-			pipes = append(pipes, cfg.Pipes...)
+			entries = append(entries, parsed...)
 		}
 	}
-	return pipes, len(list.Items), nil
+	return entries, len(list.Items), nil
 }
 
 var _ = Describe("SSH gateway features", Ordered, func() {
@@ -580,10 +581,14 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 			g.Expect(c.SecurityContext.ReadOnlyRootFilesystem).To(HaveValue(BeTrue()))
 			g.Expect(c.Env).To(HaveLen(1))
 			g.Expect(c.Env[0].Name).To(Equal(testEnvHostIP))
-			g.Expect(slices.Index(c.Args, sshpiperPluginPath)).To(BeNumerically("<", slices.Index(c.Args, sshpiperMetricsPluginPath)))
+			g.Expect(deploy.Spec.Template.Spec.EnableServiceLinks).To(HaveValue(BeFalse()))
+			g.Expect(deploy.Spec.Template.Spec.SecurityContext.RunAsGroup).To(HaveValue(Equal(sshpiperUID)))
+			g.Expect(c.Args).NotTo(ContainElement(testLegacyYAMLPluginPath))
+			g.Expect(slices.Index(c.Args, sshpiperLuaPluginPath)).To(BeNumerically("<", slices.Index(c.Args, sshpiperMetricsPluginPath)))
 			g.Expect(slices.Index(c.Args, sshpiperMetricsPluginPath)).To(BeNumerically("<", slices.Index(c.Args, sshpiperFailToBanPluginPath)))
 			g.Expect(c.Args).To(ContainElements(
 				testFlagServerKey, sshpiperServerKeyDir+"/ssh_host_*",
+				testFlagScript, testRouterScriptPath,
 				testFlagScreenRecDir, sshpiperRecordingsDir,
 				testFlagAllowedProxy, "10.30.0.0/16",
 				testFlagBannerText, "Welcome",
@@ -610,7 +615,20 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 			np := &networkingv1.NetworkPolicy{}
 			g.Expect(k8sClient.Get(ctx, gwObjKey, np)).To(Succeed())
 			g.Expect(np.Spec.Ingress).To(HaveLen(2))
-			g.Expect(np.Spec.Egress).To(HaveLen(2))
+			g.Expect(np.Spec.Ingress[1].From).To(HaveLen(1))
+			g.Expect(np.Spec.Ingress[1].From[0].NamespaceSelector).NotTo(BeNil())
+			g.Expect(np.Spec.Ingress[1].From[0].NamespaceSelector.MatchLabels).To(
+				HaveKeyWithValue(labelNamespaceMetadataName, configNamespace),
+			)
+			// With no attached routes and no explicit egressTo, only port-scoped DNS egress (53/5353) is rendered.
+			g.Expect(np.Spec.Egress).To(HaveLen(1))
+			g.Expect(np.Spec.Egress[0].To).To(BeEmpty())
+			g.Expect(np.Spec.Egress[0].Ports).To(ConsistOf(
+				networkingv1.NetworkPolicyPort{Protocol: new(corev1.ProtocolUDP), Port: new(intstr.FromInt32(53))},
+				networkingv1.NetworkPolicyPort{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt32(53))},
+				networkingv1.NetworkPolicyPort{Protocol: new(corev1.ProtocolUDP), Port: new(intstr.FromInt32(5353))},
+				networkingv1.NetworkPolicyPort{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt32(5353))},
+			))
 
 			bytesVal, ok := gatherGatewayGauge(testMetricConfigBytes, gwName, nil)
 			g.Expect(ok).To(BeTrue())
@@ -650,8 +668,19 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 			g.Expect(pdb.Spec.MaxUnavailable).To(HaveValue(Equal(intstr.FromInt32(1))))
 		}, timeout, interval).Should(Succeed())
 
+		// Clearing spec.podDisruptionBudget while replicas > 1 retains the default minAvailable=1 PDB.
 		updateGatewaySpec(gwName, func(s *v1.SSHGatewaySpec) {
 			s.PodDisruptionBudget = nil
+		})
+		Eventually(func(g Gomega) {
+			pdb := &policyv1.PodDisruptionBudget{}
+			g.Expect(k8sClient.Get(ctx, gwObjKey, pdb)).To(Succeed())
+			g.Expect(pdb.Spec.MinAvailable).To(HaveValue(Equal(intstr.FromInt32(1))))
+			g.Expect(pdb.Spec.MaxUnavailable).To(BeNil())
+		}, timeout, interval).Should(Succeed())
+
+		updateGatewaySpec(gwName, func(s *v1.SSHGatewaySpec) {
+			s.PodDisruptionBudget = &v1.SSHGatewayPDBSpec{Enabled: false}
 			s.Metrics = nil
 			s.NetworkPolicy = nil
 		})
@@ -791,13 +820,11 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 			g.Expect(ref).NotTo(BeNil())
 			g.Expect(ref.Status).To(Equal(metav1.ConditionTrue))
 
-			pipes, _, err := readAllGatewayPipes(gwName)
+			routes, _, err := readAllGatewayLuaRoutes(gwName)
 			g.Expect(err).NotTo(HaveOccurred())
-			matched := pipesAdmitting(sshgateway.Config{Pipes: pipes}, "akf-user")
+			matched := luaRoutesAdmitting(routes, "akf-user")
 			g.Expect(matched).To(HaveLen(1))
-			raw, err := base64.StdEncoding.DecodeString(matched[0].From[0].AuthorizedKeysData)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(string(raw)).To(Equal(pub1 + "\n" + pub2 + "\n"))
+			g.Expect(matched[0].WireKeysHex).To(ConsistOf(wireKeyHexOf(pub1), wireKeyHexOf(pub2)))
 		}, timeout, interval).Should(Succeed())
 
 		// Rule-level and route-level disabled.
@@ -825,10 +852,10 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, disRoute))).To(Succeed())
 		})
 		Eventually(func(g Gomega) {
-			pipes, _, err := readAllGatewayPipes(gwName)
+			routes, _, err := readAllGatewayLuaRoutes(gwName)
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(pipesAdmitting(sshgateway.Config{Pipes: pipes}, "rule-on")).To(HaveLen(1))
-			g.Expect(pipesAdmitting(sshgateway.Config{Pipes: pipes}, "rule-off")).To(BeEmpty())
+			g.Expect(luaRoutesAdmitting(routes, "rule-on")).To(HaveLen(1))
+			g.Expect(luaRoutesAdmitting(routes, "rule-off")).To(BeEmpty())
 		}, timeout, interval).Should(Succeed())
 
 		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -898,11 +925,11 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 			g.Expect(newAcc).NotTo(BeNil())
 			g.Expect(newAcc.Status).To(Equal(metav1.ConditionTrue))
 
-			pipes, _, err := readAllGatewayPipes(gwName)
+			routes, _, err := readAllGatewayLuaRoutes(gwName)
 			g.Expect(err).NotTo(HaveOccurred())
-			matched := pipesAdmitting(sshgateway.Config{Pipes: pipes}, expUser)
+			matched := luaRoutesAdmitting(routes, expUser)
 			g.Expect(matched).To(HaveLen(1))
-			g.Expect(matched[0].To.Host).To(Equal(svc2 + "." + ns + ".svc:22"))
+			g.Expect(matched[0].Backend).To(Equal(svc2 + "." + ns + ".svc:22"))
 		}, timeout, interval).Should(Succeed())
 	})
 
@@ -917,7 +944,7 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 		createBackendInNS(ns, svc)
 
 		var block strings.Builder
-		for range 64 {
+		for range sshgateway.MaxAuthorizedKeysPerRule - 1 {
 			_, pub, err := sshgateway.GenerateEd25519()
 			Expect(err).NotTo(HaveOccurred())
 			block.WriteString(pub)
@@ -941,33 +968,42 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, gw))).To(Succeed())
 		})
 
-		rules := make([]v1.SSHRouteRule, 15)
-		for i := range rules {
-			matches := make([]v1.SSHRouteMatch, 16)
-			for j := range matches {
-				matches[j] = v1.SSHRouteMatch{Username: fmt.Sprintf("s%02d_%02d", i, j)}
+		buildShardRoute := func(routeName, userPrefix string, ruleCount int) *v1.SSHRoute {
+			rules := make([]v1.SSHRouteRule, ruleCount)
+			for i := range rules {
+				_, uniqPub, err := sshgateway.GenerateEd25519()
+				Expect(err).NotTo(HaveOccurred())
+				rules[i] = v1.SSHRouteRule{
+					Matches:        []v1.SSHRouteMatch{{Username: fmt.Sprintf("%s_%02d", userPrefix, i)}},
+					AuthorizedKeys: []string{uniqPub},
+					AuthorizedKeysFrom: []v1.SSHAuthorizedKeysSource{{
+						ConfigMapRef: &v1.SSHObjectKeySelector{Name: cmName},
+					}},
+					BackendRefs: []v1.SSHBackendRef{{Name: svc, Username: testBackendUser}},
+				}
 			}
-			rules[i] = v1.SSHRouteRule{
-				Matches: matches,
-				AuthorizedKeysFrom: []v1.SSHAuthorizedKeysSource{{
-					ConfigMapRef: &v1.SSHObjectKeySelector{Name: cmName},
-				}},
-				BackendRefs: []v1.SSHBackendRef{{Name: svc, Username: testBackendUser}},
+			return &v1.SSHRoute{
+				ObjectMeta: metav1.ObjectMeta{Name: routeName, Namespace: ns},
+				Spec: v1.SSHRouteSpec{
+					ParentRefs: []v1.ParentReference{{Name: gwName}},
+					Rules:      rules,
+				},
 			}
 		}
-		route := &v1.SSHRoute{
-			ObjectMeta: metav1.ObjectMeta{Name: "shard-route", Namespace: ns},
-			Spec: v1.SSHRouteSpec{
-				ParentRefs: []v1.ParentReference{{Name: gwName}},
-				Rules:      rules,
-			},
+
+		// 36 distinct 256-key rules (~26.4 KiB each in routes-NN.dat) total ~950 KiB > 768 KiB shard limit.
+		route1 := buildShardRoute("shard-route-0", "s0", 12)
+		route2 := buildShardRoute("shard-route-1", "s1", 12)
+		route3 := buildShardRoute("shard-route-2", "s2", 12)
+		for _, r := range []*v1.SSHRoute{route1, route2, route3} {
+			Expect(k8sClient.Create(ctx, r)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, r))).To(Succeed())
+			})
 		}
-		Expect(k8sClient.Create(ctx, route)).To(Succeed())
-		DeferCleanup(func() {
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, route))).To(Succeed())
-		})
 
 		deployKey := client.ObjectKey{Namespace: configNamespace, Name: naming.SSHGatewayName(gwName)}
+		var deployGen int64
 		Eventually(func(g Gomega) {
 			gotGW := &v1.SSHGateway{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), gotGW)).To(Succeed())
@@ -976,8 +1012,9 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 
 			deploy := &appsv1.Deployment{}
 			g.Expect(k8sClient.Get(ctx, deployKey, deploy)).To(Succeed())
+			deployGen = deploy.Generation
 			g.Expect(deploy.Spec.Template.Spec.Containers[0].Args).To(
-				ContainElements(testFlagConfig, sshpiperConfigDir+"/*.yaml"),
+				ContainElements(sshpiperLuaPluginPath, testFlagScript, testRouterScriptPath),
 			)
 			var cfgVol *corev1.Volume
 			for i := range deploy.Spec.Template.Spec.Volumes {
@@ -988,19 +1025,24 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 			}
 			g.Expect(cfgVol).NotTo(BeNil())
 			g.Expect(cfgVol.Projected).NotTo(BeNil())
-			g.Expect(cfgVol.Projected.Sources).To(HaveLen(int(gotGW.Status.ConfigShards)))
+			g.Expect(cfgVol.Projected.Sources).To(HaveLen(sshgateway.MaxConfigShards))
+			g.Expect(cfgVol.Projected.Sources[0].ConfigMap.Optional).To(BeNil())
 			g.Expect(cfgVol.Projected.Sources[1].ConfigMap.Optional).To(HaveValue(BeTrue()))
+			g.Expect(cfgVol.Projected.Sources[1].ConfigMap.Items[0].Path).To(Equal(sshgateway.RouteShardFileName(1)))
 
-			pipes, shardCMs, err := readAllGatewayPipes(gwName)
+			routes, shardCMs, err := readAllGatewayLuaRoutes(gwName)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(shardCMs).To(Equal(int(gotGW.Status.ConfigShards)))
-			g.Expect(pipes).To(HaveLen(15))
+			g.Expect(routes).To(HaveLen(36))
 		}, timeout, interval).Should(Succeed())
 
-		// Shrink back to 1 rule: stale shard ConfigMaps are pruned and Deployment reverts to single ConfigMap.
+		// Shrink back to 1 rule: stale shard ConfigMaps are pruned while the Deployment
+		// keeps its pre-projected Lua router slots without mutating the PodTemplate.
+		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, route2))).To(Succeed())
+		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, route3))).To(Succeed())
 		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			latest := &v1.SSHRoute{}
-			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(route), latest); err != nil {
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(route1), latest); err != nil {
 				return err
 			}
 			latest.Spec.Rules = latest.Spec.Rules[:1]
@@ -1018,8 +1060,9 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 			deploy := &appsv1.Deployment{}
 			g.Expect(k8sClient.Get(ctx, deployKey, deploy)).To(Succeed())
 			g.Expect(deploy.Spec.Template.Spec.Containers[0].Args).To(
-				ContainElements(testFlagConfig, sshpiperConfigDir+"/"+sshgateway.ConfigKey),
+				ContainElements(sshpiperLuaPluginPath, testFlagScript, testRouterScriptPath),
 			)
+			g.Expect(deploy.Generation).To(Equal(deployGen))
 		}, timeout, interval).Should(Succeed())
 	})
 
@@ -1112,11 +1155,11 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 				ref := findRouteParentCondition(nsFrom, xnsRoute.Name, v1.SSHConditionResolvedRefs)
 				g.Expect(ref).NotTo(BeNil())
 				g.Expect(ref.Status).To(Equal(metav1.ConditionTrue))
-				pipes, _, err := readAllGatewayPipes(gwA)
+				routes, _, err := readAllGatewayLuaRoutes(gwA)
 				g.Expect(err).NotTo(HaveOccurred())
-				matched := pipesAdmitting(sshgateway.Config{Pipes: pipes}, xnsUser)
+				matched := luaRoutesAdmitting(routes, xnsUser)
 				g.Expect(matched).To(HaveLen(1))
-				g.Expect(matched[0].To.Host).To(Equal(svcB + "." + nsTo + ".svc:22"))
+				g.Expect(matched[0].Backend).To(Equal(svcB + "." + nsTo + ".svc:22"))
 			}, timeout, interval).Should(Succeed())
 		}
 		expectXNSRevoked := func() {
@@ -1125,9 +1168,9 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 				g.Expect(ref).NotTo(BeNil())
 				g.Expect(ref.Status).To(Equal(metav1.ConditionFalse))
 				g.Expect(ref.Reason).To(Equal(v1.SSHReasonRefNotPermitted))
-				pipes, _, err := readAllGatewayPipes(gwA)
+				routes, _, err := readAllGatewayLuaRoutes(gwA)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(pipesAdmitting(sshgateway.Config{Pipes: pipes}, xnsUser)).To(BeEmpty())
+				g.Expect(luaRoutesAdmitting(routes, xnsUser)).To(BeEmpty())
 			}, timeout, interval).Should(Succeed())
 		}
 
@@ -1190,7 +1233,7 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 		Eventually(func(g Gomega) {
 			sec := &corev1.Secret{}
 			g.Expect(k8sClient.Get(ctx, idKey, sec)).To(Succeed())
-			pub, err := sshgateway.ParsePublicKey(string(sec.Data[sshPublicKeyKey]))
+			pub, err := sshgateway.ParsePublicKey(string(sec.Data[sshgateway.SSHIdentityPublicKeyKey]))
 			g.Expect(err).NotTo(HaveOccurred())
 			origPubLine = sshgateway.AuthorizedKeyLine(pub)
 			origFP = sshgateway.FingerprintSHA256(pub)

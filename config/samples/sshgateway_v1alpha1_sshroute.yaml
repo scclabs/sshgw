@@ -4,9 +4,9 @@ metadata:
   labels:
     app.kubernetes.io/name: sshgw
     app.kubernetes.io/managed-by: kustomize
-  name: agent-login
+  name: app-ssh
   # The namespace of the route (and default namespace for backendRefs).
-  namespace: project-demo
+  namespace: demo
 spec:
   parentRefs:
     # The gateway of the gateway namespace (default when namespace is omitted).
@@ -16,20 +16,23 @@ spec:
   # expiresAt: "2026-12-31T23:59:59Z"
   rules:
     - matches:
-        # The login name clients use. A name is claimed by the first active route
-        # that matches it, so keep it unique across the gateway.
+        # The login name clients use. A name is claimed by the oldest route
+        # that references it, so keep it unique across the gateway.
         - username: alice
       # disabled: false
       # The public keys allowed to log in as alice. Only key authentication is
       # accepted: there is no password.
+      # NOTE: Example RFC 8032 test-vector public key below — replace with your own public key!
       authorizedKeys:
-        - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyReplaceMeWithYourOwnKeyExample alice@example.com
+        - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea alice@example.com
       # Optional: load keys from same-namespace ConfigMaps/Secrets (default key: authorized_keys).
+      # Label external sources with sshgw.scclabs.dev/authorized-keys: "true".
       # authorizedKeysFrom:
       #   - configMapRef:
       #       name: alice-keys
       #       key: authorized_keys
-      # Optional client source IP ACLs (deniedCIDRs takes precedence over allowedCIDRs):
+      # Optional client source IP ACLs enforced by sshpiper Lua plugin
+      # (deniedCIDRs takes precedence over allowedCIDRs; requires preserved client IP):
       # allowedCIDRs:
       #   - 10.0.0.0/8
       # deniedCIDRs:
@@ -40,9 +43,9 @@ spec:
         # SSHReferenceGrant in the target namespace.
         # Either provide hostKey inline (OpenSSH public key line) or create a
         # Secret named <name>-hostkey with key ssh_host_ed25519_key.
-        - name: agent
+        - name: app
           # namespace: shared-backends
           # port: 22
           # The account the gateway logs in to the backend as.
-          username: agent
-          # hostKey: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBackendHostPublicKeyExample
+          username: app
+          # hostKey: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea

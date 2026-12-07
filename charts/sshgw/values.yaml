@@ -27,6 +27,10 @@ manager:
   args:
     - --leader-elect
 
+  ## Maximum concurrent reconciles for the SSHGateway controller
+  ##
+  gatewayMaxConcurrentReconciles: 4
+
   ## Health probes.
   ## The manager serves the liveness (/healthz) and readiness (/readyz) endpoints on this port.
   ##
@@ -143,8 +147,9 @@ gatewayClass:
 ##
 rbac:
   ## RBAC resource scope
-  ## - false (default): ClusterRole/ClusterRoleBinding (all namespaces)
-  ## - true: Role/RoleBinding (release namespace only)
+  ## - false (default): read-only ClusterRole + gateway.namespace Role for data-plane writes
+  ## - true: single-namespace Role in gateway.namespace (passes --watch-namespace; disables
+  ##   cluster-scoped SSHGatewayClass and Namespace watches)
   ##
   namespaced: false
 
@@ -193,8 +198,8 @@ metrics:
   # Enable secure metrics: HTTPS with certs/auth (true) or HTTP (false).
   # Note: Metrics authn/authz needs ClusterRole access.
   secure: true
-  # Optional existing TLS Secret (containing tls.crt, tls.key, and optionally ca.crt
-  # for Prometheus ServiceMonitor) mounted into the manager for HTTPS metrics.
+  # Optional existing TLS Secret (containing tls.crt and tls.key for the manager HTTPS
+  # metrics server, plus ca.crt when prometheus.enabled=true for ServiceMonitor CA verification).
   # Leave empty to let controller-runtime generate a self-signed certificate.
   tlsSecretName: ""
 
@@ -233,7 +238,7 @@ prometheus:
     # annotations: {}
 
 ## Network policies for controlling traffic flow.
-## Enable to restrict ingress to the controller manager.
+## Enable to restrict ingress to the controller manager (health probe port and, when enabled, metrics port).
 ##
 networkPolicy:
   enabled: false

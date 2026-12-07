@@ -18,11 +18,11 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
   name: {{ include "sshgw.resourceName" (dict "suffix" "gateway-metrics-monitor" "context" $) }}
-  namespace: {{ .Values.gateway.namespace | default .Release.Namespace }}
+  namespace: {{ include "sshgw.gatewayNamespace" . }}
 spec:
   namespaceSelector:
     matchNames:
-    - {{ .Values.gateway.namespace | default .Release.Namespace }}
+    - {{ include "sshgw.gatewayNamespace" . }}
   endpoints:
   - path: /metrics
     port: metrics

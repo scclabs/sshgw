@@ -25,11 +25,17 @@ import (
 type ParentReference struct {
 	// name of the SSHGateway.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	Name string `json:"name"`
 	// namespace of the SSHGateway. Defaults to the gateway namespace.
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +kubebuilder:validation:MaxLength=63
 	// +optional
 	Namespace *string `json:"namespace,omitempty"`
 	// sectionName is the listener of the gateway. Defaults to every listener.
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +kubebuilder:validation:MaxLength=63
 	// +optional
 	SectionName *string `json:"sectionName,omitempty"`
 }
@@ -88,10 +94,12 @@ type SSHBackendRef struct {
 	// port of the sshd behind the Service. Defaults to 22.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
+	// +kubebuilder:default=22
 	// +optional
 	Port int32 `json:"port,omitempty"`
 	// username is the account the gateway logs in to the backend as. The
-	// backend must accept the platform identity key for it.
+	// backend must accept the gateway identity key for it.
+	// +kubebuilder:validation:MaxLength=32
 	// +kubebuilder:validation:Pattern="^[a-z_][a-z0-9_-]{0,31}$"
 	Username string `json:"username"`
 	// hostKey is an optional OpenSSH public host key line (e.g. "ssh-ed25519 AAAA...")
@@ -124,13 +132,15 @@ type SSHRouteRule struct {
 	// +kubebuilder:validation:MaxItems=16
 	// +optional
 	AuthorizedKeysFrom []SSHAuthorizedKeysSource `json:"authorizedKeysFrom,omitempty"`
-	// allowedCIDRs restricts incoming client source IPs/CIDRs via OpenSSH
-	// authorized_keys `from=` patterns. Empty allows all sources not in deniedCIDRs.
+	// allowedCIDRs restricts incoming client source IPv4/IPv6 CIDRs, enforced
+	// fail-closed by the sshpiperd Lua CIDR ACL plugin. Empty allows all
+	// sources not matched by deniedCIDRs.
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
 	AllowedCIDRs []string `json:"allowedCIDRs,omitempty"`
-	// deniedCIDRs blocks incoming client source IPs/CIDRs via negated OpenSSH
-	// authorized_keys `from=` patterns (takes precedence over allowedCIDRs).
+	// deniedCIDRs blocks incoming client source IPv4/IPv6 CIDRs, enforced
+	// fail-closed by the sshpiperd Lua CIDR ACL plugin (takes precedence over
+	// allowedCIDRs).
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
 	DeniedCIDRs []string `json:"deniedCIDRs,omitempty"`

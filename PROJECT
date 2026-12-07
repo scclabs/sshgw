@@ -33,10 +33,19 @@ resources:
   version: v1alpha1
 - api:
     crdVersion: v1
-    namespaced: true
+    namespaced: false
+  controller: true
   domain: scclabs.dev
   group: sshgw
   kind: SSHGatewayClass
+  path: github.com/scclabs/sshgw/api/v1alpha1
+  version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: scclabs.dev
+  group: sshgw
+  kind: SSHReferenceGrant
   path: github.com/scclabs/sshgw/api/v1alpha1
   version: v1alpha1
 version: "3"

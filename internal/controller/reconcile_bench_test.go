@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -8,8 +9,10 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	toolscache "k8s.io/client-go/tools/cache"
@@ -39,9 +42,9 @@ func buildBenchCluster(b *testing.B, routeCount int) (client.Client, *v1.SSHGate
 
 	objs := make([]client.Object, 0, routeCount*3+10)
 	objs = append(objs,
-		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: configNamespace}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: configNamespace, ResourceVersion: "1"}},
 		&v1.SSHGatewayClass{
-			ObjectMeta: metav1.ObjectMeta{Name: sshClassName},
+			ObjectMeta: metav1.ObjectMeta{Name: sshClassName, ResourceVersion: "1"},
 			Spec:       v1.SSHGatewayClassSpec{ControllerName: v1.SSHGatewayControllerName},
 		},
 	)
@@ -49,6 +52,7 @@ func buildBenchCluster(b *testing.B, routeCount int) (client.Client, *v1.SSHGate
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              sshGatewayName,
 			Namespace:         configNamespace,
+			ResourceVersion:   "1",
 			CreationTimestamp: metav1.NewTime(time.Unix(1700000000, 0)),
 		},
 		Spec: v1.SSHGatewaySpec{
@@ -70,17 +74,17 @@ func buildBenchCluster(b *testing.B, routeCount int) (client.Client, *v1.SSHGate
 	nsCount := min(max(routeCount/10, 1), 50)
 	for i := range nsCount {
 		objs = append(objs, &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("project-%d", i)},
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("ns-%d", i), ResourceVersion: "1"},
 		})
 	}
 
 	var targetRoute *v1.SSHRoute
 	var targetSvc *corev1.Service
 	for i := range routeCount {
-		ns := fmt.Sprintf("project-%d", i%nsCount)
+		ns := fmt.Sprintf("ns-%d", i%nsCount)
 		svcName := fmt.Sprintf("sshd-%d", i)
 		svc := &corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{Name: svcName, Namespace: ns},
+			ObjectMeta: metav1.ObjectMeta{Name: svcName, Namespace: ns, ResourceVersion: "1"},
 			Spec: corev1.ServiceSpec{
 				Type: corev1.ServiceTypeClusterIP,
 				Ports: []corev1.ServicePort{{
@@ -90,7 +94,7 @@ func buildBenchCluster(b *testing.B, routeCount int) (client.Client, *v1.SSHGate
 			},
 		}
 		sec := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(svcName), Namespace: ns},
+			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(svcName), Namespace: ns, ResourceVersion: "1"},
 			Type:       corev1.SecretTypeOpaque,
 			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
 		}
@@ -98,6 +102,7 @@ func buildBenchCluster(b *testing.B, routeCount int) (client.Client, *v1.SSHGate
 			ObjectMeta: metav1.ObjectMeta{
 				Name:              fmt.Sprintf("route-%d", i),
 				Namespace:         ns,
+				ResourceVersion:   "1",
 				CreationTimestamp: metav1.NewTime(time.Unix(1700000000+int64(i), 0)),
 			},
 			Spec: v1.SSHRouteSpec{
@@ -105,7 +110,7 @@ func buildBenchCluster(b *testing.B, routeCount int) (client.Client, *v1.SSHGate
 				Rules: []v1.SSHRouteRule{{
 					Matches:        []v1.SSHRouteMatch{{Username: fmt.Sprintf("user_%d", i)}},
 					AuthorizedKeys: []string{pub},
-					AllowedCIDRs:   []string{"10.0.0.0/8"},
+					AllowedCIDRs:   []string{testCIDR10},
 					BackendRefs:    []v1.SSHBackendRef{{Name: svcName, Port: 22, Username: testBackendUser}},
 				}},
 			},
@@ -117,9 +122,8 @@ func buildBenchCluster(b *testing.B, routeCount int) (client.Client, *v1.SSHGate
 		}
 	}
 
-	// Add unrelated objects to simulate realistic cluster noise.
 	for i := range 20 {
-		ns := fmt.Sprintf("project-%d", i%nsCount)
+		ns := fmt.Sprintf("ns-%d", i%nsCount)
 		objs = append(objs,
 			&corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("helm-release-%d", i), Namespace: ns},
@@ -144,6 +148,174 @@ func buildBenchCluster(b *testing.B, routeCount int) (client.Client, *v1.SSHGate
 		WithStatusSubresource(&v1.SSHGateway{}, &v1.SSHRoute{}).
 		Build()
 	return cl, gw, targetRoute, targetSvc
+}
+
+// indexedBenchReader mimics controller-runtime's production SharedIndexInformer
+// cache (O(1) ByIndex lookup + UnsafeDisableDeepCopy on Get) without fake.Client's
+// O(N) full-table scan and deep-copy distortion on MatchingFields Lists.
+type indexedBenchReader struct {
+	routeIdx toolscache.Indexer
+	svcs     map[types.NamespacedName]*corev1.Service
+	secs     map[types.NamespacedName]*corev1.Secret
+	gws      map[types.NamespacedName]*v1.SSHGateway
+	classes  map[string]*v1.SSHGatewayClass
+}
+
+const benchIndexedRouteCount = 10000
+
+func buildIndexedBenchReader(b *testing.B) (*indexedBenchReader, *v1.SSHGateway, *v1.SSHRoute, *corev1.Service) {
+	b.Helper()
+	const routeCount = benchIndexedRouteCount
+	priv, pub, err := sshgateway.GenerateEd25519()
+	if err != nil {
+		b.Fatal(err)
+	}
+	r := &indexedBenchReader{
+		routeIdx: toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{
+			indexRouteBackend: func(obj any) ([]string, error) {
+				return routeBackendIndexFunc(obj.(client.Object)), nil
+			},
+			indexRouteParent: func(obj any) ([]string, error) {
+				return routeParentIndexFunc(configNamespace)(obj.(client.Object)), nil
+			},
+			indexRouteUsername: func(obj any) ([]string, error) {
+				return routeUsernameIndexFunc(obj.(client.Object)), nil
+			},
+		}),
+		svcs: make(map[types.NamespacedName]*corev1.Service, routeCount),
+		secs: make(map[types.NamespacedName]*corev1.Secret, routeCount),
+		gws:  make(map[types.NamespacedName]*v1.SSHGateway, 1),
+		classes: map[string]*v1.SSHGatewayClass{
+			sshClassName: {
+				ObjectMeta: metav1.ObjectMeta{Name: sshClassName, ResourceVersion: "1"},
+				Spec:       v1.SSHGatewayClassSpec{ControllerName: v1.SSHGatewayControllerName},
+			},
+		},
+	}
+	gw := &v1.SSHGateway{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              sshGatewayName,
+			Namespace:         configNamespace,
+			ResourceVersion:   "1",
+			CreationTimestamp: metav1.NewTime(time.Unix(1700000000, 0)),
+		},
+		Spec: v1.SSHGatewaySpec{
+			GatewayClassName: sshClassName,
+			Listeners: []v1.SSHListener{{
+				Name:          sshPortName,
+				Port:          2222,
+				AllowedRoutes: &v1.AllowedRoutes{Namespaces: &v1.RouteNamespaces{From: v1.RouteNamespacesAll}},
+			}},
+			ServiceType:  corev1.ServiceTypeClusterIP,
+			ExternalHost: testExtHost,
+		},
+		Status: v1.SSHGatewayStatus{Addresses: []string{testExtHostAddr}},
+	}
+	r.gws[client.ObjectKeyFromObject(gw)] = gw
+
+	nsCount := min(max(routeCount/10, 1), 50)
+	var targetRoute *v1.SSHRoute
+	var targetSvc *corev1.Service
+	for i := range routeCount {
+		ns := fmt.Sprintf("ns-%d", i%nsCount)
+		svcName := fmt.Sprintf("sshd-%d", i)
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: svcName, Namespace: ns, ResourceVersion: "1"},
+			Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP},
+		}
+		sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(svcName), Namespace: ns, ResourceVersion: "1"},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+		}
+		route := &v1.SSHRoute{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              fmt.Sprintf("route-%d", i),
+				Namespace:         ns,
+				ResourceVersion:   "1",
+				CreationTimestamp: metav1.NewTime(time.Unix(1700000000+int64(i), 0)),
+			},
+			Spec: v1.SSHRouteSpec{
+				ParentRefs: []v1.ParentReference{{Name: sshGatewayName}},
+				Rules: []v1.SSHRouteRule{{
+					Matches:        []v1.SSHRouteMatch{{Username: fmt.Sprintf("user_%d", i)}},
+					AuthorizedKeys: []string{pub},
+					AllowedCIDRs:   []string{"10.0.0.0/8"},
+					BackendRefs:    []v1.SSHBackendRef{{Name: svcName, Port: 22, Username: testBackendUser}},
+				}},
+			},
+		}
+		r.svcs[types.NamespacedName{Namespace: ns, Name: svcName}] = svc
+		r.secs[types.NamespacedName{Namespace: ns, Name: sec.Name}] = sec
+		if err := r.routeIdx.Add(route); err != nil {
+			b.Fatal(err)
+		}
+		if i == routeCount-1 {
+			targetRoute = route
+			targetSvc = svc
+		}
+	}
+	return r, gw, targetRoute, targetSvc
+}
+
+func (r *indexedBenchReader) Get(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+	switch o := obj.(type) {
+	case *corev1.Service:
+		svc, ok := r.svcs[key]
+		if !ok {
+			return apierrors.NewNotFound(schema.GroupResource{Resource: "services"}, key.Name)
+		}
+		*o = *svc
+		return nil
+	case *corev1.Secret:
+		sec, ok := r.secs[key]
+		if !ok {
+			return apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, key.Name)
+		}
+		*o = *sec
+		return nil
+	case *v1.SSHGateway:
+		gw, ok := r.gws[key]
+		if !ok {
+			return apierrors.NewNotFound(schema.GroupResource{Resource: "sshgateways"}, key.Name)
+		}
+		*o = *gw
+		return nil
+	case *v1.SSHGatewayClass:
+		sc, ok := r.classes[key.Name]
+		if !ok {
+			return apierrors.NewNotFound(schema.GroupResource{Resource: "sshgatewayclasses"}, key.Name)
+		}
+		*o = *sc
+		return nil
+	default:
+		return apierrors.NewNotFound(schema.GroupResource{Resource: "unknown"}, key.Name)
+	}
+}
+
+func (r *indexedBenchReader) List(_ context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	routeList, ok := list.(*v1.SSHRouteList)
+	if !ok {
+		return nil
+	}
+	var lo client.ListOptions
+	for _, opt := range opts {
+		opt.ApplyToList(&lo)
+	}
+	if lo.FieldSelector != nil {
+		if reqs := lo.FieldSelector.Requirements(); len(reqs) > 0 {
+			items, err := r.routeIdx.ByIndex(reqs[0].Field, reqs[0].Value)
+			if err != nil {
+				return err
+			}
+			routeList.Items = make([]v1.SSHRoute, len(items))
+			for i, it := range items {
+				routeList.Items[i] = *it.(*v1.SSHRoute)
+			}
+			return nil
+		}
+	}
+	return nil
 }
 
 func BenchmarkPlanSSHGateway_100Routes(b *testing.B) {
@@ -180,6 +352,67 @@ func BenchmarkPlanSSHGateway_10000Routes(b *testing.B) {
 	}
 }
 
+// BenchmarkPlanSSHGatewayIncremental_10000Routes measures incremental re-planning
+// when 1 route out of 10,000 is updated using GatewayStateCache on an O(1)
+// indexed informer reader.
+func BenchmarkPlanSSHGatewayIncremental_10000Routes(b *testing.B) {
+	reader, gw, targetRoute, _ := buildIndexedBenchReader(b)
+	stateCache := NewGatewayStateCache()
+	benchCtx := b.Context()
+	now := time.Now()
+
+	// Warm the gateway state cache.
+	if res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache); err != nil ||
+		res.plan.AcceptedRoutes != 10000 {
+		b.Fatalf("warmup failed: accepted=%d err=%v", res.plan.AcceptedRoutes, err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	rev := 2
+	for b.Loop() {
+		targetRoute.ResourceVersion = fmt.Sprintf("%d", rev)
+		rev++
+		res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache)
+		if err != nil || res.plan.AcceptedRoutes != 10000 {
+			b.Fatalf("incremental plan failed: accepted=%d err=%v", res.plan.AcceptedRoutes, err)
+		}
+	}
+}
+
+// BenchmarkMarshalShardsCached_10000Routes measures incremental Lua route shard
+// marshaling when 1 route out of 10,000 changes (re-marshaling only 1 of S shards).
+func BenchmarkMarshalShardsCached_10000Routes(b *testing.B) {
+	reader, gw, _, _ := buildIndexedBenchReader(b)
+	stateCache := NewGatewayStateCache()
+	benchCtx := b.Context()
+	now := time.Now()
+
+	res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache)
+	if err != nil {
+		b.Fatal(err)
+	}
+	shards, err := stateCache.MarshalShardsCached(gw.Name, res.plan, sshgateway.DefaultMaxShardBytes)
+	if err != nil || len(shards) < 2 {
+		b.Fatalf("warmup shards=%d err=%v", len(shards), err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	toggle := false
+	for b.Loop() {
+		toggle = !toggle
+		if toggle {
+			res.plan.LuaRoutes[0].Backend = "sshd-0-a.ns-0.svc:22"
+		} else {
+			res.plan.LuaRoutes[0].Backend = "sshd-0-b.ns-0.svc:22"
+		}
+		if _, err := stateCache.MarshalShardsCached(gw.Name, res.plan, sshgateway.DefaultMaxShardBytes); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkSSHRouteReconcile_100Routes(b *testing.B) {
 	cl, gw, route, _ := buildBenchCluster(b, 100)
 	r := &SSHRouteReconciler{Client: cl, Scheme: cl.Scheme(), GatewayNamespace: gw.Namespace}
@@ -204,6 +437,32 @@ func BenchmarkSSHRouteReconcile_10000Routes(b *testing.B) {
 	for b.Loop() {
 		if _, err := r.Reconcile(benchCtx, req); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkResolveRouteConflict_10000Routes verifies O(1) conflict resolution
+// via indexRouteUsername when a route collides with an older route among 10,000.
+func BenchmarkResolveRouteConflict_10000Routes(b *testing.B) {
+	reader, gw, targetRoute, _ := buildIndexedBenchReader(b)
+	contender := targetRoute.DeepCopy()
+	contender.Name = "route-conflict"
+	contender.CreationTimestamp = metav1.NewTime(targetRoute.CreationTimestamp.Add(time.Minute))
+	if err := reader.routeIdx.Add(contender); err != nil {
+		b.Fatal(err)
+	}
+	benchCtx := b.Context()
+	now := time.Now()
+	if v, err := resolveParent(benchCtx, reader, gw.Namespace, contender, contender.Spec.ParentRefs[0]); err != nil || v.reason != "" {
+		b.Fatalf("resolveParent failed: %+v err=%v", v, err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		prob, _, err := resolveRouteForGateway(benchCtx, reader, gw.Namespace, contender, gw, now, nil)
+		if err != nil || prob.Reason != sshgateway.ReasonUsernameConflict {
+			b.Fatalf("prob=%+v err=%v, want UsernameConflict", prob, err)
 		}
 	}
 }
@@ -234,6 +493,21 @@ func BenchmarkBackendRequests_10000Routes(b *testing.B) {
 	}
 }
 
+// BenchmarkBackendRequestsIndexed_10000Routes measures backendRequests on a
+// real O(1) SharedIndexInformer-backed reader (no fake.Client O(N) scan).
+func BenchmarkBackendRequestsIndexed_10000Routes(b *testing.B) {
+	reader, _, _, svc := buildIndexedBenchReader(b)
+	benchCtx := b.Context()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		reqs := backendRequests(benchCtx, reader, svc)
+		if len(reqs) != 1 {
+			b.Fatalf("reqs=%d, want 1", len(reqs))
+		}
+	}
+}
+
 // BenchmarkIndexedInformerLookup_10000Routes measures the real O(1) SharedIndexInformer
 // ByIndex lookup used by controller-runtime's informer cache in production.
 func BenchmarkIndexedInformerLookup_10000Routes(b *testing.B) {
@@ -246,7 +520,7 @@ func BenchmarkIndexedInformerLookup_10000Routes(b *testing.B) {
 		},
 	})
 	for i := range 10000 {
-		ns := fmt.Sprintf("project-%d", i%50)
+		ns := fmt.Sprintf("ns-%d", i%50)
 		route := &v1.SSHRoute{
 			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("route-%d", i), Namespace: ns},
 			Spec: v1.SSHRouteSpec{
@@ -262,7 +536,7 @@ func BenchmarkIndexedInformerLookup_10000Routes(b *testing.B) {
 		}
 	}
 
-	targetBackend := backendKey(fmt.Sprintf("project-%d", 9999%50), "sshd-9999")
+	targetBackend := backendKey(fmt.Sprintf("ns-%d", 9999%50), "sshd-9999")
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
@@ -278,6 +552,36 @@ func BenchmarkIndexedInformerLookup_10000Routes(b *testing.B) {
 }
 
 var benchSink any
+
+// BenchmarkCacheTransform_ConfigMapHash measures hash-in-transform on a 768 KiB
+// gateway shard ConfigMap (retaining 71 bytes instead of 786,432 bytes).
+func BenchmarkCacheTransform_ConfigMapHash(b *testing.B) {
+	cmTransform := transformConfigMap(configNamespace)
+	payload := strings.Repeat("a", sshgateway.DefaultMaxShardBytes)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		shardKey := sshgateway.RouteShardFileName(0)
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        naming.SSHGatewayName(sshGatewayName),
+				Namespace:   configNamespace,
+				Labels:      map[string]string{naming.LabelManagedBy: naming.ManagedBy},
+				Annotations: map[string]string{naming.AnnotationConfigHash: "abc"},
+			},
+			Data: map[string]string{shardKey: payload},
+		}
+		out, err := cmTransform(cm)
+		if err != nil {
+			b.Fatal(err)
+		}
+		hashedCM := out.(*corev1.ConfigMap)
+		if len(hashedCM.Data[shardKey]) != configMapDigestLen {
+			b.Fatalf("digest len = %d, want %d", len(hashedCM.Data[shardKey]), configMapDigestLen)
+		}
+		benchSink = hashedCM
+	}
+}
 
 // BenchmarkCacheTransform_RawVsStripped compares retaining raw cluster objects
 // vs CacheOptions-transformed objects across 1,000 unrelated Secrets and Services.

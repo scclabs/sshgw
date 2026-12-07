@@ -1,10 +1,11 @@
 // Package sshgateway holds the parts of the SSH gateway that do not touch the
-// cluster: key handling, the sshd configuration of backends, and the sshpiper
-// configuration that routes connections to them.
+// cluster: key handling, CIDR ACL generation, and sshpiper configuration
+// planning and marshaling.
 package sshgateway
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
@@ -14,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 
@@ -25,43 +27,125 @@ const (
 	// MinRSABits is the smallest RSA key accepted in an authorized key.
 	MinRSABits = 2048
 	// MaxRSABits is the largest RSA key accepted in an authorized key.
-	MaxRSABits = 16384
+	MaxRSABits = 8192
 	// MaxAuthorizedKeyLineBytes bounds authorized_keys input lines to prevent parser DoS.
 	MaxAuthorizedKeyLineBytes = 16384
 	// MaxAuthorizedKeysPerRule bounds the distinct authorized public keys admitted by one rule.
 	MaxAuthorizedKeysPerRule = 256
 	// MaxPrivateKeyPEMBytes bounds PEM host keys read from cluster Secrets.
 	MaxPrivateKeyPEMBytes = 65536
-	maxKeyCacheEntries    = 16384
+
+	keyCacheShards     = 64
+	keyCacheShardLimit = 1024 // 64 * 1024 = 65,536 total cached entries
+	keyCacheInitCap    = 64
 )
 
-type boundedCache[K comparable, V any] struct {
-	mu    sync.RWMutex
-	items map[K]V
+type cachedKeyMeta interface {
+	authorizedKeyLine() string
+	fingerprintSHA256() string
 }
 
-func (c *boundedCache[K, V]) get(k K) (V, bool) {
-	c.mu.RLock()
-	v, ok := c.items[k]
-	c.mu.RUnlock()
+type cachedCryptoPubKey struct {
+	ssh.PublicKey
+	cryptoPub      ssh.CryptoPublicKey
+	authorizedLine string
+	fingerprint    string
+}
+
+func (k cachedCryptoPubKey) CryptoPublicKey() crypto.PublicKey {
+	return k.cryptoPub.CryptoPublicKey()
+}
+
+func (k cachedCryptoPubKey) authorizedKeyLine() string { return k.authorizedLine }
+func (k cachedCryptoPubKey) fingerprintSHA256() string { return k.fingerprint }
+
+type cachedPlainPubKey struct {
+	ssh.PublicKey
+	authorizedLine string
+	fingerprint    string
+}
+
+func (k cachedPlainPubKey) authorizedKeyLine() string { return k.authorizedLine }
+func (k cachedPlainPubKey) fingerprintSHA256() string { return k.fingerprint }
+
+func wrapPublicKey(pub ssh.PublicKey) (ssh.PublicKey, string) {
+	if m, ok := pub.(cachedKeyMeta); ok {
+		return pub, m.authorizedKeyLine()
+	}
+	line := marshalAuthorizedKeyLine(pub)
+	fp := ssh.FingerprintSHA256(pub)
+	if cp, ok := pub.(ssh.CryptoPublicKey); ok {
+		return cachedCryptoPubKey{
+			PublicKey:      pub,
+			cryptoPub:      cp,
+			authorizedLine: line,
+			fingerprint:    fp,
+		}, line
+	}
+	return cachedPlainPubKey{
+		PublicKey:      pub,
+		authorizedLine: line,
+		fingerprint:    fp,
+	}, line
+}
+
+type cachedPublicKey struct {
+	pub           ssh.PublicKey
+	canonicalLine string
+	singleKeyB64  string // base64(canonicalLine + "\n")
+}
+
+type keyCacheShard struct {
+	mu    sync.RWMutex
+	items map[[32]byte]cachedPublicKey
+}
+
+type shardedKeyCache struct {
+	shards [keyCacheShards]keyCacheShard
+}
+
+func (c *shardedKeyCache) get(digest [32]byte) (cachedPublicKey, bool) {
+	s := &c.shards[digest[0]&(keyCacheShards-1)]
+	s.mu.RLock()
+	v, ok := s.items[digest]
+	s.mu.RUnlock()
 	return v, ok
 }
 
-func (c *boundedCache[K, V]) set(k K, v V) {
-	c.mu.Lock()
-	if c.items == nil {
-		c.items = make(map[K]V, 64)
-	} else if len(c.items) >= maxKeyCacheEntries {
-		clear(c.items)
+func (c *shardedKeyCache) set(digest [32]byte, v cachedPublicKey) {
+	s := &c.shards[digest[0]&(keyCacheShards-1)]
+	s.mu.Lock()
+	if s.items == nil || len(s.items) >= keyCacheShardLimit {
+		// Replace the map so Go GC reclaims bucket backing storage.
+		s.items = make(map[[32]byte]cachedPublicKey, keyCacheInitCap)
 	}
-	c.items[k] = v
-	c.mu.Unlock()
+	s.items[digest] = v
+	s.mu.Unlock()
 }
 
 var (
-	normalizedKeyCache boundedCache[string, string]
-	publicKeyCache     boundedCache[[32]byte, ssh.PublicKey]
+	// authorizedKeyCache stores validated public-key lines keyed by SHA-256
+	// digest (never retaining raw 16 KiB comment lines).
+	authorizedKeyCache shardedKeyCache
+	// privateKeyCache stores public keys extracted from PEM private keys in a
+	// separate namespace so private PEMs can never satisfy public-key lookups.
+	privateKeyCache shardedKeyCache
 )
+
+// AuthorizedKeySet is an immutable, pre-validated set of canonical OpenSSH
+// public keys parsed from an authorized_keys block (e.g. a ConfigMap/Secret).
+// Passing AuthorizedKeySets on Rule avoids redundant normalization and encoding
+// when multiple routes share the same external key source.
+type AuthorizedKeySet struct {
+	keys    []string
+	encoded string
+}
+
+// Len returns the number of distinct validated public keys in the set.
+func (s AuthorizedKeySet) Len() int { return len(s.keys) }
+
+// Keys returns a copy of the canonical authorized_keys lines in the set.
+func (s AuthorizedKeySet) Keys() []string { return slices.Clone(s.keys) }
 
 // GenerateEd25519 returns a new ed25519 key: the private key in OpenSSH PEM
 // form and the public key as an authorized_keys line.
@@ -78,7 +162,7 @@ func GenerateEd25519() (privatePEM []byte, authorizedKey string, err error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("encode public key: %w", err)
 	}
-	return pem.EncodeToMemory(block), AuthorizedKeyLine(sshPub), nil
+	return pem.EncodeToMemory(block), marshalAuthorizedKeyLine(sshPub), nil
 }
 
 // PublicKeyOf returns the public key of an OpenSSH PEM private key.
@@ -90,8 +174,8 @@ func PublicKeyOf(privatePEM []byte) (ssh.PublicKey, error) {
 		return nil, fmt.Errorf("parse private key: exceeds %d bytes", MaxPrivateKeyPEMBytes)
 	}
 	digest := sha256.Sum256(privatePEM)
-	if cached, ok := publicKeyCache.get(digest); ok {
-		return cached, nil
+	if cached, ok := privateKeyCache.get(digest); ok {
+		return cached.pub, nil
 	}
 	signer, err := ssh.ParsePrivateKey(privatePEM)
 	if err != nil {
@@ -101,8 +185,12 @@ func PublicKeyOf(privatePEM []byte) (ssh.PublicKey, error) {
 	if err := validatePublicKey(pub); err != nil {
 		return nil, fmt.Errorf("parse private key: %w", err)
 	}
-	publicKeyCache.set(digest, pub)
-	return pub, nil
+	wrapped, canonical := wrapPublicKey(pub)
+	privateKeyCache.set(digest, cachedPublicKey{
+		pub:           wrapped,
+		canonicalLine: canonical,
+	})
+	return wrapped, nil
 }
 
 // ParsePublicKey validates and parses a single-line OpenSSH public key.
@@ -113,16 +201,11 @@ func ParsePublicKey(line string) (ssh.PublicKey, error) {
 	if trimmed == "" {
 		return nil, errors.New("parse key: empty key")
 	}
-	digest := sha256.Sum256([]byte(trimmed))
-	if cached, ok := publicKeyCache.get(digest); ok {
-		return cached, nil
-	}
-	pub, err := parseAndValidatePublicKey(trimmed)
+	entry, err := normalizeAuthorizedKeyCached(trimmed)
 	if err != nil {
 		return nil, err
 	}
-	publicKeyCache.set(digest, pub)
-	return pub, nil
+	return entry.pub, nil
 }
 
 // ParseHostKey parses a backend host key stored in a <service>-hostkey Secret.
@@ -135,16 +218,26 @@ func ParseHostKey(raw []byte) (ssh.PublicKey, error) {
 	if len(raw) > MaxPrivateKeyPEMBytes {
 		return nil, fmt.Errorf("parse host key: exceeds %d bytes", MaxPrivateKeyPEMBytes)
 	}
-	if bytes.Contains(raw, []byte("PRIVATE KEY")) {
+	if bytes.Contains(raw, []byte("-----BEGIN ")) && bytes.Contains(raw, []byte("PRIVATE KEY-----")) {
 		return PublicKeyOf(raw)
 	}
 	return ParsePublicKey(string(raw))
 }
 
+func marshalAuthorizedKeyLine(key ssh.PublicKey) string {
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
+}
+
 // AuthorizedKeyLine formats a public key as one authorized_keys line without
 // options and without the trailing newline.
 func AuthorizedKeyLine(key ssh.PublicKey) string {
-	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
+	if key == nil {
+		return ""
+	}
+	if m, ok := key.(cachedKeyMeta); ok {
+		return m.authorizedKeyLine()
+	}
+	return marshalAuthorizedKeyLine(key)
 }
 
 // FingerprintSHA256 returns the OpenSSH SHA-256 fingerprint ("SHA256:...") of
@@ -153,11 +246,26 @@ func FingerprintSHA256(pub ssh.PublicKey) string {
 	if pub == nil {
 		return ""
 	}
+	if m, ok := pub.(cachedKeyMeta); ok {
+		return m.fingerprintSHA256()
+	}
 	return ssh.FingerprintSHA256(pub)
 }
 
-// isAllowedPublicKeyType permits modern non-certificate OpenSSH key algorithms
-// and rejects legacy DSA or unknown/custom types.
+func encodeSingleKeyBase64(canonical string) string {
+	var stackBuf [1024]byte
+	rawLen := len(canonical) + 1
+	var buf []byte
+	if rawLen <= len(stackBuf) {
+		buf = stackBuf[:rawLen]
+	} else {
+		buf = make([]byte, rawLen)
+	}
+	copy(buf, canonical)
+	buf[len(canonical)] = '\n'
+	return base64.StdEncoding.EncodeToString(buf)
+}
+
 func isAllowedPublicKeyType(typ string) bool {
 	switch typ {
 	case ssh.KeyAlgoED25519,
@@ -233,21 +341,98 @@ func parseAndValidatePublicKey(line string) (ssh.PublicKey, error) {
 	return key, nil
 }
 
+func normalizeAuthorizedKeyCached(line string) (cachedPublicKey, error) {
+	if len(line) > MaxAuthorizedKeyLineBytes {
+		return cachedPublicKey{}, fmt.Errorf("key exceeds maximum length of %d bytes", MaxAuthorizedKeyLineBytes)
+	}
+	digest := sha256.Sum256([]byte(line))
+	if cached, ok := authorizedKeyCache.get(digest); ok {
+		return cached, nil
+	}
+	key, err := parseAndValidatePublicKey(line)
+	if err != nil {
+		return cachedPublicKey{}, err
+	}
+	wrapped, canonical := wrapPublicKey(key)
+	entry := cachedPublicKey{
+		pub:           wrapped,
+		canonicalLine: canonical,
+		singleKeyB64:  encodeSingleKeyBase64(canonical),
+	}
+	authorizedKeyCache.set(digest, entry)
+	if canonical != line {
+		authorizedKeyCache.set(sha256.Sum256([]byte(canonical)), entry)
+	}
+	return entry, nil
+}
+
 // NormalizeAuthorizedKey checks one public key of a route and returns it in
 // canonical form. Keys with options (from=, command=, ...) and certificates are
 // rejected: a route grants a plain login and nothing more. DSA keys, unsupported
 // key types, and RSA keys outside [MinRSABits, MaxRSABits] are rejected as well.
 func NormalizeAuthorizedKey(line string) (string, error) {
-	if cached, ok := normalizedKeyCache.get(line); ok {
-		return cached, nil
-	}
-	key, err := parseAndValidatePublicKey(line)
+	entry, err := normalizeAuthorizedKeyCached(line)
 	if err != nil {
 		return "", err
 	}
-	canonical := AuthorizedKeyLine(key)
-	normalizedKeyCache.set(line, canonical)
-	return canonical, nil
+	return entry.canonicalLine, nil
+}
+
+func parseAuthorizedKeysBlock(raw string, maxKeys int, preEncode bool) ([]string, string, error) {
+	if maxKeys <= 0 {
+		maxKeys = MaxAuthorizedKeysPerRule
+	}
+	var (
+		keys     []string
+		seen     map[string]struct{}
+		firstB64 string
+		rawBytes int
+	)
+	lineNum := 0
+	for line := range strings.SplitSeq(raw, "\n") {
+		lineNum++
+		trimmed := strings.Trim(strings.TrimSuffix(line, "\r"), " \t")
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		entry, err := normalizeAuthorizedKeyCached(trimmed)
+		if err != nil {
+			return nil, "", fmt.Errorf("line %d: %w", lineNum, err)
+		}
+		norm := entry.canonicalLine
+		if len(keys) == 0 {
+			keys = append(keys, norm)
+			firstB64 = entry.singleKeyB64
+			rawBytes = len(norm) + 1
+			continue
+		}
+		if len(keys) == 1 && keys[0] == norm {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, 4)
+			seen[keys[0]] = struct{}{}
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		if len(keys) >= maxKeys {
+			return nil, "", fmt.Errorf("authorized keys exceed maximum of %d keys", maxKeys)
+		}
+		seen[norm] = struct{}{}
+		keys = append(keys, norm)
+		rawBytes += len(norm) + 1
+	}
+	if len(keys) == 0 {
+		return nil, "", errors.New("authorized keys block contains no keys")
+	}
+	if !preEncode {
+		return keys, "", nil
+	}
+	if len(keys) == 1 {
+		return keys, firstB64, nil
+	}
+	return keys, encodeAuthorizedKeysRaw(keys, rawBytes), nil
 }
 
 // ParseAuthorizedKeysBlock parses a multi-line OpenSSH authorized_keys block
@@ -258,54 +443,33 @@ func NormalizeAuthorizedKey(line string) (string, error) {
 // first-seen order. An empty key set or more than maxKeys distinct keys returns
 // an error. When maxKeys <= 0, MaxAuthorizedKeysPerRule is used.
 func ParseAuthorizedKeysBlock(raw string, maxKeys int) ([]string, error) {
-	if maxKeys <= 0 {
-		maxKeys = MaxAuthorizedKeysPerRule
-	}
-	var (
-		keys []string
-		seen map[string]struct{}
-	)
-	lineNum := 0
-	for line := range strings.SplitSeq(raw, "\n") {
-		lineNum++
-		trimmed := strings.Trim(strings.TrimSuffix(line, "\r"), " \t")
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		norm, err := NormalizeAuthorizedKey(trimmed)
-		if err != nil {
-			return nil, fmt.Errorf("line %d: %w", lineNum, err)
-		}
-		if seen == nil {
-			seen = make(map[string]struct{}, 4)
-		}
-		if _, dup := seen[norm]; dup {
-			continue
-		}
-		if len(keys) >= maxKeys {
-			return nil, fmt.Errorf("authorized keys exceed maximum of %d keys", maxKeys)
-		}
-		seen[norm] = struct{}{}
-		keys = append(keys, norm)
-	}
-	if len(keys) == 0 {
-		return nil, errors.New("authorized keys block contains no keys")
-	}
-	return keys, nil
+	keys, _, err := parseAuthorizedKeysBlock(raw, maxKeys, false)
+	return keys, err
 }
 
-// KnownHostsLine returns the known_hosts entry that pins key for the sshd at
-// addr (host:port), in the form the SSH client checks it against.
-func KnownHostsLine(addr string, key ssh.PublicKey) string {
-	return knownhosts.Normalize(addr) + " " + AuthorizedKeyLine(key)
+// ParseAuthorizedKeySet parses and validates a multi-line authorized_keys block
+// into a pre-encoded AuthorizedKeySet for zero-overhead reuse across routes.
+func ParseAuthorizedKeySet(raw string, maxKeys int) (AuthorizedKeySet, error) {
+	keys, encoded, err := parseAuthorizedKeysBlock(raw, maxKeys, true)
+	if err != nil {
+		return AuthorizedKeySet{}, err
+	}
+	return AuthorizedKeySet{keys: keys, encoded: encoded}, nil
 }
 
-// KnownHostsData is KnownHostsLine base64-encoded, the form sshpiper's
-// known_hosts_data takes.
+// KnownHostsData returns the base64-encoded known_hosts line pinning key for
+// the backend at addr (host:port), the form sshpiper's known_hosts_data takes.
 func KnownHostsData(addr string, key ssh.PublicKey) string {
 	host := knownhosts.Normalize(addr)
 	pub := AuthorizedKeyLine(key)
-	raw := make([]byte, 0, len(host)+1+len(pub)+1)
+	rawLen := len(host) + 1 + len(pub) + 1
+	var stackRaw [256]byte
+	var raw []byte
+	if rawLen <= len(stackRaw) {
+		raw = stackRaw[:0]
+	} else {
+		raw = make([]byte, 0, rawLen)
+	}
 	raw = append(raw, host...)
 	raw = append(raw, ' ')
 	raw = append(raw, pub...)
@@ -335,16 +499,24 @@ func ParseCIDRList(raw []string) ([]string, error) {
 		return nil, nil
 	}
 	out := make([]string, 0, len(raw))
-	seen := make(map[string]struct{}, len(raw))
+	var seen map[string]struct{}
+	if len(raw) > 4 {
+		seen = make(map[string]struct{}, len(raw))
+	}
 	for _, entry := range raw {
 		canonical, err := canonicalizeCIDR(entry, strings.TrimSpace(entry))
 		if err != nil {
 			return nil, err
 		}
-		if _, dup := seen[canonical]; !dup {
+		if seen != nil {
+			if _, dup := seen[canonical]; dup {
+				continue
+			}
 			seen[canonical] = struct{}{}
-			out = append(out, canonical)
+		} else if slices.Contains(out, canonical) {
+			continue
 		}
+		out = append(out, canonical)
 	}
 	return out, nil
 }
@@ -357,7 +529,10 @@ func ParseIPOrCIDRList(raw []string) ([]string, error) {
 		return nil, nil
 	}
 	out := make([]string, 0, len(raw))
-	seen := make(map[string]struct{}, len(raw))
+	var seen map[string]struct{}
+	if len(raw) > 4 {
+		seen = make(map[string]struct{}, len(raw))
+	}
 	for _, entry := range raw {
 		trimmed := strings.TrimSpace(entry)
 		var canonical string
@@ -377,70 +552,15 @@ func ParseIPOrCIDRList(raw []string) ([]string, error) {
 			}
 			canonical = addr.Unmap().String()
 		}
-		if _, dup := seen[canonical]; !dup {
+		if seen != nil {
+			if _, dup := seen[canonical]; dup {
+				continue
+			}
 			seen[canonical] = struct{}{}
-			out = append(out, canonical)
+		} else if slices.Contains(out, canonical) {
+			continue
 		}
+		out = append(out, canonical)
 	}
 	return out, nil
-}
-
-// FormatAuthorizedKeysFromOption builds an OpenSSH `from="..."` option prefix
-// from validated allow and deny CIDR lists, returning "" when neither is set.
-// Denied CIDRs appear negated ahead of allowed CIDRs so denies always win, and
-// a deny-only policy appends ",*" as required by OpenSSH pattern-list matching.
-func FormatAuthorizedKeysFromOption(allowed, denied []string) (string, error) {
-	cleanAllowed, err := ParseCIDRList(allowed)
-	if err != nil {
-		return "", err
-	}
-	cleanDenied, err := ParseCIDRList(denied)
-	if err != nil {
-		return "", err
-	}
-	if len(cleanAllowed) == 0 && len(cleanDenied) == 0 {
-		return "", nil
-	}
-	var b strings.Builder
-	b.Grow(16 + (len(cleanDenied)+len(cleanAllowed))*20)
-	b.WriteString(`from="`)
-	first := true
-	for _, c := range cleanDenied {
-		if !first {
-			b.WriteByte(',')
-		}
-		b.WriteByte('!')
-		b.WriteString(c)
-		first = false
-	}
-	for _, c := range cleanAllowed {
-		if !first {
-			b.WriteByte(',')
-		}
-		b.WriteString(c)
-		first = false
-	}
-	if len(cleanAllowed) == 0 {
-		b.WriteString(",*")
-	}
-	b.WriteByte('"')
-	return b.String(), nil
-}
-
-// FormatAuthorizedKeyWithCIDRs validates a user's plain authorized key (still
-// rejecting any user-supplied key options) and prepends any platform-generated
-// `from="..."` source CIDR option.
-func FormatAuthorizedKeyWithCIDRs(line string, allowed, denied []string) (string, error) {
-	canonical, err := NormalizeAuthorizedKey(line)
-	if err != nil {
-		return "", err
-	}
-	fromOpt, err := FormatAuthorizedKeysFromOption(allowed, denied)
-	if err != nil {
-		return "", err
-	}
-	if fromOpt == "" {
-		return canonical, nil
-	}
-	return fromOpt + " " + canonical, nil
 }
