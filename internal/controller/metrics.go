@@ -44,7 +44,7 @@ var (
 	sshgwGatewayPipes = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "sshgw_gateway_pipes",
-			Help: "Number of active sshpiper pipes rendered for an SSHGateway.",
+			Help: "Number of active proxy routes rendered for an SSHGateway.",
 		},
 		[]string{metricLabelGateway},
 	)
@@ -60,7 +60,7 @@ var (
 	sshgwGatewayConfigBytes = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "sshgw_gateway_config_bytes",
-			Help: "Total rendered byte size of the sshpiper configuration across all shards for an SSHGateway.",
+			Help: "Total rendered byte size of the gateway route configuration across all shards for an SSHGateway.",
 		},
 		[]string{metricLabelGateway},
 	)
@@ -68,7 +68,7 @@ var (
 	sshgwGatewayConfigShards = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "sshgw_gateway_config_shards",
-			Help: "Number of ConfigMap shards storing the sshpiper configuration for an SSHGateway.",
+			Help: "Number of ConfigMap shards storing the gateway route configuration for an SSHGateway.",
 		},
 		[]string{metricLabelGateway},
 	)

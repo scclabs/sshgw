@@ -1,9 +1,6 @@
 package sshgateway
 
 import (
-	"bytes"
-	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -13,18 +10,9 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/crypto/ssh/knownhosts"
 )
 
-// ConfigKey is the key of the primary sshpiper configuration in the ConfigMap
-// of a gateway (shard 0).
-const ConfigKey = "sshpiperd.yaml"
-
-// ConfigVersion is the version of the configuration format of sshpiper's yaml
-// plugin.
-const ConfigVersion = "1.0"
-
-// Sharding and per-pipe limits for splitting large sshpiper YAML configurations
+// Sharding and per-rule limits for splitting large gateway routing tables
 // across multiple ConfigMaps while staying comfortably under the 1 MiB etcd
 // limit and preventing single-tenant DoS.
 const (
@@ -32,20 +20,20 @@ const (
 	DefaultMaxShardBytes = 768 * 1024
 	// MaxConfigShards caps the total number of ConfigMap shards per gateway.
 	MaxConfigShards = 32
-	// MaxPipeBytes caps the serialized YAML size of any single rule/pipe (64 KiB)
+	// MaxRuleBytes caps the serialized route entry size of any single rule (64 KiB)
 	// so an abusive route is rejected individually instead of freezing a gateway.
-	MaxPipeBytes = 64 * 1024
-	// MaxTotalConfigBytes caps total planned gateway YAML bytes across all shards.
+	MaxRuleBytes = 64 * 1024
+	// MaxTotalConfigBytes caps total planned gateway config bytes across all shards.
 	MaxTotalConfigBytes = MaxConfigShards * DefaultMaxShardBytes
 	// DefaultRateLimitMaxTrackedIPs bounds the in-memory per-IP rate-limit table
-	// in router.lua when MaxTrackedIPs is unset.
+	// when MaxTrackedIPs is unset.
 	DefaultRateLimitMaxTrackedIPs = 8192
 )
 
-// ErrConfigTooLarge is returned by Config.MarshalSharded when the serialized
-// sshpiper configuration cannot fit within MaxConfigShards shards or a single
-// pipe exceeds the shard byte limit.
-var ErrConfigTooLarge = errors.New("sshpiper config exceeds maximum shard limit")
+// ErrConfigTooLarge is returned by MarshalSharded when the serialized routing
+// table cannot fit within MaxConfigShards shards or a single rule exceeds the
+// shard byte limit.
+var ErrConfigTooLarge = errors.New("gateway route config exceeds maximum shard limit")
 
 // Reasons of a route that cannot be served. They are the reasons of the
 // Accepted and ResolvedRefs conditions of the route.
@@ -63,15 +51,7 @@ const (
 	ReasonConfigTooLarge               = "ConfigTooLarge"
 )
 
-const (
-	yamlPipesHeader          = "pipes:\n"
-	yamlVersionPrefix        = "version: "
-	anchorMinBytes           = 128
-	maxAnchorAliases         = 8
-	defaultPrivateKeyPathLen = 40
-	hexDigits                = "0123456789abcdef"
-	msgAuthorizedKeyRequired = "at least one authorized key is required"
-)
+const msgAuthorizedKeyRequired = "at least one authorized key is required"
 
 // Route is an SSHRoute as the gateway plans it. Backends are resolved by the
 // caller, so this package never reads the cluster.
@@ -84,7 +64,7 @@ type Route struct {
 	Expired   bool
 	ExpiredAt time.Time
 	// ReserveOnly reserves the route's syntactically valid usernames against
-	// newer routes without emitting active pipes.
+	// newer routes without emitting active route entries.
 	ReserveOnly bool
 	Rules       []Rule
 }
@@ -102,7 +82,7 @@ type AccessPolicy struct {
 }
 
 // RateLimit configures bounded-memory per-IP connection rate limiting enforced
-// by router.lua in sshpiper_on_new_connection.
+// by the native sshgw proxy engine at connection accept time.
 type RateLimit struct {
 	MaxConnections int
 	WindowSeconds  int
@@ -117,7 +97,7 @@ type Rule struct {
 	AuthorizedKeys []string
 	// AuthorizedKeySets holds pre-validated key sets parsed via
 	// ParseAuthorizedKeySet (for authorizedKeysFrom sources) to avoid redundant
-	// key parsing and base64 encoding across routes.
+	// key parsing across routes.
 	AuthorizedKeySets []AuthorizedKeySet
 	AllowedCIDRs      []string
 	DeniedCIDRs       []string
@@ -137,6 +117,12 @@ type Rule struct {
 	BackendUser string
 	// HostKey is the host key of that sshd; nil when the backend has none.
 	HostKey ssh.PublicKey
+	// HostKeyError holds an optional diagnostic detail when host key parsing
+	// failed (inline hostKey or <service>-hostkey Secret).
+	HostKeyError string
+	// HostKeyInlineInvalid indicates an invalid inline spec.rules[].backendRefs[].hostKey
+	// (treated as non-reservable spec error rather than a transient missing Secret).
+	HostKeyInlineInvalid bool
 	// AuthKeysSourceError is non-empty when an authorizedKeysFrom ConfigMap,
 	// Secret, or data key is missing.
 	AuthKeysSourceError string
@@ -151,61 +137,24 @@ type Problem struct {
 	Message string
 }
 
-// Config is the configuration of sshpiper's yaml plugin: the routing table of a
-// gateway. The plugin reads it on every connection.
-type Config struct {
-	Version string       `json:"version"`
-	Pipes   []ConfigPipe `json:"pipes"`
-}
-
-// ConfigShard is one YAML configuration shard for sshpiper's yaml plugin.
+// ConfigShard is one serialized route-table shard ("routes-00.dat".."routes-31.dat").
 type ConfigShard struct {
 	Index    int
 	FileName string
 	Data     []byte
 }
 
-// ConfigPipe admits the logins of its From entries and forwards them to To.
-type ConfigPipe struct {
-	From []ConfigFrom `json:"from"`
-	To   ConfigTo     `json:"to"`
-}
-
-// ConfigFrom admits one client username with the keys that may log in as it.
-type ConfigFrom struct {
-	Username string `json:"username"`
-	// AuthorizedKeysData is the base64 of the authorized_keys the username accepts.
-	AuthorizedKeysData string `json:"authorized_keys_data"`
-}
-
-// ConfigTo is the backend a login is forwarded to.
-type ConfigTo struct {
-	Host     string `json:"host"`
-	Username string `json:"username"`
-	// KnownHostsData is the base64 of the known_hosts line that pins the host key of the backend.
-	KnownHostsData string `json:"known_hosts_data"`
-	// PrivateKey is the file of the key the gateway logs in to the backend with.
-	PrivateKey string `json:"private_key"`
-}
-
-// Plan is the desired state of one gateway: its YAML Config (retained for Go
-// callers), its compact LuaRoutes for the primary Lua router plugin, optional
-// gateway-level CIDRs, the problems of the routes left out of it (keyed by
-// "namespace/name"), and the count of accepted routes.
+// Plan is the desired routing state of one gateway: its accepted RouteEntries,
+// optional gateway-level CIDR/rate-limit settings, problems of rejected routes
+// (keyed by "namespace/name"), and accepted route count.
 type Plan struct {
-	Config         Config
-	Problems       map[string]Problem
-	AcceptedRoutes int
-	// LuaRoutes holds accepted route rules in deterministic route order for
-	// compact hash-sharded serialization to /sshpiperd/plugins/lua.
-	LuaRoutes []LuaRouteEntry
-	// GatewayAllowedCIDRs and GatewayDeniedCIDRs hold optional gateway-level
-	// source CIDR policies serialized into shard 0 ("routes-00.dat").
+	Routes              []RouteEntry
+	Problems            map[string]Problem
+	ClaimedUsernames    map[string]bool
+	AcceptedRoutes      int
 	GatewayAllowedCIDRs []string
 	GatewayDeniedCIDRs  []string
-	// GatewayRateLimit holds optional gateway-level per-IP connection rate
-	// limiting serialized into shard 0 ("routes-00.dat").
-	GatewayRateLimit *RateLimit
+	GatewayRateLimit    *RateLimit
 }
 
 // IsValidUsername reports whether name satisfies the POSIX SSH username
@@ -259,98 +208,31 @@ func isValidBackendAddr(addr string) bool {
 
 type preparedRule struct {
 	rule           Rule
-	authorized     string
-	wireKeysHex    []string
+	wireKeysB64    []string
+	keysetSig      string
+	hostKeyLine    string
 	allowedCIDRs   []string
 	deniedCIDRs    []string
 	accessPolicies []AccessPolicy
 	estBytes       int
 }
 
-type wireHexCache struct {
-	byCanonical map[string]string
-	singleSlice map[string][]string
-	byKeySetEnc map[string][]string
-}
-
-func newWireHexCache() *wireHexCache {
-	return &wireHexCache{
-		byCanonical: make(map[string]string, 64),
-		singleSlice: make(map[string][]string, 64),
-		byKeySetEnc: make(map[string][]string, 16),
-	}
-}
-
-func (w *wireHexCache) hexOf(canonical string, pub ssh.PublicKey) string {
-	if h, ok := w.byCanonical[canonical]; ok {
-		return h
-	}
-	var h string
-	if pub != nil {
-		h = hex.EncodeToString(pub.Marshal())
-	} else {
-		_, b64, ok := strings.Cut(canonical, " ")
-		if ok {
-			if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
-				h = hex.EncodeToString(raw)
-			}
-		}
-	}
-	w.byCanonical[canonical] = h
-	return h
-}
-
-func (w *wireHexCache) single(canonical string, pub ssh.PublicKey) []string {
-	if s, ok := w.singleSlice[canonical]; ok {
-		return s
-	}
-	s := []string{w.hexOf(canonical, pub)}
-	w.singleSlice[canonical] = s
-	return s
-}
-
-func (w *wireHexCache) keySet(ks AuthorizedKeySet) []string {
-	if ks.encoded != "" {
-		if s, ok := w.byKeySetEnc[ks.encoded]; ok {
-			return s
-		}
-	}
-	out := make([]string, len(ks.keys))
-	for i, norm := range ks.keys {
-		out[i] = w.hexOf(norm, nil)
-	}
-	if ks.encoded != "" {
-		w.byKeySetEnc[ks.encoded] = out
-	}
-	return out
-}
-
-func knownHostsLine(addr string, key ssh.PublicKey) string {
-	return knownhosts.Normalize(addr) + " " + AuthorizedKeyLine(key)
-}
-
-func prepareRoute(
-	route Route,
-	claimed map[string]bool,
-	encode bool,
-	privateKeyLen int,
-	wcache *wireHexCache,
-) ([]preparedRule, Problem, bool) {
+func prepareRoute(route Route, claimed map[string]bool) ([]preparedRule, Problem, bool, bool) {
 	if route.Disabled {
-		return nil, Problem{Reason: ReasonDisabled, Message: "the route is disabled"}, true
+		return nil, Problem{Reason: ReasonDisabled, Message: "the route is disabled"}, true, true
 	}
 	if route.Expired {
 		msg := "the route has expired"
 		if !route.ExpiredAt.IsZero() {
 			msg = fmt.Sprintf("the route expired at %s", route.ExpiredAt.UTC().Format(time.RFC3339))
 		}
-		return nil, Problem{Reason: ReasonExpired, Message: msg}, true
+		return nil, Problem{Reason: ReasonExpired, Message: msg}, true, false
 	}
 	if route.ReserveOnly {
-		return nil, Problem{Reason: ReasonDisabled, Message: "the route is reserved"}, true
+		return nil, Problem{Reason: ReasonDisabled, Message: "the route is reserved"}, true, true
 	}
 	if len(route.Rules) == 0 {
-		return nil, Problem{Reason: ReasonInvalid, Message: "the route has no rules"}, true
+		return nil, Problem{Reason: ReasonInvalid, Message: "the route has no rules"}, true, false
 	}
 
 	var seen map[string]bool
@@ -358,145 +240,212 @@ func prepareRoute(
 		seen = make(map[string]bool, len(route.Rules))
 	}
 	prepared := make([]preparedRule, 0, len(route.Rules))
+	var firstProb Problem
+	hasBad := false
+	reservable := true
+	activeCount := 0
+
 	for i := range route.Rules {
 		if route.Rules[i].Disabled {
 			continue
 		}
-		pr, p, bad := prepareRule(route.Rules[i], claimed, seen, encode, privateKeyLen, wcache)
+		activeCount++
+		pr, p, bad, canReserve := prepareRule(route.Rules[i], claimed, seen)
 		if bad {
-			return nil, p, true
+			if !hasBad {
+				firstProb = p
+				hasBad = true
+			}
+			if !canReserve {
+				reservable = false
+			}
+			continue
 		}
-		prepared = append(prepared, pr)
+		if !hasBad {
+			prepared = append(prepared, pr)
+		}
 	}
-	if len(prepared) == 0 {
-		return nil, Problem{Reason: ReasonDisabled, Message: "all rules in the route are disabled"}, true
+	if activeCount == 0 {
+		return nil, Problem{Reason: ReasonDisabled, Message: "all rules in the route are disabled"}, true, true
 	}
-	return prepared, Problem{}, false
+	if hasBad {
+		return nil, firstProb, true, reservable
+	}
+	return prepared, Problem{}, false, false
 }
 
-func checkRuleRefs(rule Rule) (Problem, bool) {
+func checkRuleRefs(rule Rule) (Problem, bool, bool) {
 	if rule.RefNotPermitted {
 		msg := "cross-namespace backend reference is not permitted by any SSHReferenceGrant"
 		if rule.BackendRef != "" {
 			msg = fmt.Sprintf("backend reference %q is not permitted by any SSHReferenceGrant", rule.BackendRef)
 		}
-		return Problem{Reason: ReasonRefNotPermitted, Message: msg}, true
+		return Problem{Reason: ReasonRefNotPermitted, Message: msg}, true, false
 	}
 	if rule.Backend == "" {
 		msg := "the backend Service does not exist"
 		if rule.BackendRef != "" {
 			msg = fmt.Sprintf("the backend Service %q does not exist", rule.BackendRef)
 		}
-		return Problem{Reason: ReasonBackendNotFound, Message: msg}, true
+		return Problem{Reason: ReasonBackendNotFound, Message: msg}, true, true
 	}
 	if !isValidBackendAddr(rule.Backend) {
-		return Problem{Reason: ReasonInvalid, Message: "backend address is invalid"}, true
+		return Problem{Reason: ReasonInvalid, Message: "backend address is invalid"}, true, false
 	}
 	if !IsValidUsername(rule.BackendUser) {
 		return Problem{
 			Reason:  ReasonInvalid,
 			Message: fmt.Sprintf("backend username %q is invalid", rule.BackendUser),
-		}, true
+		}, true, false
 	}
 	if rule.HostKey == nil {
-		return Problem{Reason: ReasonHostKeyNotFound, Message: "the backend has no SSH host key"}, true
+		msg := "the backend has no SSH host key"
+		if rule.HostKeyError != "" {
+			msg = rule.HostKeyError
+		}
+		return Problem{Reason: ReasonHostKeyNotFound, Message: msg}, true, !rule.HostKeyInlineInvalid
 	}
 	if rule.AuthKeysSourceError != "" {
-		return Problem{Reason: ReasonAuthorizedKeysSourceNotFound, Message: rule.AuthKeysSourceError}, true
+		return Problem{Reason: ReasonAuthorizedKeysSourceNotFound, Message: rule.AuthKeysSourceError}, true, true
 	}
 	if rule.AuthKeysParseError != "" {
-		return Problem{Reason: ReasonInvalidAuthorizedKeys, Message: rule.AuthKeysParseError}, true
+		return Problem{Reason: ReasonInvalidAuthorizedKeys, Message: rule.AuthKeysParseError}, true, false
 	}
-	return Problem{}, false
+	return Problem{}, false, false
 }
 
-func prepareRule(
-	rule Rule,
-	claimed, seen map[string]bool,
-	encode bool,
-	privateKeyLen int,
-	wcache *wireHexCache,
-) (preparedRule, Problem, bool) {
-	if p, bad := checkRuleRefs(rule); bad {
-		return preparedRule{}, p, true
-	}
-	authEncoded, wireHex, authB64Len, p, bad := prepareRuleAuthorizedKeys(
-		rule.AuthorizedKeys, rule.AuthorizedKeySets, encode, wcache,
+func prepareRule(rule Rule, claimed, seen map[string]bool) (preparedRule, Problem, bool, bool) {
+	refProb, refBad, refReservable := checkRuleRefs(rule)
+	wireB64, keysetSig, wireBytes, keyProb, keyBad := prepareRuleAuthorizedKeys(
+		rule.AuthorizedKeys, rule.AuthorizedKeySets,
 	)
-	if bad {
-		return preparedRule{}, p, true
+	if refBad {
+		// Even when a reference is transiently missing, never reserve usernames if
+		// the rule also has non-reservable local validation errors.
+		canReserve := refReservable &&
+			rule.AuthKeysParseError == "" &&
+			(!keyBad || rule.AuthKeysSourceError != "") &&
+			ruleLocalFieldsValid(rule, claimed, seen)
+		return preparedRule{}, refProb, true, canReserve
+	}
+	if keyBad {
+		return preparedRule{}, keyProb, true, false
 	}
 	if len(rule.Usernames) == 0 {
 		return preparedRule{}, Problem{
 			Reason:  ReasonInvalid,
 			Message: "rule must match at least one username",
-		}, true
+		}, true, false
 	}
 	cleanAllowed, err := ParseCIDRList(rule.AllowedCIDRs)
 	if err != nil {
 		return preparedRule{}, Problem{
 			Reason:  ReasonInvalidCIDR,
 			Message: fmt.Sprintf("source CIDR ACL: %v", err),
-		}, true
+		}, true, false
 	}
 	cleanDenied, err := ParseCIDRList(rule.DeniedCIDRs)
 	if err != nil {
 		return preparedRule{}, Problem{
 			Reason:  ReasonInvalidCIDR,
 			Message: fmt.Sprintf("source CIDR ACL: %v", err),
-		}, true
+		}, true, false
 	}
 	cleanPolicies, err := prepareAccessPolicies(rule.AccessPolicies)
 	if err != nil {
 		return preparedRule{}, Problem{
 			Reason:  ReasonInvalidCIDR,
 			Message: fmt.Sprintf("access policy CIDR ACL: %v", err),
-		}, true
+		}, true, false
 	}
 	for _, u := range rule.Usernames {
 		if !IsValidUsername(u) {
 			return preparedRule{}, Problem{
 				Reason:  ReasonInvalid,
 				Message: fmt.Sprintf("username %q is invalid", u),
-			}, true
+			}, true, false
 		}
 		if seen != nil && seen[u] {
 			return preparedRule{}, Problem{
 				Reason:  ReasonUsernameConflict,
 				Message: fmt.Sprintf("duplicate username %q in route", u),
-			}, true
+			}, true, false
 		}
 		if claimed != nil && claimed[u] {
 			return preparedRule{}, Problem{
 				Reason:  ReasonUsernameConflict,
 				Message: fmt.Sprintf("username %q is used by another route", u),
-			}, true
+			}, true, false
 		}
 		if seen != nil {
 			seen[u] = true
 		}
 	}
 
-	khLineLen := len(rule.Backend) + 2 + 1 + len(AuthorizedKeyLine(rule.HostKey)) + 1
-	khB64Len := base64.StdEncoding.EncodedLen(khLineLen)
-	estBytes := estimateRulePipeBytes(
-		rule.Usernames, authB64Len, rule.Backend, rule.BackendUser, khB64Len, privateKeyLen,
+	hkLine := AuthorizedKeyLine(rule.HostKey)
+	estBytes := estimateSingleRuleBytes(
+		rule.Usernames, rule.Backend, rule.BackendUser, wireBytes, len(hkLine), cleanAllowed, cleanDenied, cleanPolicies,
 	)
-	if estBytes > MaxPipeBytes {
+	if estBytes > MaxRuleBytes {
 		return preparedRule{}, Problem{
 			Reason:  ReasonConfigTooLarge,
-			Message: fmt.Sprintf("rule pipe size (%d bytes) exceeds maximum of %d bytes", estBytes, MaxPipeBytes),
-		}, true
+			Message: fmt.Sprintf("rule entry size (%d bytes) exceeds maximum of %d bytes", estBytes, MaxRuleBytes),
+		}, true, false
 	}
 	return preparedRule{
 		rule:           rule,
-		authorized:     authEncoded,
-		wireKeysHex:    wireHex,
+		wireKeysB64:    wireB64,
+		keysetSig:      keysetSig,
+		hostKeyLine:    hkLine,
 		allowedCIDRs:   cleanAllowed,
 		deniedCIDRs:    cleanDenied,
 		accessPolicies: cleanPolicies,
 		estBytes:       estBytes,
-	}, Problem{}, false
+	}, Problem{}, false, false
+}
+
+func ruleLocalFieldsValid(rule Rule, claimed, seen map[string]bool) bool {
+	if len(rule.Usernames) == 0 || !IsValidUsername(rule.BackendUser) {
+		return false
+	}
+	if _, err := ParseCIDRList(rule.AllowedCIDRs); err != nil {
+		return false
+	}
+	if _, err := ParseCIDRList(rule.DeniedCIDRs); err != nil {
+		return false
+	}
+	for _, u := range rule.Usernames {
+		if !IsValidUsername(u) || (seen != nil && seen[u]) || (claimed != nil && claimed[u]) {
+			return false
+		}
+		if seen != nil {
+			seen[u] = true
+		}
+	}
+	return true
+}
+
+func estimateSingleRuleBytes(
+	usernames []string,
+	backend, backendUser string,
+	wireBytes, hostKeyLen int,
+	allowCIDRs, denyCIDRs []string,
+	policies []AccessPolicy,
+) int {
+	n := 48 + len(backend) + len(backendUser) + wireBytes + hostKeyLen
+	for _, u := range usernames {
+		n += len(u) + 1
+	}
+	for _, c := range allowCIDRs {
+		n += len(c) + 1
+	}
+	for _, c := range denyCIDRs {
+		n += len(c) + 1
+	}
+	for i := range policies {
+		n += 16 + len(accessPolicyKey(policies[i]))
+	}
+	return n
 }
 
 func prepareAccessPolicies(in []AccessPolicy) ([]AccessPolicy, error) {
@@ -531,122 +480,96 @@ func prepareAccessPolicies(in []AccessPolicy) ([]AccessPolicy, error) {
 func prepareRuleAuthorizedKeys(
 	rawKeys []string,
 	keySets []AuthorizedKeySet,
-	encode bool,
-	wcache *wireHexCache,
-) (string, []string, int, Problem, bool) {
+) ([]string, string, int, Problem, bool) {
 	if len(rawKeys) == 0 && len(keySets) == 0 {
-		return "", nil, 0, Problem{
+		return nil, "", 0, Problem{
 			Reason:  ReasonInvalidAuthorizedKeys,
 			Message: msgAuthorizedKeyRequired,
 		}, true
 	}
-	// Fast path: single inline key (0 slice/map/base64 allocs on cache hit).
+	// Fast path: single inline key.
 	if len(rawKeys) == 1 && len(keySets) == 0 {
 		ck, err := normalizeAuthorizedKeyCached(rawKeys[0])
 		if err != nil {
-			return "", nil, 0, Problem{
+			return nil, "", 0, Problem{
 				Reason:  ReasonInvalidAuthorizedKeys,
 				Message: fmt.Sprintf("authorized key: %v", err),
 			}, true
 		}
-		if encode {
-			var wh []string
-			if wcache != nil {
-				wh = wcache.single(ck.canonicalLine, ck.pub)
-			}
-			return ck.singleKeyB64, wh, len(ck.singleKeyB64), Problem{}, false
-		}
-		return "", nil, len(ck.singleKeyB64), Problem{}, false
+		return []string{ck.wireKeyB64}, ck.wireKeyB64, len(ck.wireKeyB64), Problem{}, false
 	}
-	// Fast path: single pre-validated AuthorizedKeySet (0 parsing, 0 base64).
+	// Fast path: single pre-validated AuthorizedKeySet.
 	if len(rawKeys) == 0 && len(keySets) == 1 {
 		ks := keySets[0]
-		if len(ks.keys) == 0 {
-			return "", nil, 0, Problem{
+		if len(ks.wireKeysB64) == 0 {
+			return nil, "", 0, Problem{
 				Reason:  ReasonInvalidAuthorizedKeys,
 				Message: msgAuthorizedKeyRequired,
 			}, true
 		}
-		if len(ks.keys) > MaxAuthorizedKeysPerRule {
-			return "", nil, 0, tooManyKeysProblem(), true
+		if len(ks.wireKeysB64) > MaxAuthorizedKeysPerRule {
+			return nil, "", 0, tooManyKeysProblem(), true
 		}
-		if encode {
-			var wh []string
-			if wcache != nil {
-				wh = wcache.keySet(ks)
-			}
-			return ks.encoded, wh, len(ks.encoded), Problem{}, false
-		}
-		return "", nil, len(ks.encoded), Problem{}, false
+		return ks.wireKeysB64, ks.keysetSig, ks.wireBytes, Problem{}, false
 	}
-	return mergeAndEncodeRuleKeys(rawKeys, keySets, encode, wcache)
+	return mergeRuleKeys(rawKeys, keySets)
 }
 
-func mergeAndEncodeRuleKeys(
+func mergeRuleKeys(
 	rawKeys []string,
 	keySets []AuthorizedKeySet,
-	encode bool,
-	wcache *wireHexCache,
-) (string, []string, int, Problem, bool) {
+) ([]string, string, int, Problem, bool) {
 	totalIn := len(rawKeys)
 	for i := range keySets {
-		totalIn += len(keySets[i].keys)
+		totalIn += len(keySets[i].wireKeysB64)
 	}
 	capHint := min(totalIn, MaxAuthorizedKeysPerRule)
-	normKeys := make([]string, 0, capHint)
-	var wireHex []string
-	if encode && wcache != nil {
-		wireHex = make([]string, 0, capHint)
-	}
+	wireB64 := make([]string, 0, capHint)
 	seenKeys := make(map[string]struct{}, capHint)
-	rawBytes := 0
+	wireBytes := 0
 
-	addCanonical := func(norm string, pub ssh.PublicKey) (Problem, bool) {
-		if _, dup := seenKeys[norm]; dup {
+	addWire := func(b64 string) (Problem, bool) {
+		if _, dup := seenKeys[b64]; dup {
 			return Problem{}, false
 		}
-		if len(normKeys) >= MaxAuthorizedKeysPerRule {
+		if len(wireB64) >= MaxAuthorizedKeysPerRule {
 			return tooManyKeysProblem(), true
 		}
-		seenKeys[norm] = struct{}{}
-		normKeys = append(normKeys, norm)
-		if wireHex != nil {
-			wireHex = append(wireHex, wcache.hexOf(norm, pub))
+		seenKeys[b64] = struct{}{}
+		wireB64 = append(wireB64, b64)
+		if wireBytes > 0 {
+			wireBytes++
 		}
-		rawBytes += len(norm) + 1
+		wireBytes += len(b64)
 		return Problem{}, false
 	}
 
 	for _, k := range rawKeys {
 		ck, err := normalizeAuthorizedKeyCached(k)
 		if err != nil {
-			return "", nil, 0, Problem{
+			return nil, "", 0, Problem{
 				Reason:  ReasonInvalidAuthorizedKeys,
 				Message: fmt.Sprintf("authorized key: %v", err),
 			}, true
 		}
-		if p, bad := addCanonical(ck.canonicalLine, ck.pub); bad {
-			return "", nil, 0, p, true
+		if p, bad := addWire(ck.wireKeyB64); bad {
+			return nil, "", 0, p, true
 		}
 	}
 	for i := range keySets {
-		for _, norm := range keySets[i].keys {
-			if p, bad := addCanonical(norm, nil); bad {
-				return "", nil, 0, p, true
+		for _, b64 := range keySets[i].wireKeysB64 {
+			if p, bad := addWire(b64); bad {
+				return nil, "", 0, p, true
 			}
 		}
 	}
-	if len(normKeys) == 0 {
-		return "", nil, 0, Problem{
+	if len(wireB64) == 0 {
+		return nil, "", 0, Problem{
 			Reason:  ReasonInvalidAuthorizedKeys,
 			Message: msgAuthorizedKeyRequired,
 		}, true
 	}
-	b64Len := base64.StdEncoding.EncodedLen(rawBytes)
-	if !encode {
-		return "", nil, b64Len, Problem{}, false
-	}
-	return encodeAuthorizedKeysRaw(normKeys, rawBytes), wireHex, b64Len, Problem{}, false
+	return wireB64, strings.Join(wireB64, ","), wireBytes, Problem{}, false
 }
 
 func tooManyKeysProblem() Problem {
@@ -659,56 +582,12 @@ func tooManyKeysProblem() Problem {
 	}
 }
 
-func encodeAuthorizedKeysRaw(normKeys []string, rawBytes int) string {
-	buf := make([]byte, 0, rawBytes)
-	for _, k := range normKeys {
-		buf = append(buf, k...)
-		buf = append(buf, '\n')
-	}
-	return base64.StdEncoding.EncodeToString(buf)
-}
-
-func estimateRulePipeBytes(
-	usernames []string,
-	authB64Len int,
-	host, backendUser string,
-	khB64Len, privateKeyLen int,
-) int {
-	n := len(usernames)
-	userBytes := n * 18
-	for _, u := range usernames {
-		userBytes += len(u)
-	}
-	var authBytes int
-	if authB64Len >= anchorMinBytes && n >= 2 {
-		fullCopies := (n + maxAnchorAliases) / (maxAnchorAliases + 1)
-		aliasCopies := n - fullCopies
-		authBytes = fullCopies*(34+authB64Len) + aliasCopies*31
-	} else {
-		authBytes = n * (28 + authB64Len)
-	}
-	return 87 + len(host) + khB64Len + privateKeyLen + len(backendUser) + userBytes + authBytes
-}
-
 // ValidateRoute checks a single route's local validity (disabled/expired state,
 // reference grants, backends, host keys, authorized keys, CIDRs, usernames,
-// intra-route username uniqueness, and per-pipe size budget) without base64
-// encoding authorized keys.
+// intra-route username uniqueness, and per-rule size budget).
 func ValidateRoute(route Route) (Problem, bool) {
-	_, p, bad := prepareRoute(route, nil, false, defaultPrivateKeyPathLen, nil)
+	_, p, bad, _ := prepareRoute(route, nil)
 	return p, bad
-}
-
-func shouldReserveOnReason(reason string) bool {
-	switch reason {
-	case ReasonDisabled,
-		ReasonBackendNotFound,
-		ReasonHostKeyNotFound,
-		ReasonAuthorizedKeysSourceNotFound:
-		return true
-	default:
-		return false
-	}
 }
 
 func reserveRouteUsernames(route Route, claimed map[string]bool) {
@@ -734,15 +613,14 @@ func reserveDisabledRuleUsernames(route Route, claimed map[string]bool) {
 	}
 }
 
-// Build plans the configuration of a gateway from its routes. privateKey is the
-// file the gateway logs in to backends with. A route is served only if all its
-// active rules are valid: any problem rejects the whole route. Older disabled
-// or transiently unresolved routes still reserve their syntactically valid
-// usernames against hijacking by newer routes; expired routes release them.
-func Build(privateKey string, routes []Route) Plan {
+// Build plans the routing table of a gateway from its routes. A route is served
+// only if all its active rules are valid: any problem rejects the whole route.
+// Older disabled or transiently unresolved routes (with no unauthorized or
+// invalid rules) still reserve their syntactically valid usernames against
+// hijacking by newer routes; expired routes release them.
+func Build(routes []Route) Plan {
 	if len(routes) == 0 {
 		return Plan{
-			Config:   Config{Version: ConfigVersion, Pipes: []ConfigPipe{}},
 			Problems: map[string]Problem{},
 		}
 	}
@@ -758,23 +636,21 @@ func Build(privateKey string, routes []Route) Plan {
 	})
 
 	plan := Plan{
-		Config:    Config{Version: ConfigVersion, Pipes: make([]ConfigPipe, 0, len(ordered))},
-		Problems:  map[string]Problem{},
-		LuaRoutes: make([]LuaRouteEntry, 0, len(ordered)),
+		Problems: map[string]Problem{},
+		Routes:   make([]RouteEntry, 0, len(ordered)),
 	}
 	claimed := make(map[string]bool, len(ordered))
-	wcache := newWireHexCache()
 	seenKeySets := make(map[string]struct{}, 64)
 	seenHostKeys := make(map[string]struct{}, 64)
 	seenPolicies := make(map[string]struct{}, 16)
-	totalEstBytes := 96 // shard 0 revision header + gateway header line
+	totalEstBytes := 96 // shard 0 revision + gateway header line
 
 	for i := range ordered {
 		route := ordered[i]
-		prepared, p, bad := prepareRoute(route, claimed, true, len(privateKey), wcache)
+		prepared, p, bad, canReserve := prepareRoute(route, claimed)
 		if bad {
 			plan.Problems[key(route)] = p
-			if !route.Expired && (route.ReserveOnly || shouldReserveOnReason(p.Reason)) {
+			if !route.Expired && canReserve {
 				reserveRouteUsernames(route, claimed)
 			}
 			continue
@@ -784,7 +660,7 @@ func Build(privateKey string, routes []Route) Plan {
 		}
 		routeEst := 0
 		for j := range prepared {
-			routeEst += estimateLuaRouteDeltaBytes(prepared[j], seenKeySets, seenHostKeys, seenPolicies)
+			routeEst += estimateRouteDeltaBytes(prepared[j], seenKeySets, seenHostKeys, seenPolicies)
 		}
 		if totalEstBytes+routeEst > MaxTotalConfigBytes {
 			plan.Problems[key(route)] = Problem{
@@ -803,19 +679,17 @@ func Build(privateKey string, routes []Route) Plan {
 			for _, u := range pr.rule.Usernames {
 				claimed[u] = true
 			}
-			khLine := knownHostsLine(pr.rule.Backend, pr.rule.HostKey)
-			seenKeySets[pr.authorized] = struct{}{}
-			seenHostKeys[khLine] = struct{}{}
+			seenKeySets[pr.keysetSig] = struct{}{}
+			seenHostKeys[pr.hostKeyLine] = struct{}{}
 			for k := range pr.accessPolicies {
 				seenPolicies[accessPolicyKey(pr.accessPolicies[k])] = struct{}{}
 			}
-			plan.Config.Pipes = append(plan.Config.Pipes, buildPipe(pr, privateKey))
-			plan.LuaRoutes = append(plan.LuaRoutes, LuaRouteEntry{
+			plan.Routes = append(plan.Routes, RouteEntry{
 				Usernames:      slices.Clone(pr.rule.Usernames),
 				Backend:        pr.rule.Backend,
 				BackendUser:    pr.rule.BackendUser,
-				WireKeysHex:    pr.wireKeysHex,
-				KnownHostsLine: khLine,
+				WireKeysB64:    pr.wireKeysB64,
+				HostKeyLine:    pr.hostKeyLine,
 				AllowedCIDRs:   pr.allowedCIDRs,
 				DeniedCIDRs:    pr.deniedCIDRs,
 				AccessPolicies: pr.accessPolicies,
@@ -826,6 +700,7 @@ func Build(privateKey string, routes []Route) Plan {
 		}
 	}
 
+	plan.ClaimedUsernames = claimed
 	return plan
 }
 
@@ -853,14 +728,11 @@ func accessPolicyKey(p AccessPolicy) string {
 	return b.String()
 }
 
-// estimateLuaRouteDeltaBytes estimates the incremental routes-NN.dat byte cost
-// of a single prepared rule, accounting for per-shard keyset (K), hostkey (H),
-// and policy (P) deduplication so large shared-key gateways scale to 100k+ routes.
-func estimateLuaRouteDeltaBytes(
+func estimateRouteDeltaBytes(
 	pr preparedRule,
 	seenKeySets, seenHostKeys, seenPolicies map[string]struct{},
 ) int {
-	n := 16 + len(pr.rule.Backend) + len(pr.rule.BackendUser)
+	n := 20 + len(pr.rule.Backend) + len(pr.rule.BackendUser)
 	for _, u := range pr.rule.Usernames {
 		n += len(u) + 1
 	}
@@ -870,20 +742,15 @@ func estimateLuaRouteDeltaBytes(
 	for _, c := range pr.deniedCIDRs {
 		n += len(c) + 1
 	}
-	if _, ok := seenKeySets[pr.authorized]; !ok {
-		n += 8
-		for _, k := range pr.wireKeysHex {
-			n += len(k) + 1
-		}
+	if _, ok := seenKeySets[pr.keysetSig]; !ok {
+		n += 10 + len(pr.keysetSig)
 	}
-	khLine := knownHostsLine(pr.rule.Backend, pr.rule.HostKey)
-	if _, ok := seenHostKeys[khLine]; !ok {
-		n += 8 + len(khLine)
+	if _, ok := seenHostKeys[pr.hostKeyLine]; !ok {
+		n += 10 + len(pr.hostKeyLine)
 	}
 	for i := range pr.accessPolicies {
-		p := &pr.accessPolicies[i]
-		n += 4 // policy ID reference on R row
-		pk := accessPolicyKey(*p)
+		n += 4
+		pk := accessPolicyKey(pr.accessPolicies[i])
 		if _, ok := seenPolicies[pk]; !ok {
 			n += 12 + len(pk)
 		}
@@ -891,455 +758,4 @@ func estimateLuaRouteDeltaBytes(
 	return n
 }
 
-// ShardFileName returns the YAML filename for shard index.
-// Shard 0 uses ConfigKey ("sshpiperd.yaml") for backward compatibility;
-// subsequent shards use zero-padded names ("sshpiperd-shard-01.yaml", ...).
-func ShardFileName(index int) string {
-	if index <= 0 {
-		return ConfigKey
-	}
-	return fmt.Sprintf("sshpiperd-shard-%02d.yaml", index)
-}
-
-// PipeShardKey returns the deterministic sharding key for a pipe.
-func PipeShardKey(p ConfigPipe) string {
-	if len(p.From) > 0 && p.From[0].Username != "" {
-		return p.From[0].Username
-	}
-	return p.To.Host + "/" + p.To.Username
-}
-
-// ShardIndexForKey deterministically maps key to a shard index in
-// [0, shardCount) using FNV-1a 32-bit hashing.
-func ShardIndexForKey(key string, shardCount int) int {
-	if shardCount <= 1 {
-		return 0
-	}
-	const (
-		offset32 uint32 = 2166136261
-		prime32  uint32 = 16777619
-	)
-	h := offset32
-	for i := range len(key) {
-		h ^= uint32(key[i])
-		h *= prime32
-	}
-	return int(h % uint32(shardCount))
-}
-
-// MarshalShard encodes a single shard's pipes into a valid sshpiper YAML
-// document using ConfigVersion and bounded anchor deduplication.
-func MarshalShard(pipes []ConfigPipe) ([]byte, error) {
-	return (Config{Version: ConfigVersion, Pipes: pipes}).Marshal()
-}
-
-// Marshal returns the configuration as the YAML file sshpiper's yaml plugin
-// reads, applying bounded YAML anchors to deduplicate repeated authorized keys.
-func (c Config) Marshal() ([]byte, error) {
-	footer := versionFooter(c.Version)
-	data, _ := marshalPipesWithLimit(c.Pipes, footer, 0)
-	return data, nil
-}
-
-// MarshalSharded encodes the configuration into one or more valid sshpiper YAML
-// documents, each at most maxShardBytes bytes, using deterministic power-of-2
-// hash partitioning (1, 2, 4, 8, 16, 32 shards up to MaxConfigShards).
-// When maxShardBytes <= 0, DefaultMaxShardBytes is used. Single-shard output
-// uses ShardFileName(0) ("sshpiperd.yaml") and matches Marshal byte-for-byte.
-// ErrConfigTooLarge is returned if a single pipe exceeds maxShardBytes or more
-// than MaxConfigShards shards are required.
-func (c Config) MarshalSharded(maxShardBytes int) ([]ConfigShard, error) {
-	if maxShardBytes <= 0 {
-		maxShardBytes = DefaultMaxShardBytes
-	}
-	footer := versionFooter(c.Version)
-	overhead := len(yamlPipesHeader) + len(footer)
-	if len(c.Pipes) == 0 {
-		data, ok := marshalPipesWithLimit(nil, footer, maxShardBytes)
-		if !ok {
-			return nil, fmt.Errorf(
-				"%w: empty config (%d bytes) exceeds shard limit (%d bytes)",
-				ErrConfigTooLarge, len(data), maxShardBytes,
-			)
-		}
-		return []ConfigShard{{Index: 0, FileName: ShardFileName(0), Data: data}}, nil
-	}
-	if maxShardBytes <= overhead {
-		return nil, fmt.Errorf(
-			"%w: shard limit (%d bytes) is too small for YAML framing (%d bytes)",
-			ErrConfigTooLarge, maxShardBytes, overhead,
-		)
-	}
-
-	minTotal := 0
-	for i := range c.Pipes {
-		mp := minPipeYAMLBytes(c.Pipes[i])
-		if overhead+mp > maxShardBytes {
-			return nil, fmt.Errorf(
-				"%w: single pipe (%d bytes) exceeds shard limit (%d bytes)",
-				ErrConfigTooLarge, overhead+mp, maxShardBytes,
-			)
-		}
-		minTotal += mp
-	}
-
-	shardCount := 1
-	for shardCount < MaxConfigShards && overhead+minTotal > shardCount*maxShardBytes {
-		shardCount *= 2
-	}
-
-	for shardCount <= MaxConfigShards {
-		if shardCount == 1 {
-			if data, ok := marshalPipesWithLimit(c.Pipes, footer, maxShardBytes); ok {
-				return []ConfigShard{{Index: 0, FileName: ShardFileName(0), Data: data}}, nil
-			}
-			if len(c.Pipes) == 1 {
-				return nil, singlePipeTooLargeErr(c.Pipes[0], footer, maxShardBytes)
-			}
-			shardCount = 2
-			continue
-		}
-		shards, singleErr, ok := marshalHashBuckets(c.Pipes, footer, shardCount, maxShardBytes)
-		if singleErr != nil {
-			return nil, singleErr
-		}
-		if ok {
-			return shards, nil
-		}
-		shardCount *= 2
-	}
-
-	for i := range c.Pipes {
-		if _, ok := marshalPipesWithLimit(c.Pipes[i:i+1], footer, maxShardBytes); !ok {
-			return nil, singlePipeTooLargeErr(c.Pipes[i], footer, maxShardBytes)
-		}
-	}
-	return nil, fmt.Errorf("%w: requires more than %d shards", ErrConfigTooLarge, MaxConfigShards)
-}
-
-func marshalHashBuckets(
-	pipes []ConfigPipe,
-	footer []byte,
-	shardCount, maxShardBytes int,
-) ([]ConfigShard, error, bool) {
-	counts := make([]int, shardCount)
-	for i := range pipes {
-		counts[ShardIndexForKey(PipeShardKey(pipes[i]), shardCount)]++
-	}
-	buckets := make([][]ConfigPipe, shardCount)
-	for i := range shardCount {
-		if counts[i] > 0 {
-			buckets[i] = make([]ConfigPipe, 0, counts[i])
-		}
-	}
-	for i := range pipes {
-		idx := ShardIndexForKey(PipeShardKey(pipes[i]), shardCount)
-		buckets[idx] = append(buckets[idx], pipes[i])
-	}
-
-	shards := make([]ConfigShard, shardCount)
-	for i := range shardCount {
-		data, ok := marshalPipesWithLimit(buckets[i], footer, maxShardBytes)
-		if !ok {
-			if len(buckets[i]) == 1 {
-				return nil, singlePipeTooLargeErr(buckets[i][0], footer, maxShardBytes), false
-			}
-			return nil, nil, false
-		}
-		shards[i] = ConfigShard{
-			Index:    i,
-			FileName: ShardFileName(i),
-			Data:     data,
-		}
-	}
-	return shards, nil, true
-}
-
-func singlePipeTooLargeErr(p ConfigPipe, footer []byte, maxShardBytes int) error {
-	full, _ := marshalPipesWithLimit([]ConfigPipe{p}, footer, 0)
-	return fmt.Errorf(
-		"%w: single pipe (%d bytes) exceeds shard limit (%d bytes)",
-		ErrConfigTooLarge, len(full), maxShardBytes,
-	)
-}
-
-func minPipeYAMLBytes(p ConfigPipe) int {
-	n := 79 + len(p.To.Host) + len(p.To.KnownHostsData) + len(p.To.PrivateKey) + len(p.To.Username)
-	for i, f := range p.From {
-		n += 42 + len(f.Username)
-		if i == 0 || len(f.AuthorizedKeysData) < anchorMinBytes {
-			n += len(f.AuthorizedKeysData)
-		} else {
-			n += 3 // minimum "*k0"
-		}
-	}
-	return n
-}
-
-func versionFooter(version string) []byte {
-	var b bytes.Buffer
-	b.Grow(len(yamlVersionPrefix) + len(version) + 4)
-	b.WriteString(yamlVersionPrefix)
-	writeYAMLScalar(&b, version)
-	b.WriteByte('\n')
-	return b.Bytes()
-}
-
-type anchorState struct {
-	name        string
-	aliasesUsed int
-	remaining   int
-}
-
-func countAnchorCandidates(pipes []ConfigPipe) (map[string]int, int) {
-	totalFroms := 0
-	for i := range pipes {
-		totalFroms += len(pipes[i].From)
-	}
-	if totalFroms < 2 {
-		return nil, totalFroms
-	}
-	var counts map[string]int
-	for i := range pipes {
-		for _, f := range pipes[i].From {
-			if len(f.AuthorizedKeysData) >= anchorMinBytes {
-				if counts == nil {
-					counts = make(map[string]int, min(totalFroms, 64))
-				}
-				counts[f.AuthorizedKeysData]++
-			}
-		}
-	}
-	return counts, totalFroms
-}
-
-func marshalPipesWithLimit(pipes []ConfigPipe, footer []byte, maxBytes int) ([]byte, bool) {
-	var b bytes.Buffer
-	if len(pipes) == 0 {
-		b.Grow(10 + len(footer))
-		b.WriteString("pipes: []\n")
-		b.Write(footer)
-		return b.Bytes(), maxBytes <= 0 || b.Len() <= maxBytes
-	}
-
-	counts, _ := countAnchorCandidates(pipes)
-	est := len(yamlPipesHeader) + len(footer) + len(pipes)*448
-	if maxBytes > 0 && est > maxBytes {
-		est = maxBytes
-	}
-	b.Grow(est)
-	b.WriteString(yamlPipesHeader)
-
-	var (
-		anchors      map[string]*anchorState
-		nextAnchorID int
-	)
-	if counts != nil {
-		anchors = make(map[string]*anchorState, min(len(counts), 64))
-	}
-
-	for i := range pipes {
-		writePipeYAML(&b, pipes[i], counts, anchors, &nextAnchorID)
-		if maxBytes > 0 && b.Len()+len(footer) > maxBytes {
-			return nil, false
-		}
-	}
-	b.Write(footer)
-	return b.Bytes(), true
-}
-
-func writePipeYAML(
-	b *bytes.Buffer,
-	p ConfigPipe,
-	counts map[string]int,
-	anchors map[string]*anchorState,
-	nextAnchorID *int,
-) {
-	b.WriteString("- from:\n")
-	for _, f := range p.From {
-		b.WriteString("  - authorized_keys_data: ")
-		writeAuthorizedKeysField(b, f.AuthorizedKeysData, counts, anchors, nextAnchorID)
-		b.WriteString("\n    username: ")
-		writeYAMLScalar(b, f.Username)
-		b.WriteByte('\n')
-	}
-	b.WriteString("  to:\n    host: ")
-	writeYAMLScalar(b, p.To.Host)
-	b.WriteString("\n    known_hosts_data: ")
-	writeYAMLScalar(b, p.To.KnownHostsData)
-	b.WriteString("\n    private_key: ")
-	writeYAMLScalar(b, p.To.PrivateKey)
-	b.WriteString("\n    username: ")
-	writeYAMLScalar(b, p.To.Username)
-	b.WriteByte('\n')
-}
-
-func writeAuthorizedKeysField(
-	b *bytes.Buffer,
-	val string,
-	counts map[string]int,
-	anchors map[string]*anchorState,
-	nextAnchorID *int,
-) {
-	if counts == nil || len(val) < anchorMinBytes {
-		writeYAMLScalar(b, val)
-		return
-	}
-	total := counts[val]
-	if total < 2 {
-		writeYAMLScalar(b, val)
-		return
-	}
-	st, ok := anchors[val]
-	if !ok {
-		name := "k" + strconv.Itoa(*nextAnchorID)
-		*nextAnchorID++
-		anchors[val] = &anchorState{name: name, remaining: total - 1}
-		b.WriteByte('&')
-		b.WriteString(name)
-		b.WriteByte(' ')
-		writeYAMLScalar(b, val)
-		return
-	}
-	if st.aliasesUsed < maxAnchorAliases {
-		st.aliasesUsed++
-		st.remaining--
-		b.WriteByte('*')
-		b.WriteString(st.name)
-		return
-	}
-	st.remaining--
-	if st.remaining >= 1 {
-		name := "k" + strconv.Itoa(*nextAnchorID)
-		*nextAnchorID++
-		st.name = name
-		st.aliasesUsed = 0
-		b.WriteByte('&')
-		b.WriteString(name)
-		b.WriteByte(' ')
-		writeYAMLScalar(b, val)
-		return
-	}
-	writeYAMLScalar(b, val)
-}
-
-// writeYAMLScalar writes s as a double-quoted YAML 1.2 scalar when s could be
-// interpreted ambiguously (empty, numeric/bool-like, leading/trailing spaces,
-// YAML syntax characters, or Unicode line breaks) and plain otherwise.
-func writeYAMLScalar(b *bytes.Buffer, s string) {
-	if !needsYAMLQuotes(s) {
-		b.WriteString(s)
-		return
-	}
-	b.WriteByte('"')
-	for i := 0; i < len(s); i++ {
-		switch c := s[i]; c {
-		case '\\', '"':
-			b.WriteByte('\\')
-			b.WriteByte(c)
-		case '\n':
-			b.WriteString(`\n`)
-		case '\r':
-			b.WriteString(`\r`)
-		case '\t':
-			b.WriteString(`\t`)
-		default:
-			switch {
-			case c < 0x20 || c == 0x7f:
-				writeHexEscape(b, c)
-			case c == 0xc2 && i+1 < len(s) && s[i+1] == 0x85:
-				b.WriteString(`\u0085`)
-				i++
-			case c == 0xe2 && i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xa8 || s[i+2] == 0xa9):
-				if s[i+2] == 0xa8 {
-					b.WriteString(`\u2028`)
-				} else {
-					b.WriteString(`\u2029`)
-				}
-				i += 2
-			default:
-				b.WriteByte(c)
-			}
-		}
-	}
-	b.WriteByte('"')
-}
-
-func writeHexEscape(b *bytes.Buffer, c byte) {
-	b.WriteString(`\x`)
-	b.WriteByte(hexDigits[c>>4])
-	b.WriteByte(hexDigits[c&0x0f])
-}
-
-var yamlUnsafeFirstByte = func() [256]bool {
-	var t [256]bool
-	for _, b := range []byte("-?:[]{}#&*!|>'\"%@` \t+.=") {
-		t[b] = true
-	}
-	for c := byte('0'); c <= '9'; c++ {
-		t[c] = true
-	}
-	return t
-}()
-
-func isYAMLKeyword(s string) bool {
-	switch len(s) {
-	case 1:
-		return s == "y" || s == "Y" || s == "n" || s == "N" || s == "~"
-	case 2:
-		return strings.EqualFold(s, "no") || strings.EqualFold(s, "on")
-	case 3:
-		return strings.EqualFold(s, "yes") || strings.EqualFold(s, "off")
-	case 4:
-		return strings.EqualFold(s, "true") || strings.EqualFold(s, "null")
-	case 5:
-		return strings.EqualFold(s, "false")
-	default:
-		return false
-	}
-}
-
-func needsYAMLQuotes(s string) bool {
-	if s == "" || yamlUnsafeFirstByte[s[0]] {
-		return true
-	}
-	if last := s[len(s)-1]; last == ' ' || last == '\t' {
-		return true
-	}
-	if len(s) <= 5 && isYAMLKeyword(s) {
-		return true
-	}
-	for i := range len(s) {
-		c := s[i]
-		if c < 0x20 || c == 0x7f || c == ':' || c == '#' {
-			return true
-		}
-		if c >= 0x80 {
-			if c == 0xc2 && i+1 < len(s) && s[i+1] == 0x85 {
-				return true
-			}
-			if c == 0xe2 && i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xa8 || s[i+2] == 0xa9) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func key(route Route) string { return route.Namespace + "/" + route.Name }
-
-func buildPipe(pr preparedRule, privateKey string) ConfigPipe {
-	froms := make([]ConfigFrom, 0, len(pr.rule.Usernames))
-	for _, u := range pr.rule.Usernames {
-		froms = append(froms, ConfigFrom{Username: u, AuthorizedKeysData: pr.authorized})
-	}
-	return ConfigPipe{
-		From: froms,
-		To: ConfigTo{
-			Host:           pr.rule.Backend,
-			Username:       pr.rule.BackendUser,
-			KnownHostsData: KnownHostsData(pr.rule.Backend, pr.rule.HostKey),
-			PrivateKey:     privateKey,
-		},
-	}
-}

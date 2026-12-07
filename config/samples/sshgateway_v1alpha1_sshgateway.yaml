@@ -16,7 +16,7 @@ spec:
   replicas: 1
   listeners:
     - name: ssh
-      # The port sshpiper listens on; the Service exposes the same port.
+      # The port the sshgw proxy listens on; the Service exposes the same port.
       port: 2222
       allowedRoutes:
         # Routes of every namespace may attach; Same (gateway namespace only) is

@@ -177,11 +177,11 @@ func TestSSHAccessPolicySameCrossAndServiceScoping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.plan.LuaRoutes) != 3 {
-		t.Fatalf("LuaRoutes = %d, want 3 (problems=%+v)", len(res.plan.LuaRoutes), res.plan.Problems)
+	if len(res.plan.Routes) != 3 {
+		t.Fatalf("Routes = %d, want 3 (problems=%+v)", len(res.plan.Routes), res.plan.Problems)
 	}
-	byUser := map[string]sshgateway.LuaRouteEntry{}
-	for _, r := range res.plan.LuaRoutes {
+	byUser := map[string]sshgateway.RouteEntry{}
+	for _, r := range res.plan.Routes {
 		byUser[r.Usernames[0]] = r
 	}
 	// uapp: gets both 01-ns-allow AND 02-app-deny (not 03-disabled).
@@ -374,17 +374,10 @@ func TestSSHGatewayAllowedDeniedCIDRsAndRateLimitValidation(t *testing.T) {
 		t.Fatalf("unexpected validated cfg: %+v", cfg)
 	}
 
-	// Deployment MUST inject HOST_IP env when rateLimit is enabled (even without failToBan).
-	deploy := sshpiperDeployment(validGW, naming.SSHGatewayName(validGW.Name), testGatewayImage, cfg, "hk", "hash")
-	hasHostIP := false
-	for _, e := range deploy.Spec.Template.Spec.Containers[0].Env {
-		if e.Name == testEnvHostIP && e.ValueFrom != nil && e.ValueFrom.FieldRef != nil &&
-			e.ValueFrom.FieldRef.FieldPath == testFieldPathHostIP {
-			hasHostIP = true
-		}
-	}
-	if !hasHostIP {
-		t.Fatalf("rateLimit enabled deployment missing HOST_IP Downward API env: %+v",
+	// Native proxy uses dedicated HTTP /healthz & /readyz probes, so no HOST_IP Downward API env is needed.
+	deploy := proxyDeployment(validGW, naming.SSHGatewayName(validGW.Name), testGatewayImage, cfg, "hk", "hash")
+	if len(deploy.Spec.Template.Spec.Containers[0].Env) != 0 {
+		t.Fatalf("native proxy deployment should have no Env vars, got: %+v",
 			deploy.Spec.Template.Spec.Containers[0].Env)
 	}
 
@@ -545,16 +538,17 @@ var _ = Describe("SSHAccessPolicy and Gateway CIDR/RateLimit", func() {
 			cm := &corev1.ConfigMap{}
 			g.Expect(k8sClient.Get(ctx, gwCMKey, cm)).To(Succeed())
 			dat := cm.Data[sshgateway.RouteShardFileName(0)]
-			g.Expect(dat).To(ContainSubstring("\nG\t" + testPolicyCIDR24 + "\t203.0.113.250/32\t1\n"))
+			g.Expect(dat).To(ContainSubstring("\nG\t1\t" + testPolicyCIDR24 + "\t203.0.113.250/32\n"))
 			g.Expect(dat).To(ContainSubstring("\nL\t12\t45\t2048\t" + testPolicyIgnoreIP + "/32\n"))
 			g.Expect(dat).To(ContainSubstring("\nP\t0\t203.0.113.10/32\t" + testPolicyDenyCIDR32 + "\n"))
 			g.Expect(dat).To(ContainSubstring("\nR\tapuser\tapp.ap-tenant.svc:22\tapp\t0\t0\t\t\t0\n"))
 		}, timeout, interval).Should(Succeed())
 
-		// Verify Deployment carries HOST_IP env for rateLimit.
+		// Verify native proxy Deployment uses dedicated HTTP probes with zero Env vars.
 		deploy := &appsv1.Deployment{}
 		Expect(k8sClient.Get(ctx, gwCMKey, deploy)).To(Succeed())
-		Expect(deploy.Spec.Template.Spec.Containers[0].Env).To(ContainElement(HaveField("Name", testEnvHostIP)))
+		Expect(deploy.Spec.Template.Spec.Containers[0].Env).To(BeEmpty())
+		Expect(deploy.Spec.Template.Spec.Containers[0].ReadinessProbe.HTTPGet).NotTo(BeNil())
 
 		// Deleting SSHAccessPolicy removes P record without errors.
 		Expect(k8sClient.Delete(ctx, pol)).To(Succeed())

@@ -19,12 +19,13 @@ make helm-package CHART_VERSION=0.6.1
 ## 目录结构
 
 ```text
-cmd/main.go                     入口：参数解析、Manager、单命名空间与并发配置、控制器注册
+cmd/main.go, cmd/proxy.go       单一二进制入口：默认运行控制面 Manager，`proxy` 子命令运行原生 SSH 代理引擎
 api/v1alpha1/*_types.go         CRD 类型与 +kubebuilder / CEL 标记
 api/v1alpha1/zz_generated.*     生成物（禁止手改）
 internal/controller/            控制器、增量状态缓存（gateway_index.go）、路由规划、Informer 缓存裁剪、FieldIndexer 与 Predicate
+internal/proxy/                 自研原生 Go SSH 代理引擎（x/crypto/ssh、PROXY protocol、三层 CIDR、限流/防爆破、无锁热重载、os.Root 审计、低基数指标、优雅排水）
 internal/naming/                资源名、标签、注解约定
-pkg/sshgateway/                 64 分片密钥缓存、纯公钥 O(1) Lua 路由与紧凑分片（router.go）、YAML 兼容导出（不访问集群）
+pkg/sshgateway/                 64 分片密钥缓存、路由规划与紧凑 TSV 分片编解码（shard.go，不访问集群）
 config/{crd,rbac,samples}/      生成的清单与示例 CR
 charts/sshgw/                   Helm Chart
 test/e2e/                       Kind 端到端测试（强校验 kind- 上下文）

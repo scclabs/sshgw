@@ -65,9 +65,9 @@ spec:
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `spec.gatewayClassName` | 空（默认归本控制器） | 可选，最长 253；指向本控制器处理的 `SSHGatewayClass`，省略时由本控制器直接服务。 |
-| `spec.listeners` | — | 必填，**恰好 1 个**（sshpiper 单端口监听）。 |
+| `spec.listeners` | — | 必填，**恰好 1 个**。 |
 | `spec.listeners[].name` | — | 监听器名（DNS 标签，≤63），供 `SSHRoute.spec.parentRefs[].sectionName` 选择。 |
-| `spec.listeners[].port` | `2222` | 可选，监听端口（1–65535），CRD 默认 `2222`；Service 与 sshpiper 使用同一端口。 |
+| `spec.listeners[].port` | `2222` | 可选，监听端口（1–65535），CRD 默认 `2222`；Service 与 `sshgw-proxy` 使用同一端口。 |
 | `spec.listeners[].protocol` | `SSH` | 仅 `SSH`；仅接受公钥认证。 |
 | `spec.listeners[].allowedRoutes.namespaces.from` | `Same` | `Same`（仅网关命名空间）、`All`（全部命名空间）、`Selector`（按命名空间标签匹配）。 |
 | `spec.listeners[].allowedRoutes.namespaces.selector` | — | 命名空间标签选择器；**CEL 校验**：仅当且必须当 `from: Selector` 时设置。 |
@@ -76,8 +76,8 @@ spec:
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `spec.replicas` | `1` | sshpiper 副本数（1–32）。`replicas > 1` 时自动采用 `maxUnavailable: 0, maxSurge: 1` 零中断滚动更新。 |
-| `spec.resources` | `10m/32Mi` → `500m/128Mi` | sshpiper 容器资源请求与限制。 |
+| `spec.replicas` | `1` | `sshgw-proxy` 副本数（1–32）。`replicas > 1` 时自动采用 `maxUnavailable: 0, maxSurge: 1` 零中断滚动更新。 |
+| `spec.resources` | `10m/32Mi` → `500m/128Mi` | `sshgw-proxy` 容器资源请求与限制。 |
 | `spec.podDisruptionBudget.enabled` | 见说明 | 显式设置 `enabled: true` 时创建 `PodDisruptionBudget`（`sshgw-<gateway>`）；当 `podDisruptionBudget` 整体省略且 `replicas > 1` 时，控制器也会自动创建默认 `minAvailable: 1` 的 PDB（`replicas <= 1` 时不自动创建，避免阻塞 `kubectl drain`）。 |
 | `spec.podDisruptionBudget.minAvailable` | 启用且两者未设时为 `1` | 整数或百分比；与 `maxUnavailable` 互斥（CEL 校验）。 |
 | `spec.podDisruptionBudget.maxUnavailable` | 空 | 整数或百分比；与 `minAvailable` 互斥（CEL 校验）。 |
@@ -107,7 +107,7 @@ spec:
 | `spec.externalHost` | 空 | 客户端实际使用的公网 `host`、IP、`[ipv6]` 或 `host:port`（优先写入 `status.addresses` 并生成路由 `status.endpoint`）；**CEL + 控制器校验**须为合法主机/IP，禁止空白、控制字符、`\`、URI 分隔符（`@`/`/`/`?`/`#`）、Shell 元字符（`;`/`$`/引号）与不匹配方括号。 |
 | `spec.proxyProtocol.enabled` | `false` | 是否启用上游 L4 代理 PROXY protocol 解析（透传客户端真实 IP）。 |
 | `spec.proxyProtocol.allowedAddresses` | 空 | 允许发送 PROXY 头的可信上游 IP/CIDR 列表（≤64）；**CEL 校验**：启用时非空。 |
-| `spec.proxyProtocol.readHeaderTimeout` | sshpiper 默认 `200ms` | 读取 PROXY 头的超时时长（需 `> 0` 且 `<= 30s`）。 |
+| `spec.proxyProtocol.readHeaderTimeout` | 默认 `200ms` | 读取 PROXY 头的超时时长（需 `> 0` 且 `<= 30s`）。 |
 | `spec.networkPolicy.enabled` | `false` | 是否创建数据面 `NetworkPolicy`（`sshgw-<gateway>`）。 |
 | `spec.networkPolicy.ingressFrom` | 空（放行全部来源到 SSH 端口） | SSH 监听端口入站来源 `NetworkPolicyPeer` 列表（≤32）。 |
 | `spec.networkPolicy.metricsIngressFrom` | 空（默认仅放行网关命名空间） | 指标端口入站来源 `NetworkPolicyPeer` 列表（≤32）；留空时默认仅允许网关自身命名空间（`kubernetes.io/metadata.name: <gateway-namespace>`）抓取，绝不对全网开放。 |
@@ -117,27 +117,27 @@ spec:
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `spec.logLevel` | `info` | sshpiper 日志级别：`debug` / `info` / `warn` / `error`。 |
-| `spec.loginGraceTime` | sshpiper 默认 `30s` | SSH 登录握手宽限时长（`1s`–`10m`）。 |
+| `spec.logLevel` | `info` | `sshgw-proxy` 日志级别：`debug` / `info` / `warn` / `error`。 |
+| `spec.loginGraceTime` | 默认 `30s` | SSH 登录握手宽限时长（`1s`–`10m`）。 |
 | `spec.bannerText` | 空 | 连接认证前展示的 SSH Banner 文本（≤4096 字节，禁止 NUL 字节；`$` 自动转义为 `$$` 防止 kubelet 环境变量展开）。 |
-| `spec.metrics.enabled` | `false` | 是否启用 sshpiper `metrics` 插件并创建内部 `ClusterIP` Service `sshgw-<gateway>-metrics`。 |
+| `spec.metrics.enabled` | `false` | 是否启用 `sshgw-proxy` Prometheus 指标端点并创建内部 `ClusterIP` Service `sshgw-<gateway>-metrics`。 |
 | `spec.metrics.port` | `9000` | 指标监听端口（1–65535）；**CEL 校验**：启用时不得与 `listeners[0].port`（默认 `2222`）相同。 |
-| `spec.metrics.collectPipeCreateErrors` | `false` | 是否采集 `sshpiper_pipe_create_errors`。 |
-| `spec.metrics.collectUpstreamAuthFailures` | `false` | 是否采集 `sshpiper_upstream_auth_failures`。 |
-| `spec.failToBan.enabled` | `false` | 是否启用 sshpiper `failtoban` 防爆破插件（自动忽略 `127.0.0.1/32`、`::1/128` 与节点 `HOST_IP`）。 |
+| `spec.metrics.collectPipeCreateErrors` | `false` | 保留用于 API 兼容；原生 `sshgw-proxy` 开启 `metrics` 时始终自动采集全部低基数连接/路由指标。 |
+| `spec.metrics.collectUpstreamAuthFailures` | `false` | 保留用于 API 兼容；原生 `sshgw-proxy` 开启 `metrics` 时始终自动采集全部低基数上游认证失败指标。 |
+| `spec.failToBan.enabled` | `false` | 是否启用内置有界内存防爆破（按 IPv4 `/32`、IPv6 `/64` 聚合计数，自动忽略 `127.0.0.1/32` 与 `::1/128`；健康检查走独立 HTTP 探针端口，不干扰封禁计数）。 |
 | `spec.failToBan.maxFailures` | `5` | 触发封禁的连续失败阈值（1–1000）。 |
 | `spec.failToBan.banDuration` | `60m` | 封禁时长（CRD 默认 `60m`，需 `> 0`）。 |
 | `spec.failToBan.logOnly` | `false` | 仅记录告警日志不实际阻断（建议上线前先观察）。 |
 | `spec.failToBan.ignoreIPs` | 空 | 额外白名单 IP/CIDR（≤64）。 |
-| `spec.allowedCIDRs` | 空 | 网关级允许的客户端源 IPv4/IPv6 CIDR（≤64），由 `router.lua` 在 `sshpiper_on_new_connection` 阶段 fail-closed 强制执行（适用于 `LoadBalancer`、`NodePort` 及 `ClusterIP + proxyProtocol`）；为空表示不限制（受 `deniedCIDRs` 约束）。 |
+| `spec.allowedCIDRs` | 空 | 网关级允许的客户端源 IPv4/IPv6 CIDR（≤64），由 `sshgw-proxy` 在认证前 fail-closed 强制执行（适用于 `LoadBalancer`、`NodePort` 及 `ClusterIP + proxyProtocol`）；为空表示不限制（受 `deniedCIDRs` 约束）。 |
 | `spec.deniedCIDRs` | 空 | 网关级拒绝的客户端源 IPv4/IPv6 CIDR（≤64），**优先于** `allowedCIDRs`，在连接极早期直接阻断恶意网段。 |
-| `spec.rateLimit.enabled` | `false` | 是否启用 `router.lua` 有界内存单 IP 建连频率限制（`sshpiper_on_new_connection` 阶段生效，自动忽略 `127.0.0.1/32`、`::1/128` 与节点 `HOST_IP`）。 |
-| `spec.rateLimit.maxConnections` | `20` | 单 IP 在单个时间窗口内允许的最大新建连接数（1–10000）。 |
+| `spec.rateLimit.enabled` | `false` | 是否启用 `sshgw-proxy` 内置有界内存单 IP 建连频率限制（按 IPv4 `/32`、IPv6 `/64` 聚合，自动忽略 `127.0.0.1/32` 与 `::1/128`）。 |
+| `spec.rateLimit.maxConnections` | `20` | 单 IP（IPv6 为 `/64`）在单个时间窗口内允许的最大新建连接数（1–10000）。 |
 | `spec.rateLimit.window` | `1m` | 限流统计窗口时长（整秒，`1s`–`1h`）。 |
-| `spec.rateLimit.maxTrackedIPs` | `8192` | 内存限流表最大追踪 IP 数上限（64–65536），超限时优先清理过期项与低频项，防止随机 IP 洪水引发 OOM。 |
+| `spec.rateLimit.maxTrackedIPs` | `8192` | 内存限流表最大追踪桶数上限（64–65536），超限时优先保留已限流桶并清理过期/低频项，防止随机 IP 洪水引发 OOM。 |
 | `spec.rateLimit.ignoreIPs` | 空 | 额外豁免限流的 IP/CIDR（≤64）。 |
-| `spec.extraHostKeySecretName` | 空 | 网关命名空间内附加主机密钥 `type: Opaque` Secret 名（≤253，不得为 `sshgw-identity` 或主主机密钥 Secret）。支持标准非 Ed25519 键名 `ssh_host_ecdsa_key` 或 `ssh_host_rsa_key`（同时兼容旧键名 `ssh_host_ed25519_key`）。因 OpenSSH/Go `AddHostKey` 每种算法仅保留一把主机密钥，**必须使用与主 ed25519 密钥不同的算法（ECDSA 或 RSA）**；传入 ed25519 会被拒绝。密钥变化时自动更新 `sshgw.scclabs.dev/hostkey-hash` 触发 Pod 滚动生效。 |
-| `spec.audit.enabled` | `false` | 是否启用会话录屏审计（写入容器 `/var/log/sshpiper/recordings`）。 |
+| `spec.extraHostKeySecretName` | 空 | 网关命名空间内附加主机密钥 `type: Opaque` Secret 名（≤253，不得为 `sshgw-identity` 或主主机密钥 Secret）。支持标准非 Ed25519 键名 `ssh_host_ecdsa_key` 或 `ssh_host_rsa_key`（同时兼容旧键名 `ssh_host_ed25519_key`）。因 OpenSSH/Go `AddHostKey` 每种算法仅保留一把主机密钥，**必须使用与主 ed25519 密钥不同的算法（ECDSA 或 RSA）**；传入 ed25519 会被拒绝。密钥变化时数据面自动热重载并同步更新 `sshgw.scclabs.dev/hostkey-hash`。 |
+| `spec.audit.enabled` | `false` | 是否启用会话录屏审计（写入容器 `/var/log/sshgw/recordings`，基于 `os.Root` 沙箱隔离）。 |
 | `spec.audit.format` | `asciicast` | 录屏格式：`asciicast` 或 `typescript`。 |
 | `spec.audit.usernameAsSubdir` | `true` | 是否按客户端登录用户名创建子目录。 |
 | `spec.audit.persistentVolumeClaimName` | 空 | 持久化录屏的 PVC 名（≤253）；多副本需 `ReadWriteMany` PVC。**CEL 校验**：启用时与 `emptyDir` 必须二选一。 |
@@ -158,7 +158,7 @@ spec:
 | `spec.rules[].disabled` | 否（默认 `false`） | 停用单条规则；若所有规则均停用则整条路由报 `Disabled`。 |
 | `spec.rules[].authorizedKeys` | 条件必填（≤64） | 内联 OpenSSH 公钥行（OpenAPI 模式校验每条不含 `\n`/`\r`；CEL 校验与 `authorizedKeysFrom` 至少设置一项）。禁止 options、证书、DSA 与不在 **2048–8192 位**范围内的 RSA。 |
 | `spec.rules[].authorizedKeysFrom` | 条件必填（≤16） | 从**同命名空间** `ConfigMap` 或 `type: Opaque` `Secret` 加载公钥（每项通过 `configMapRef` 或 `secretRef` **二选一**指定 `name` 与可选 `key`，默认 `key: authorized_keys`；单键大小上限 `256 KiB`）。支持多行、`#` 注释与空行，同样严格校验公钥；单规则内联与外部去重后上限 `256` 把。**强烈建议为外部源对象添加标签 `sshgw.scclabs.dev/authorized-keys: "true"`**：带此标签的对象在控制面缓存中完整保留内容（≤256 KiB），确保格式错误的公钥准确报告 `InvalidAuthorizedKeys` 而非被缓存裁剪为 `AuthorizedKeysSourceNotFound`。 |
-| `spec.rules[].allowedCIDRs` | 否（≤64） | 允许的客户端源 IPv4/IPv6 CIDR，由纯公钥 `/sshpiperd/plugins/lua` 路由引擎（`router.lua` + `routes-00..31.dat`）在认证阶段实时 fail-closed 强制执行；为空表示不限制（受 `deniedCIDRs` 约束）。 |
+| `spec.rules[].allowedCIDRs` | 否（≤64） | 允许的客户端源 IPv4/IPv6 CIDR，由原生 `sshgw-proxy`（`routes-00..31.dat`）在认证阶段实时 fail-closed 强制执行；为空表示不限制（受 `deniedCIDRs` 约束）。 |
 | `spec.rules[].deniedCIDRs` | 否（≤64） | 拒绝的客户端源 IPv4/IPv6 CIDR，**优先于** `allowedCIDRs`；与 `allowedCIDRs` 均要求网关保留真实客户端 IP（`externalTrafficPolicy: Local` 或 `proxyProtocol`）。 |
 | `spec.rules[].backendRefs` | 是（恰好 1 个） | `name`（≤63）为后端 `Service` 名；`namespace`（可选，DNS 标签 ≤63，默认同命名空间；**跨命名空间时需目标命名空间存在匹配的 `SSHReferenceGrant`**）；`port`（1–65535，CRD 默认 `22`）；`username` 为网关登录后端的账号（≤32，`^[a-z_][a-z0-9_-]{0,31}$`）；`hostKey` 为可选内联 OpenSSH 主机公钥行（≤16384）。 |
 
@@ -261,7 +261,7 @@ stringData:
 
 Secret 缺失、键名不是 `ssh_host_ed25519_key` 或密钥格式非法时，路由报 `HostKeyNotFound`（`ResolvedRefs=False`）。
 
-> **多主机密钥算法提示**：`sshpiperd` 基于 Go `x/crypto/ssh` 与后端握手时，默认主机密钥算法优先级为 `ecdsa-sha2-nistp256` 早于 `ssh-ed25519`。若后端 `sshd` 同时暴露 ECDSA 与 Ed25519 主机密钥，而路由仅配置单把 `ssh-ed25519` 公钥，握手会触发 `knownhosts: key mismatch`；请在后端 `sshd_config` 仅配置 `HostKey /etc/ssh/ssh_host_ed25519_key`，或将 `hostKey` 设为后端实际协商出的主机公钥算法。
+> **多主机密钥算法后端支持**：原生 `sshgw-proxy` 在与后端 `sshd` 握手时，会根据该路由固定的 `hostKey` 公钥类型自动锁定 `HostKeyAlgorithms`（如 `ssh-ed25519` 或 `rsa-sha2-512,rsa-sha2-256,ssh-rsa`）。即使后端 `sshd` 同时配置了 ECDSA、RSA 与 Ed25519 多把主机密钥，网关也能精准协商匹配，不再发生算法错配。
 
 ## 状态、指纹与条件
 

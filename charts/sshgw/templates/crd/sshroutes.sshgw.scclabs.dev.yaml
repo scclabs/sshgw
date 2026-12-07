@@ -108,8 +108,8 @@ spec:
                     allowedCIDRs:
                       description: |-
                         allowedCIDRs restricts incoming client source IPv4/IPv6 CIDRs, enforced
-                        fail-closed by the sshpiperd Lua CIDR ACL plugin. Empty allows all
-                        sources not matched by deniedCIDRs.
+                        fail-closed by the sshgw proxy. Empty allows all sources not matched by
+                        deniedCIDRs.
                       items:
                         type: string
                       maxItems: 64
@@ -236,8 +236,7 @@ spec:
                     deniedCIDRs:
                       description: |-
                         deniedCIDRs blocks incoming client source IPv4/IPv6 CIDRs, enforced
-                        fail-closed by the sshpiperd Lua CIDR ACL plugin (takes precedence over
-                        allowedCIDRs).
+                        fail-closed by the sshgw proxy (takes precedence over allowedCIDRs).
                       items:
                         type: string
                       maxItems: 64

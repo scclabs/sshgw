@@ -90,7 +90,7 @@ type gatewayCachedState struct {
 }
 
 // GatewayStateCache caches per-gateway resolved route state and hash-partitioned
-// marshaled Lua route shards across reconciles so single-route updates avoid
+// marshaled route shards across reconciles so single-route updates avoid
 // re-resolving unchanged routes and re-marshaling unaffected config shards.
 type GatewayStateCache struct {
 	mu       sync.Mutex
@@ -128,8 +128,8 @@ func (c *GatewayStateCache) InvalidateGateway(gwName string) {
 	c.mu.Unlock()
 }
 
-// MarshalShardsCached hash-partitions plan.LuaRoutes into a power-of-two number
-// of compact Lua router shards ("routes-00.dat" .. "routes-31.dat"),
+// MarshalShardsCached hash-partitions plan.Routes into a power-of-two number
+// of compact route shards ("routes-00.dat" .. "routes-31.dat"),
 // re-marshaling only buckets whose content hash changed since the previous
 // reconcile. It applies 2x shrink hysteresis so minor fluctuations near a shard
 // boundary do not oscillate shard counts.
@@ -142,7 +142,7 @@ func (c *GatewayStateCache) MarshalShardsCached(
 		maxShardBytes = sshgateway.DefaultMaxShardBytes
 	}
 	if c == nil {
-		return sshgateway.MarshalLuaSharded(plan, maxShardBytes)
+		return sshgateway.MarshalSharded(plan, maxShardBytes)
 	}
 
 	gwState := c.getOrCreateGateway(gwName)
@@ -151,21 +151,21 @@ func (c *GatewayStateCache) MarshalShardsCached(
 
 	hasher := sha256.New()
 	scratch := make([]byte, 1024)
-	opts := sshgateway.LuaShardOptions{
+	opts := sshgateway.ShardOptions{
 		GatewayAllowedCIDRs: plan.GatewayAllowedCIDRs,
 		GatewayDeniedCIDRs:  plan.GatewayDeniedCIDRs,
 		GatewayRateLimit:    plan.GatewayRateLimit,
 	}
-	entries := plan.LuaRoutes
+	entries := plan.Routes
 	if len(entries) == 0 {
-		return marshalEmptyLuaShardCached(gwState, opts, maxShardBytes, hasher, scratch)
+		return marshalEmptyShardCached(gwState, opts, maxShardBytes, hasher, scratch)
 	}
 
-	totalEst := estimateLuaRoutesBytes(entries, opts)
+	totalEst := sshgateway.EstimateRouteEntriesBytes(entries, opts)
 	shardCount := chooseInitialShardCount(gwState.shardCount, totalEst, maxShardBytes)
 
 	for {
-		nextCached, out, overflow, err := marshalPartitionedLuaShards(
+		nextCached, out, overflow, err := marshalPartitionedShards(
 			plan, opts, shardCount, maxShardBytes, gwState.shardCount, gwState.shards, hasher, scratch,
 		)
 		if err != nil {
@@ -178,7 +178,7 @@ func (c *GatewayStateCache) MarshalShardsCached(
 		}
 		if shardCount >= sshgateway.MaxConfigShards {
 			return nil, fmt.Errorf(
-				"%w: lua route config exceeds %d-byte shard limit at maximum %d shards",
+				"%w: route config exceeds %d-byte shard limit at maximum %d shards",
 				sshgateway.ErrConfigTooLarge, maxShardBytes, sshgateway.MaxConfigShards,
 			)
 		}
@@ -186,14 +186,14 @@ func (c *GatewayStateCache) MarshalShardsCached(
 	}
 }
 
-func marshalEmptyLuaShardCached(
+func marshalEmptyShardCached(
 	gwState *gatewayCachedState,
-	opts sshgateway.LuaShardOptions,
+	opts sshgateway.ShardOptions,
 	maxShardBytes int,
 	hasher hash.Hash,
 	scratch []byte,
 ) ([]sshgateway.ConfigShard, error) {
-	dig := hashLuaShard(hasher, scratch, 0, 1, opts, nil)
+	dig := hashShard(hasher, scratch, 0, 1, opts, nil)
 	if gwState.shardCount == 1 && len(gwState.shards) == 1 &&
 		gwState.shards[0].hash == dig && len(gwState.shards[0].data) <= maxShardBytes {
 		return []sshgateway.ConfigShard{{
@@ -202,12 +202,12 @@ func marshalEmptyLuaShardCached(
 			Data:     gwState.shards[0].data,
 		}}, nil
 	}
-	data, err := sshgateway.MarshalLuaShardWithOptions(0, 1, opts, nil)
+	data, err := sshgateway.MarshalShard(0, 1, opts, nil)
 	if err != nil {
 		return nil, err
 	}
 	if len(data) > maxShardBytes {
-		return nil, fmt.Errorf("%w: empty lua shard (%d bytes) exceeds %d-byte limit",
+		return nil, fmt.Errorf("%w: empty shard (%d bytes) exceeds %d-byte limit",
 			sshgateway.ErrConfigTooLarge, len(data), maxShardBytes)
 	}
 	gwState.shardCount = 1
@@ -236,22 +236,22 @@ func chooseInitialShardCount(prevCount, totalEst, maxShardBytes int) int {
 	return shardCount
 }
 
-func marshalPartitionedLuaShards(
+func marshalPartitionedShards(
 	plan sshgateway.Plan,
-	opts sshgateway.LuaShardOptions,
+	opts sshgateway.ShardOptions,
 	shardCount, maxShardBytes, prevCount int,
 	prevShards []cachedShard,
 	hasher hash.Hash,
 	scratch []byte,
 ) ([]cachedShard, []sshgateway.ConfigShard, bool, error) {
-	entries := plan.LuaRoutes
-	buckets := make([][]sshgateway.LuaRouteEntry, shardCount)
+	entries := plan.Routes
+	buckets := make([][]sshgateway.RouteEntry, shardCount)
 	perBucketCap := max(len(entries)/shardCount+4, 4)
 	for i := range buckets {
-		buckets[i] = make([]sshgateway.LuaRouteEntry, 0, perBucketCap)
+		buckets[i] = make([]sshgateway.RouteEntry, 0, perBucketCap)
 	}
 	for i := range entries {
-		idx := sshgateway.ShardIndexForKey(sshgateway.LuaShardKey(entries[i]), shardCount)
+		idx := sshgateway.ShardIndexForKey(sshgateway.ShardKey(entries[i]), shardCount)
 		buckets[idx] = append(buckets[idx], entries[i])
 	}
 
@@ -260,11 +260,11 @@ func marshalPartitionedLuaShards(
 	out := make([]sshgateway.ConfigShard, shardCount)
 
 	for i := range shardCount {
-		var shardOpts sshgateway.LuaShardOptions
+		var shardOpts sshgateway.ShardOptions
 		if i == 0 {
 			shardOpts = opts
 		}
-		dig := hashLuaShard(hasher, scratch, i, shardCount, shardOpts, buckets[i])
+		dig := hashShard(hasher, scratch, i, shardCount, shardOpts, buckets[i])
 		if reusePrev && prevShards[i].hash == dig && len(prevShards[i].data) <= maxShardBytes {
 			nextCached[i] = prevShards[i]
 			out[i] = sshgateway.ConfigShard{
@@ -274,7 +274,7 @@ func marshalPartitionedLuaShards(
 			}
 			continue
 		}
-		data, err := sshgateway.MarshalLuaShardWithOptions(i, shardCount, shardOpts, buckets[i])
+		data, err := sshgateway.MarshalShard(i, shardCount, shardOpts, buckets[i])
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -291,67 +291,12 @@ func marshalPartitionedLuaShards(
 	return nextCached, out, false, nil
 }
 
-func estimateLuaRoutesBytes(entries []sshgateway.LuaRouteEntry, opts sshgateway.LuaShardOptions) int {
-	total := 128
-	for _, c := range opts.GatewayAllowedCIDRs {
-		total += len(c) + 1
-	}
-	for _, c := range opts.GatewayDeniedCIDRs {
-		total += len(c) + 1
-	}
-	if opts.GatewayRateLimit != nil && opts.GatewayRateLimit.MaxConnections > 0 {
-		total += 32
-		for _, c := range opts.GatewayRateLimit.IgnoreCIDRs {
-			total += len(c) + 5
-		}
-	}
-	seenKeys := make(map[string]struct{}, min(len(entries), 128))
-	seenHosts := make(map[string]struct{}, min(len(entries), 128))
-	seenPolicies := make(map[string]struct{}, 16)
-	for i := range entries {
-		e := &entries[i]
-		total += 28 + len(e.Backend) + len(e.BackendUser)
-		for _, u := range e.Usernames {
-			total += len(u) + 1
-		}
-		for _, c := range e.AllowedCIDRs {
-			total += len(c) + 1
-		}
-		for _, c := range e.DeniedCIDRs {
-			total += len(c) + 1
-		}
-		for j := range e.AccessPolicies {
-			total += 4
-			pk := gatewayAccessPolicyKey(e.AccessPolicies[j])
-			if _, ok := seenPolicies[pk]; !ok {
-				seenPolicies[pk] = struct{}{}
-				total += 12 + len(pk)
-			}
-		}
-		if len(e.WireKeysHex) > 0 {
-			first := e.WireKeysHex[0]
-			if _, ok := seenKeys[first]; !ok {
-				seenKeys[first] = struct{}{}
-				for _, k := range e.WireKeysHex {
-					total += len(k) + 1
-				}
-				total += 12
-			}
-		}
-		if _, ok := seenHosts[e.KnownHostsLine]; !ok {
-			seenHosts[e.KnownHostsLine] = struct{}{}
-			total += 12 + len(e.KnownHostsLine)
-		}
-	}
-	return total
-}
-
-func hashLuaShard(
+func hashShard(
 	hasher hash.Hash,
 	scratch []byte,
 	shardIndex, shardCount int,
-	opts sshgateway.LuaShardOptions,
-	entries []sshgateway.LuaRouteEntry,
+	opts sshgateway.ShardOptions,
+	entries []sshgateway.RouteEntry,
 ) [sha256.Size]byte {
 	hasher.Reset()
 	writeHashUint64(hasher, scratch, uint64(shardIndex))
@@ -373,8 +318,8 @@ func hashLuaShard(
 		writeHashStringSlice(hasher, scratch, e.Usernames)
 		writeHashString(hasher, scratch, e.Backend)
 		writeHashString(hasher, scratch, e.BackendUser)
-		writeHashStringSlice(hasher, scratch, e.WireKeysHex)
-		writeHashString(hasher, scratch, e.KnownHostsLine)
+		writeHashStringSlice(hasher, scratch, e.WireKeysB64)
+		writeHashString(hasher, scratch, e.HostKeyLine)
 		writeHashStringSlice(hasher, scratch, e.AllowedCIDRs)
 		writeHashStringSlice(hasher, scratch, e.DeniedCIDRs)
 		writeHashUint64(hasher, scratch, uint64(len(e.AccessPolicies)))
@@ -645,30 +590,6 @@ func computeGrantNamespaceState(grants []v1.SSHReferenceGrant) depState {
 		_, _ = h.Write([]byte{'\n'})
 	}
 	return depState{rv: hex.EncodeToString(h.Sum(nil))}
-}
-
-func gatewayAccessPolicyKey(p sshgateway.AccessPolicy) string {
-	var b strings.Builder
-	if p.AllowListMode {
-		b.WriteByte('A')
-	} else {
-		b.WriteByte('D')
-	}
-	b.WriteByte('\x00')
-	for i, c := range p.AllowedCIDRs {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		b.WriteString(c)
-	}
-	b.WriteByte('\x00')
-	for i, c := range p.DeniedCIDRs {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		b.WriteString(c)
-	}
-	return b.String()
 }
 
 func (d *depLookupCache) accessPolicyNamespaceState(

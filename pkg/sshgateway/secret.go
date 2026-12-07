@@ -4,9 +4,9 @@ package sshgateway
 // an SSH Service. The gateway pins that key.
 const SSHHostKeyKey = "ssh_host_ed25519_key"
 
-// DefaultGatewayImage is the sshpiper image that serves an SSHGateway when the
-// operator is not given another one.
-const DefaultGatewayImage = "ghcr.io/tg123/sshpiperd:full-v1.6.3"
+// DefaultGatewayImage is the container image used to run the native sshgw
+// data-plane proxy when the operator is not given another one via --gateway-image.
+const DefaultGatewayImage = "ghcr.io/scclabs/sshgw:latest"
 
 // Secret and ConfigMap data keys used for gateway identity rotation and
 // external authorized_keys sources.

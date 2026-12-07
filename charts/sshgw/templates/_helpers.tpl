@@ -40,6 +40,33 @@ Defaults to the Helm release namespace when gateway.namespace is empty.
 {{- end }}
 
 {{/*
+Resolved manager container image (repository:tag, or repository@digest when
+repository already carries an @digest).
+*/}}
+{{- define "sshgw.managerImage" -}}
+{{- $repo := .Values.manager.image.repository | default "controller" -}}
+{{- if contains "@" $repo -}}
+{{- $repo -}}
+{{- else -}}
+{{- printf "%s:%s" $repo (.Values.manager.image.tag | default .Chart.AppVersion) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Resolved gateway proxy container image. Defaults to the manager image because
+the same single binary provides both the controller and the native proxy engine.
+Ignores legacy sshpiper image defaults that may be carried over by
+`helm upgrade --reuse-values` from pre-native releases.
+*/}}
+{{- define "sshgw.gatewayImage" -}}
+{{- if and .Values.gateway.image (not (contains "sshpiper" (lower .Values.gateway.image))) -}}
+{{- .Values.gateway.image -}}
+{{- else -}}
+{{- include "sshgw.managerImage" . -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Resource name with proper truncation for Kubernetes 63-character limit.
 Takes a dict with:
   - .suffix: Resource name suffix (e.g., "metrics", "webhook")

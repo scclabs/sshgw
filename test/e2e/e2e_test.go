@@ -378,10 +378,15 @@ spec:
 				g.Expect(cmdErr).NotTo(HaveOccurred())
 				g.Expect(ep).To(Equal("ssh://e2e-alice@ssh.e2e.local:2222"))
 
-				script, cmdErr := utils.Run(kubectlCmd("get", "configmap", "sshgw-main", "-n", namespace,
-					"-o", `go-template={{ index .data "router.lua" }}`))
+				containerName, cmdErr := utils.Run(kubectlCmd("get", "deployment", "sshgw-main", "-n", namespace,
+					"-o", "jsonpath={.spec.template.spec.containers[0].name}"))
 				g.Expect(cmdErr).NotTo(HaveOccurred())
-				g.Expect(script).To(ContainSubstring("sshpiper_on_publickey"))
+				g.Expect(containerName).To(Equal("sshgw-proxy"))
+
+				probePath, cmdErr := utils.Run(kubectlCmd("get", "deployment", "sshgw-main", "-n", namespace,
+					"-o", "jsonpath={.spec.template.spec.containers[0].readinessProbe.httpGet.path}"))
+				g.Expect(cmdErr).NotTo(HaveOccurred())
+				g.Expect(probePath).To(Equal("/readyz"))
 
 				routesDat, cmdErr := utils.Run(kubectlCmd("get", "configmap", "sshgw-main", "-n", namespace,
 					"-o", `go-template={{ index .data "routes-00.dat" }}`))

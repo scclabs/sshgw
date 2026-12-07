@@ -51,7 +51,7 @@ func BenchmarkBuild_100Routes(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		plan := Build(testPrivateKey, routes)
+		plan := Build(routes)
 		if len(plan.Problems) != 0 {
 			b.Fatalf("unexpected problems: %v", plan.Problems)
 		}
@@ -63,7 +63,7 @@ func BenchmarkBuild_10000Routes(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		plan := Build(testPrivateKey, routes)
+		plan := Build(routes)
 		if len(plan.Problems) != 0 {
 			b.Fatalf("unexpected problems: %v", plan.Problems)
 		}
@@ -75,33 +75,9 @@ func BenchmarkBuild_20000UniqueKeys(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		plan := Build(testPrivateKey, routes)
+		plan := Build(routes)
 		if len(plan.Problems) != 0 {
 			b.Fatalf("unexpected problems: %v", plan.Problems)
-		}
-	}
-}
-
-func BenchmarkBuildAndMarshal_100Routes(b *testing.B) {
-	routes := benchRoutes(b, 100, false)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		plan := Build(testPrivateKey, routes)
-		if _, err := plan.Config.Marshal(); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkBuildAndMarshal_10000Routes(b *testing.B) {
-	routes := benchRoutes(b, 10000, false)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		plan := Build(testPrivateKey, routes)
-		if _, err := plan.Config.Marshal(); err != nil {
-			b.Fatal(err)
 		}
 	}
 }
@@ -111,71 +87,27 @@ func BenchmarkBuildAndMarshalSharded_10000Routes(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		plan := Build(testPrivateKey, routes)
-		if _, err := plan.Config.MarshalSharded(DefaultMaxShardBytes); err != nil {
+		plan := Build(routes)
+		if _, err := MarshalSharded(plan, DefaultMaxShardBytes); err != nil {
 			b.Fatal(err)
 		}
 	}
 }
 
-func BenchmarkValidateRoute(b *testing.B) {
-	routes := benchRoutes(b, 1, false)
-	r := routes[0]
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		if p, bad := ValidateRoute(r); bad {
-			b.Fatalf("unexpected problem: %+v", p)
-		}
-	}
-}
-
-func BenchmarkNormalizeAuthorizedKey(b *testing.B) {
-	_, pub, err := GenerateEd25519()
+func BenchmarkMarshalAndParseSharded_10000Routes(b *testing.B) {
+	routes := benchRoutes(b, 10000, false)
+	plan := Build(routes)
+	shards, err := MarshalSharded(plan, DefaultMaxShardBytes)
 	if err != nil {
 		b.Fatal(err)
 	}
-	line := pub + " user@host"
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := NormalizeAuthorizedKey(line); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkParseCIDRList(b *testing.B) {
-	raw := []string{"10.0.0.5/8", testAllowCIDR2, "10.1.0.9/16"}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		if _, err := ParseCIDRList(raw); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkBuildAndMarshalLuaSharded_10000Routes(b *testing.B) {
-	routes := benchRoutes(b, 10000, false)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		plan := Build(testPrivateKey, routes)
-		if _, err := MarshalLuaSharded(plan, DefaultMaxShardBytes); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkMarshalLuaSharded_10000Routes(b *testing.B) {
-	routes := benchRoutes(b, 10000, false)
-	plan := Build(testPrivateKey, routes)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		if _, err := MarshalLuaSharded(plan, DefaultMaxShardBytes); err != nil {
-			b.Fatal(err)
+		for _, s := range shards {
+			if _, parseErr := ParseShard(s.Data, s.Index); parseErr != nil {
+				b.Fatal(parseErr)
+			}
 		}
 	}
 }

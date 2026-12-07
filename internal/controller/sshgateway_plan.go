@@ -58,10 +58,6 @@ const (
 	msgGatewayNamespaceOnly   = "SSHGateways are served in the gateway namespace only"
 )
 
-func sshpiperIdentityKeyPath() string {
-	return sshpiperIdentityDir + "/" + sshgateway.SSHIdentityPrivateKeyKey
-}
-
 // parentVerdict is what one parentRef of an SSHRoute means for the route.
 type parentVerdict struct {
 	gateway types.NamespacedName
@@ -75,12 +71,14 @@ type parentVerdict struct {
 }
 
 type resolvedBackend struct {
-	addr         string
-	hostKey      ssh.PublicKey
-	externalName bool
-	svcDep       depState
-	hasSecretDep bool
-	secDep       depState
+	addr                 string
+	hostKey              ssh.PublicKey
+	hostKeyErr           string
+	hostKeyInlineInvalid bool
+	externalName         bool
+	svcDep               depState
+	hasSecretDep         bool
+	secDep               depState
 }
 
 type resolvedAuthKeys struct {
@@ -311,10 +309,11 @@ func ownsClass(ctx context.Context, c client.Reader, class string) (bool, error)
 }
 
 // ownsClassScoped skips cluster-scoped SSHGatewayClass lookups in
-// single-namespace mode (watchNamespace != "").
+// single-namespace mode (watchNamespace != ""), owning only gateways with an
+// empty gatewayClassName so foreign gateway classes are never hijacked.
 func ownsClassScoped(ctx context.Context, c client.Reader, watchNamespace, class string) (bool, error) {
 	if watchNamespace != "" {
-		return true, nil
+		return class == "", nil
 	}
 	return ownsClass(ctx, c, class)
 }
@@ -350,18 +349,6 @@ func isUnresolvedReason(reason string) bool {
 	case sshgateway.ReasonBackendNotFound,
 		sshgateway.ReasonHostKeyNotFound,
 		sshgateway.ReasonRefNotPermitted,
-		sshgateway.ReasonAuthorizedKeysSourceNotFound:
-		return true
-	default:
-		return false
-	}
-}
-
-func reasonReservesUsername(reason string) bool {
-	switch reason {
-	case sshgateway.ReasonDisabled,
-		sshgateway.ReasonBackendNotFound,
-		sshgateway.ReasonHostKeyNotFound,
 		sshgateway.ReasonAuthorizedKeysSourceNotFound:
 		return true
 	default:
@@ -414,10 +401,9 @@ func planSSHGatewayWithCache(
 	now time.Time,
 	stateCache *GatewayStateCache,
 ) (gatewayPlanResult, error) {
-	keyPath := sshpiperIdentityKeyPath()
 	if len(gw.Spec.Listeners) == 0 {
 		return gatewayPlanResult{
-			plan: sshgateway.Build(keyPath, nil),
+			plan: sshgateway.Build(nil),
 		}, nil
 	}
 	gwKey := client.ObjectKeyFromObject(gw)
@@ -430,7 +416,7 @@ func planSSHGatewayWithCache(
 	parsedSelector, err := validateAllowedRoutes(listener)
 	if err != nil {
 		return gatewayPlanResult{
-			plan: sshgateway.Build(keyPath, nil),
+			plan: sshgateway.Build(nil),
 		}, nil
 	}
 
@@ -513,7 +499,7 @@ func planSSHGatewayWithCache(
 		}
 	}
 
-	plan := sshgateway.Build(keyPath, attached)
+	plan := sshgateway.Build(attached)
 	backendNS := collectAcceptedBackendNamespaces(attached, plan)
 	res := gatewayPlanResult{
 		plan:              plan,
@@ -893,7 +879,11 @@ func evaluateRuleRefProblem(rule *sshgateway.Rule, extName string) sshgateway.Pr
 		return sshgateway.Problem{Reason: sshgateway.ReasonBackendNotFound, Message: msg}
 	}
 	if rule.HostKey == nil {
-		return sshgateway.Problem{Reason: sshgateway.ReasonHostKeyNotFound, Message: "the backend has no SSH host key"}
+		msg := "the backend has no SSH host key"
+		if rule.HostKeyError != "" {
+			msg = rule.HostKeyError
+		}
+		return sshgateway.Problem{Reason: sshgateway.ReasonHostKeyNotFound, Message: msg}
 	}
 	if rule.AuthKeysSourceError != "" {
 		return sshgateway.Problem{
@@ -1062,8 +1052,8 @@ func checkUsernameConflictO1(
 		compRoutes = append(compRoutes, gwRoute)
 	}
 
-	plan := sshgateway.Build(sshpiperIdentityKeyPath(), compRoutes)
-	claimed := claimedUsernamesFromPlan(compRoutes, plan)
+	plan := sshgateway.Build(compRoutes)
+	claimed := plan.ClaimedUsernames
 	for i := range rules {
 		if rules[i].Disabled {
 			continue
@@ -1165,24 +1155,6 @@ func collectOlderConflictComponent(
 	return component, earliestExpiry, nil
 }
 
-func claimedUsernamesFromPlan(routes []sshgateway.Route, plan sshgateway.Plan) map[string]bool {
-	claimed := make(map[string]bool, len(routes))
-	for i := range routes {
-		cr := &routes[i]
-		prob, rejected := plan.Problems[cr.Namespace+"/"+cr.Name]
-		if !rejected || (!cr.Expired && (cr.ReserveOnly || reasonReservesUsername(prob.Reason))) {
-			for j := range cr.Rules {
-				for _, u := range cr.Rules[j].Usernames {
-					if sshgateway.IsValidUsername(u) {
-						claimed[u] = true
-					}
-				}
-			}
-		}
-	}
-	return claimed
-}
-
 func routeSortsBefore(a, b *v1.SSHRoute) bool {
 	if c := a.CreationTimestamp.Compare(b.CreationTimestamp.Time); c != 0 {
 		return c < 0
@@ -1233,15 +1205,17 @@ func resolveRulesDetailed(
 			ref := r.BackendRefs[0]
 			bNS := backendNamespace(route.Namespace, ref)
 			rule.BackendRef = backendKey(bNS, ref.Name)
-			addr, key, refNotPermitted, isExternalName, err := resolveRuleBackend(
+			rb, refNotPermitted, err := resolveRuleBackend(
 				ctx, c, gatewayNamespace, watchNamespace, route.Namespace, bNS, ref, backendCache, grantCache, depCache, depRec,
 			)
 			if err != nil {
 				return nil, nil, time.Time{}, err
 			}
 			rule.RefNotPermitted = refNotPermitted
-			rule.Backend, rule.BackendUser, rule.HostKey = addr, ref.Username, key
-			if isExternalName {
+			rule.Backend, rule.BackendUser, rule.HostKey = rb.addr, ref.Username, rb.hostKey
+			rule.HostKeyError = rb.hostKeyErr
+			rule.HostKeyInlineInvalid = rb.hostKeyInlineInvalid
+			if rb.externalName {
 				if extNames == nil {
 					extNames = make(map[int]string, 1)
 				}
@@ -1355,7 +1329,7 @@ func resolveRuleBackend(
 	grantCache map[string][]v1.SSHReferenceGrant,
 	depCache *depLookupCache,
 	depRec *routeDepRecorder,
-) (string, ssh.PublicKey, bool, bool, error) {
+) (resolvedBackend, bool, error) {
 	port := ref.Port
 	if port == 0 {
 		port = sshPort
@@ -1366,11 +1340,11 @@ func resolveRuleBackend(
 			grantCache, depCache, depRec,
 		)
 		if err != nil {
-			return "", nil, false, false, err
+			return resolvedBackend{}, false, err
 		}
 		if !permitted {
 			// Never probe the target Service or Secret when unpermitted to prevent existence oracles.
-			return "", nil, true, false, nil
+			return resolvedBackend{}, true, nil
 		}
 	}
 	svcKey := types.NamespacedName{Namespace: targetNS, Name: ref.Name}
@@ -1382,20 +1356,20 @@ func resolveRuleBackend(
 			if rb.hasSecretDep {
 				depRec.add(depKindSecret, secKey, rb.secDep)
 			}
-			return rb.addr, rb.hostKey, false, rb.externalName, nil
+			return rb, false, nil
 		}
 		rb, err := resolveBackend(ctx, c, targetNS, ref, depCache, depRec)
 		if err != nil {
-			return "", nil, false, false, err
+			return resolvedBackend{}, false, err
 		}
 		backendCache[cacheKey] = rb
-		return rb.addr, rb.hostKey, false, rb.externalName, nil
+		return rb, false, nil
 	}
 	rb, err := resolveBackend(ctx, c, targetNS, ref, depCache, depRec)
 	if err != nil {
-		return "", nil, false, false, err
+		return resolvedBackend{}, false, err
 	}
-	return rb.addr, rb.hostKey, false, rb.externalName, nil
+	return rb, false, nil
 }
 
 func isReferencePermitted(
@@ -1671,7 +1645,12 @@ func resolveBackend(
 	if ref.HostKey != "" {
 		key, err := sshgateway.ParsePublicKey(ref.HostKey)
 		if err != nil {
-			return resolvedBackend{addr: addr, svcDep: svcSt}, nil
+			return resolvedBackend{
+				addr:                 addr,
+				hostKeyErr:           fmt.Sprintf("inline hostKey is invalid: %v", err),
+				hostKeyInlineInvalid: true,
+				svcDep:               svcSt,
+			}, nil
 		}
 		return resolvedBackend{addr: addr, hostKey: key, svcDep: svcSt}, nil
 	}
@@ -1697,7 +1676,13 @@ func resolveBackend(
 
 	key, err := sshgateway.ParseHostKey(sec.Data[sshgateway.SSHHostKeyKey])
 	if err != nil {
-		return resolvedBackend{addr: addr, svcDep: svcSt, hasSecretDep: true, secDep: secSt}, nil
+		return resolvedBackend{
+			addr:         addr,
+			hostKeyErr:   fmt.Sprintf("backend host key Secret %q is invalid: %v", sec.Name, err),
+			svcDep:       svcSt,
+			hasSecretDep: true,
+			secDep:       secSt,
+		}, nil
 	}
 	return resolvedBackend{addr: addr, hostKey: key, svcDep: svcSt, hasSecretDep: true, secDep: secSt}, nil
 }
@@ -2101,6 +2086,9 @@ func requestsWithConflictingRoutes(ctx context.Context, c client.Reader, items [
 	return reqs
 }
 
+// appendConflictingUserRoutes traverses the full username-overlap connected
+// component via BFS so transitive multi-hop conflict chains (e.g. R1{u1} ->
+// R2{u1,u2} -> R3{u2}) always reconcile together when an upstream route changes.
 func appendConflictingUserRoutes(
 	ctx context.Context,
 	c client.Reader,
@@ -2110,25 +2098,36 @@ func appendConflictingUserRoutes(
 	list *v1.SSHRouteList,
 	reqs []reconcile.Request,
 ) []reconcile.Request {
-	for i := range route.Spec.Rules {
-		for _, m := range route.Spec.Rules[i].Matches {
-			if m.Username == "" {
-				continue
-			}
-			if _, visited := seenUsers[m.Username]; visited {
-				continue
-			}
-			seenUsers[m.Username] = struct{}{}
-			if err := c.List(ctx, list, client.MatchingFields{indexRouteUsername: m.Username}); err != nil {
-				logf.FromContext(ctx).Error(err, "Failed to list SSHRoutes for username")
-				return reqs
-			}
-			for j := range list.Items {
-				k := client.ObjectKeyFromObject(&list.Items[j])
-				if _, exists := seenRoutes[k]; !exists {
-					seenRoutes[k] = struct{}{}
-					reqs = append(reqs, reconcile.Request{NamespacedName: k})
+	var userQueue []string
+	enqueueUsers := func(r *v1.SSHRoute) {
+		for i := range r.Spec.Rules {
+			for _, m := range r.Spec.Rules[i].Matches {
+				if m.Username == "" {
+					continue
 				}
+				if _, visited := seenUsers[m.Username]; !visited {
+					seenUsers[m.Username] = struct{}{}
+					userQueue = append(userQueue, m.Username)
+				}
+			}
+		}
+	}
+	enqueueUsers(route)
+
+	for len(userQueue) > 0 {
+		u := userQueue[0]
+		userQueue = userQueue[1:]
+		if err := c.List(ctx, list, client.MatchingFields{indexRouteUsername: u}); err != nil {
+			logf.FromContext(ctx).Error(err, "Failed to list SSHRoutes for username")
+			return reqs
+		}
+		for j := range list.Items {
+			other := &list.Items[j]
+			k := client.ObjectKeyFromObject(other)
+			if _, exists := seenRoutes[k]; !exists {
+				seenRoutes[k] = struct{}{}
+				reqs = append(reqs, reconcile.Request{NamespacedName: k})
+				enqueueUsers(other)
 			}
 		}
 	}

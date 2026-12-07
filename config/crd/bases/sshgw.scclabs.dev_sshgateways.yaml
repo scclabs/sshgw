@@ -36,9 +36,9 @@ spec:
       openAPIV3Schema:
         description: |-
           SSHGateway is an entry point for SSH into backend Services, modelled on
-          the Gateway API Gateway. The operator runs sshpiper for it; sshpiper routes
-          each connection by username to the SSHRoute that matches, and authenticates
-          the client with the route's authorized keys.
+          the Gateway API Gateway. The operator runs the native sshgw proxy for it;
+          the proxy routes each connection by username to the SSHRoute that matches,
+          and authenticates the client with the route's authorized keys.
 
           Gateways live in the gateway namespace. Routes attach from permitted
           namespaces when the listener's allowedRoutes admits them.
@@ -979,16 +979,15 @@ spec:
               allowedCIDRs:
                 description: |-
                   allowedCIDRs restricts incoming client source IPv4/IPv6 CIDRs at the
-                  gateway level, enforced fail-closed by router.lua in
-                  sshpiper_on_new_connection (works with LoadBalancer, NodePort, and
-                  ClusterIP + PROXY protocol). Empty allows all sources not matched by
-                  deniedCIDRs.
+                  gateway level, enforced fail-closed by the sshgw proxy before
+                  authentication (works with LoadBalancer, NodePort, and ClusterIP + PROXY
+                  protocol). Empty allows all sources not matched by deniedCIDRs.
                 items:
                   type: string
                 maxItems: 64
                 type: array
               audit:
-                description: audit configures sshpiperd session screen recording.
+                description: audit configures sshgw proxy session screen recording.
                 properties:
                   emptyDir:
                     description: |-
@@ -1006,7 +1005,7 @@ spec:
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
                   enabled:
-                    description: enabled turns on sshpiperd session screen recording
+                    description: enabled turns on sshgw proxy session screen recording
                       when true.
                     type: boolean
                   format:
@@ -1039,13 +1038,13 @@ spec:
                     && self.emptyDir))'
               bannerText:
                 description: bannerText sets the SSH pre-authentication banner sent
-                  by sshpiperd.
+                  by the sshgw proxy.
                 maxLength: 4096
                 type: string
               deniedCIDRs:
                 description: |-
                   deniedCIDRs blocks incoming client source IPv4/IPv6 CIDRs at the gateway
-                  level, enforced fail-closed by router.lua in sshpiper_on_new_connection
+                  level, enforced fail-closed by the sshgw proxy before authentication
                   (takes precedence over allowedCIDRs).
                 items:
                   type: string
@@ -1081,8 +1080,8 @@ spec:
                 maxLength: 253
                 type: string
               failToBan:
-                description: failToBan configures the sshpiperd failtoban brute-force
-                  protection plugin.
+                description: failToBan configures built-in brute-force protection
+                  on the sshgw proxy.
                 properties:
                   banDuration:
                     default: 60m
@@ -1092,13 +1091,13 @@ spec:
                     type: string
                   enabled:
                     description: |-
-                      enabled turns on the failtoban plugin to temporarily ban client IPs after
-                      repeated authentication failures.
+                      enabled turns on temporary client IP banning after repeated
+                      authentication failures.
                     type: boolean
                   ignoreIPs:
                     description: |-
-                      ignoreIPs lists client IPs or CIDRs exempt from banning. Loopback addresses
-                      and the node host IP are always ignored automatically.
+                      ignoreIPs lists client IPs or CIDRs exempt from banning. Loopback
+                      addresses are always ignored automatically.
                     items:
                       type: string
                     maxItems: 64
@@ -1124,8 +1123,8 @@ spec:
                 maxLength: 253
                 type: string
               imagePullSecrets:
-                description: imagePullSecrets lists Secrets used to pull the sshpiper
-                  container image.
+                description: imagePullSecrets lists Secrets used to pull the sshgw
+                  proxy container image.
                 items:
                   description: |-
                     LocalObjectReference contains enough information to let you locate the
@@ -1165,8 +1164,8 @@ spec:
                 - RequireDualStack
                 type: string
               listeners:
-                description: listeners of the gateway. sshpiper serves one port, so
-                  exactly one.
+                description: listeners of the gateway. Currently exactly one SSH listener
+                  is supported.
                 items:
                   description: SSHListener is a port the gateway accepts SSH connections
                     on.
@@ -1295,8 +1294,8 @@ spec:
                 type: array
               logLevel:
                 default: info
-                description: logLevel sets the sshpiperd log verbosity. Defaults to
-                  info.
+                description: logLevel sets the sshgw proxy log verbosity. Defaults
+                  to info.
                 enum:
                 - debug
                 - info
@@ -1309,25 +1308,29 @@ spec:
                 type: string
               metrics:
                 description: |-
-                  metrics configures the sshpiperd Prometheus metrics plugin and its internal
-                  ClusterIP Service.
+                  metrics configures the sshgw proxy Prometheus metrics endpoint and its
+                  internal ClusterIP Service.
                 properties:
                   collectPipeCreateErrors:
-                    description: collectPipeCreateErrors records metrics when sshpiper
-                      fails to create a pipe.
+                    description: |-
+                      collectPipeCreateErrors is retained for API compatibility; the native
+                      sshgw proxy always exposes low-cardinality route and connection metrics
+                      when metrics are enabled.
                     type: boolean
                   collectUpstreamAuthFailures:
-                    description: collectUpstreamAuthFailures records metrics when
-                      upstream authentication fails.
+                    description: |-
+                      collectUpstreamAuthFailures is retained for API compatibility; the native
+                      sshgw proxy always exposes low-cardinality upstream authentication
+                      failure metrics when metrics are enabled.
                     type: boolean
                   enabled:
                     description: |-
-                      enabled runs the sshpiperd metrics plugin and exposes it via an internal
-                      ClusterIP Service.
+                      enabled enables the sshgw proxy Prometheus metrics endpoint and exposes
+                      it via an internal ClusterIP Service.
                     type: boolean
                   port:
                     default: 9000
-                    description: port the sshpiperd metrics HTTP endpoint listens
+                    description: port the sshgw proxy metrics HTTP endpoint listens
                       on. Defaults to 9000.
                     format: int32
                     maximum: 65535
@@ -1840,8 +1843,8 @@ spec:
                     type: boolean
                   readHeaderTimeout:
                     description: |-
-                      readHeaderTimeout bounds how long sshpiperd waits to read the PROXY header
-                      (must be > 0 and <= 30s when set).
+                      readHeaderTimeout bounds how long the sshgw proxy waits to read the PROXY
+                      header (must be > 0 and <= 30s when set).
                     type: string
                 type: object
                 x-kubernetes-validations:
@@ -1851,18 +1854,17 @@ spec:
                     && size(self.allowedAddresses) > 0)'
               rateLimit:
                 description: |-
-                  rateLimit configures bounded-memory per-IP connection rate limiting in
-                  router.lua's sshpiper_on_new_connection callback.
+                  rateLimit configures bounded-memory per-IP connection rate limiting on
+                  the sshgw proxy.
                 properties:
                   enabled:
                     description: enabled turns on per-IP connection rate limiting
-                      in router.lua.
+                      on the sshgw proxy.
                     type: boolean
                   ignoreIPs:
                     description: |-
                       ignoreIPs lists client IPs or CIDRs exempt from rate limiting. Loopback
-                      addresses (127.0.0.1/32, ::1/128) and the node host IP are always ignored
-                      automatically so kubelet probes are never throttled.
+                      addresses (127.0.0.1/32, ::1/128) are always ignored automatically.
                     items:
                       type: string
                     maxItems: 64
@@ -1879,8 +1881,8 @@ spec:
                   maxTrackedIPs:
                     default: 8192
                     description: |-
-                      maxTrackedIPs caps the in-memory tracking table size in router.lua to
-                      prevent OOM under botnet random-IP floods. Defaults to 8192.
+                      maxTrackedIPs caps the in-memory tracking table size in the sshgw proxy
+                      to prevent OOM under botnet random-IP floods. Defaults to 8192.
                     format: int32
                     maximum: 65536
                     minimum: 64
@@ -1893,15 +1895,15 @@ spec:
                 type: object
               replicas:
                 default: 1
-                description: replicas is the number of sshpiper gateway pods to run.
-                  Defaults to 1.
+                description: replicas is the number of sshgw proxy gateway pods to
+                  run. Defaults to 1.
                 format: int32
                 maximum: 32
                 minimum: 1
                 type: integer
               resources:
                 description: |-
-                  resources sets compute resource requests and limits for the sshpiper container.
+                  resources sets compute resource requests and limits for the sshgw-proxy container.
                   Defaults to lightweight requests/limits when omitted.
                 properties:
                   claims:
@@ -2310,12 +2312,12 @@ spec:
               configShards:
                 description: |-
                   configShards is the number of ConfigMap shards holding the rendered
-                  sshpiperd routing configuration.
+                  sshgw proxy routing configuration.
                 format: int32
                 type: integer
               configSizeBytes:
                 description: |-
-                  configSizeBytes is the total byte size of the rendered sshpiperd routing
+                  configSizeBytes is the total byte size of the rendered sshgw proxy routing
                   configuration across all shards.
                 format: int64
                 type: integer

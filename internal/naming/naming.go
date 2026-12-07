@@ -31,7 +31,7 @@ const (
 	// operator-managed gateway resources to skip redundant applies.
 	AnnotationSpecHash = "sshgw.scclabs.dev/spec-hash"
 	// AnnotationHostKeyHash records a hash of the mounted gateway host keys on
-	// the sshpiper Pod template so rotated host keys trigger a rollout.
+	// the gateway proxy Pod template so rotated host keys trigger a rollout.
 	AnnotationHostKeyHash = "sshgw.scclabs.dev/hostkey-hash"
 	// AnnotationConfigHash records a hash of rendered gateway routing config on
 	// sharded ConfigMaps for fast drift comparison.
@@ -52,8 +52,8 @@ const SSHIdentitySecretName = "sshgw-identity"
 // the sshd behind it. The gateway pins that key from it.
 func SSHHostKeySecret(service string) string { return service + "-hostkey" }
 
-// SSHGatewayName is the name of the sshpiper Deployment, Service and
-// ConfigMap of an SSHGateway.
+// SSHGatewayName is the name of the proxy Deployment, Service, and
+// primary ConfigMap of an SSHGateway.
 func SSHGatewayName(gateway string) string { return "sshgw-" + gateway }
 
 // SSHGatewayMetricsServiceName is the name of the internal ClusterIP Service

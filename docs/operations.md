@@ -44,9 +44,9 @@ kubectl -n demo describe sshroute app-ssh
 kubectl -n sshgw-system get events --field-selector reportingComponent=sshgw --sort-by=.lastTimestamp
 ```
 
-## 查看分片路由表与 Lua 路由脚本
+## 查看分片路由表
 
-分片 0（`sshgw-<gateway>`）包含纯公钥路由脚本 `router.lua` 与主路由分片 `routes-00.dat`（含网关级 `G` 元数据、去重公钥表 `K`、主机密钥表 `H` 与路由/CIDR 条目 `R`），后续分片（`sshgw-<gateway>-shard-1..N-1`）分别包含 `routes-01.dat..routes-31.dat`。所有分片槽位已通过 `optional: true` 预投影到 Deployment 卷中，数据面每秒按分片首行 SHA-256 修订哈希增量热重载，分片数扩缩与路由变更均**不会重启 Pod**：
+分片 0（`sshgw-<gateway>`）包含主路由分片 `routes-00.dat`（含网关级 `G` 元数据、可选限流行 `L`、去重 Base64 公钥表 `K`、规范主机公钥表 `H`、访问策略表 `P` 与路由/CIDR 条目 `R`），后续分片（`sshgw-<gateway>-shard-1..N-1`）分别包含 `routes-01.dat..routes-31.dat`（含分片校验头 `S`）。所有分片槽位已通过 `optional: true` 预投影到 Deployment 卷中，原生 `sshgw-proxy` 每 2 秒按分片首行 SHA-256 修订哈希无锁增量热重载（带 90s 多分片同步漂移 LKG 宽限窗），分片数扩缩与路由变更均**不会重启 Pod**：
 
 ```bash
 # 查看主分片紧凑路由与 CIDR 数据表（routes-00.dat）
@@ -76,7 +76,7 @@ kubectl -n sshgw-system get configmap -l sshgw.scclabs.dev/ssh-gateway=main,sshg
    kubectl -n sshgw-system annotate secret sshgw-identity \
      sshgw.scclabs.dev/rotate-identity=promote --overwrite
    ```
-   在 `Secret/sshgw-identity` 上确认 `IdentityKeyPromoted` 事件与 `identity-rotation-phase=promoted`；kubelet 同步挂载后，`router.lua` 每 5 秒自动热重载身份私钥（零 Pod 重启），新建立的 SSH 连接自动使用 K2 登录后端。
+   在 `Secret/sshgw-identity` 上确认 `IdentityKeyPromoted` 事件与 `identity-rotation-phase=promoted`；kubelet 同步挂载后，`sshgw-proxy` 每 2 秒自动热重载身份私钥（零 Pod 重启），新建立的 SSH 连接自动使用 K2 登录后端。
 
 3. **清理阶段（`finalize`）**：确认业务稳定后移除旧密钥 K1，结束轮换：
    ```bash
@@ -92,17 +92,17 @@ kubectl -n sshgw-system get configmap -l sshgw.scclabs.dev/ssh-gateway=main,sshg
 OpenSSH 与 Go `ssh.ServerConfig.AddHostKey` 为每种主机密钥算法仅保留一把密钥。由于主密钥 `sshgw-<gateway>-hostkey` 为 `ed25519`，`extraHostKeySecretName` **必须使用不同算法**（ECDSA 或 RSA；传入 `ed25519` 会被控制器拒绝以避免静默覆盖主密钥），作为零中断切换的过渡密钥：
 
 1. 在网关命名空间创建 `type: Opaque` 的附加主机密钥 Secret（例如使用 `ssh-keygen -t ecdsa -b 256` 生成 ECDSA 或 RSA 私钥，存入键名 `ssh_host_ecdsa_key` 或 `ssh_host_rsa_key`，亦兼容旧键名 `ssh_host_ed25519_key`；Secret 名称不得为 `sshgw-identity` 或 `sshgw-<gateway>-hostkey`）。
-2. 在 `SSHGateway.spec.extraHostKeySecretName` 中引用该 Secret：网关通过 `--server-key /etc/sshpiper/ssh_host_*` 同时对外提供主 `ed25519` 与附加 `ECDSA`/`RSA` 两把主机密钥，Pod 模板自动更新 `sshgw.scclabs.dev/hostkey-hash` 触发滚动生效，`status.extraHostKeyFingerprint` 公布附加密钥指纹，客户端可先将附加算法指纹加入 `known_hosts`。
-3. 如需轮换主 `ed25519` 密钥：待客户端完成附加算法指纹信任后，用新 `ed25519` 私钥替换 `sshgw-<gateway>-hostkey` 的 `ssh_host_ed25519_key`。控制器检测到指纹变化后会自动更新 Pod 模板上的 `sshgw.scclabs.dev/hostkey-hash` 触发滚动更新（无需手工 `kubectl rollout restart`）；待客户端更新新 `ed25519` 指纹后，再清空 `spec.extraHostKeySecretName`。
+2. 在 `SSHGateway.spec.extraHostKeySecretName` 中引用该 Secret：控制器将其与主密钥一并挂载至 `/etc/sshgw/hostkeys`，`sshgw-proxy` 同时对外提供主 `ed25519` 与附加 `ECDSA`/`RSA` 两把主机密钥并自动更新 `sshgw.scclabs.dev/hostkey-hash` 触发滚动生效，`status.extraHostKeyFingerprint` 公布附加密钥指纹，客户端可先将附加算法指纹加入 `known_hosts`。
+3. 如需轮换主 `ed25519` 密钥：待客户端完成附加算法指纹信任后，用新 `ed25519` 私钥替换 `sshgw-<gateway>-hostkey` 的 `ssh_host_ed25519_key`。数据面既支持热重载，控制器检测到指纹变化后也会自动更新 Pod 模板上的 `sshgw.scclabs.dev/hostkey-hash` 触发滚动更新（无需手工 `kubectl rollout restart`）；待客户端更新新 `ed25519` 指纹后，再清空 `spec.extraHostKeySecretName`。
 
 ## 安全、审计与大规模调优
 
-- **`externalTrafficPolicy: Local`（来源 CIDR ACL、`SSHAccessPolicy`、`rateLimit` 与 `failToBan` 必需）**：网关级 `allowedCIDRs`/`deniedCIDRs`、目标命名空间 `SSHAccessPolicy`、`SSHRoute` 规则 CIDR（均由 `router.lua` fail-closed 强制执行）、`rateLimit` 以及 `failToBan` 均依赖真实客户端源 IP。对于 `LoadBalancer`/`NodePort` Service 必须保持 `externalTrafficPolicy: Local`（默认）；若设为 `Cluster`，kube-proxy 会将来源 IP SNAT 为节点 IP，导致 CIDR ACL 误拦截/误放行以及 `rateLimit`/`failToBan` 误封节点 IP。若网关位于 L4 负载均衡器或代理之后（如 `ClusterIP` 配合上游代理），请启用 `spec.proxyProtocol` 并配置可信代理网段 `allowedAddresses`。
-- **公网抗扫描基线（单公网入口推荐）**：公网暴露的 `SSHGateway` 建议开启 `spec.rateLimit`（例如 `maxConnections: 20, window: 1m, maxTrackedIPs: 8192`，自动豁免 `127.0.0.1/32`、`::1/128` 与 `$(HOST_IP)`）、`spec.failToBan`、`spec.networkPolicy.enabled: true`，将 `spec.loginGraceTime` 收紧至 `10s`–`15s`，并适当上调 `spec.resources`（如 `requests: 100m/64Mi`、`limits: 1000m/256Mi`）与 `replicas >= 2`；可随时通过 `SSHGateway.spec.deniedCIDRs` 在 `sshpiper_on_new_connection` 极早期秒级封禁恶意扫描网段；需按命名空间管控来源 IP 时，在目标后端命名空间创建 `SSHAccessPolicy`（支持 `expiresAt` 临时放行，全部过期后自动 fail-closed）。
-- **`failToBan`**：已自动将 `127.0.0.1/32`、`::1/128` 及节点 `$(HOST_IP)` 加入白名单以保护 kubelet TCP 探针；如前端存在共享 NAT 出口 IP 或双栈辅助节点 IP，建议先开启 `logOnly: true` 观察日志或将其加入 `ignoreIPs`。
-- **`proxyProtocol`**：仅在上游四层代理（如 HAProxy、NLB、Nginx Stream）确实发送 PROXY protocol 头时启用，并将代理源网段填入 `allowedAddresses`；启用后绕过代理的直连握手会失败。
-- **`audit` 会话录屏**：录屏保存在容器 `/var/log/sshpiper/recordings`（`usernameAsSubdir: true` 时按用户名分子目录），`asciicast` 可用 `asciinema play` 回放，`typescript` 可用 `scriptreplay` 回放。生产持久化请使用 `persistentVolumeClaimName`（多副本需 `ReadWriteMany` PVC；单副本挂 PVC 时 Deployment 自动采用 `Recreate` 策略）。
-- **`networkPolicy`**：开启后自动放行 SSH 端口入站、指标端口入站（`metricsIngressFrom` 留空时默认仅放行网关自身命名空间）与 DNS 出站（TCP/UDP `53` 与 `5353`，兼容 CoreDNS 与 NodeLocal DNSCache）；未配置 `egressTo` 时仅放行当前已规划的后端命名空间（不按 Service 端口过滤，确保 Cilium/Calico 等 post-DNAT CNI 下非 22 Pod `targetPort` 正常连通），配置 `egressTo` 将替换默认后端出站目标（DNS 保持放行）。
+- **`externalTrafficPolicy: Local`（来源 CIDR ACL、`SSHAccessPolicy`、`rateLimit` 与 `failToBan` 必需）**：网关级 `allowedCIDRs`/`deniedCIDRs`、目标命名空间 `SSHAccessPolicy`、`SSHRoute` 规则 CIDR（均由 `sshgw-proxy` fail-closed 强制执行）、`rateLimit` 以及 `failToBan` 均依赖真实客户端源 IP。对于 `LoadBalancer`/`NodePort` Service 必须保持 `externalTrafficPolicy: Local`（默认）；若设为 `Cluster`，kube-proxy 会将来源 IP SNAT 为节点 IP，导致 CIDR ACL 误拦截/误放行以及 `rateLimit`/`failToBan` 误封节点 IP。若网关位于 L4 负载均衡器或代理之后（如 `ClusterIP` 配合上游代理），请启用 `spec.proxyProtocol` 并配置可信代理网段 `allowedAddresses`。
+- **公网抗扫描基线（单公网入口推荐）**：公网暴露的 `SSHGateway` 建议开启 `spec.rateLimit`（例如 `maxConnections: 20, window: 1m, maxTrackedIPs: 8192`，按 IPv4 `/32`、IPv6 `/64` 聚合计数并自动豁免 `127.0.0.1/32` 与 `::1/128`）、`spec.failToBan`、`spec.networkPolicy.enabled: true`，将 `spec.loginGraceTime` 收紧至 `10s`–`15s`，并适当上调 `spec.resources`（如 `requests: 100m/64Mi`、`limits: 1000m/256Mi`）与 `replicas >= 2`；可随时通过 `SSHGateway.spec.deniedCIDRs` 在认证前秒级封禁恶意扫描网段；需按命名空间管控来源 IP 时，在目标后端命名空间创建 `SSHAccessPolicy`（支持 `expiresAt` 临时放行，全部过期后自动 fail-closed）。
+- **`failToBan`**：健康探针已独立至专用 HTTP `/healthz` & `/readyz` 端口（默认 `18081`），kubelet 探针不会触发任何 SSH 认证日志或封禁计数，`127.0.0.1/32` 与 `::1/128` 自动豁免；如前端存在共享 NAT 出口 IP，建议先开启 `logOnly: true` 观察日志或将其加入 `ignoreIPs`。
+- **`proxyProtocol`**：仅在上游四层代理（如 HAProxy、NLB、Nginx Stream）确实发送 PROXY protocol v1/v2 头时启用，并将代理源网段填入 `allowedAddresses`；启用后绕过代理或来自未授权源的直连握手会立即 fail-closed 拒绝。
+- **`audit` 会话录屏**：录屏通过 `os.Root` 沙箱隔离写入容器 `/var/log/sshgw/recordings`（`usernameAsSubdir: true` 时按用户名分子目录），`asciicast` v2 可用 `asciinema play` 回放，`typescript` 可用 `scriptreplay` 回放。生产持久化请使用 `persistentVolumeClaimName`（多副本需 `ReadWriteMany` PVC；单副本挂 PVC 时 Deployment 自动采用 `Recreate` 策略）。
+- **`networkPolicy`**：开启后自动放行 SSH 端口入站、专用 HTTP 探针端口入站（默认 `18081`）、指标端口入站（`metricsIngressFrom` 留空时默认仅放行网关自身命名空间）与 DNS 出站（TCP/UDP `53` 与 `5353`，兼容 CoreDNS 与 NodeLocal DNSCache）；未配置 `egressTo` 时仅放行当前已规划的后端命名空间（不按 Service 端口过滤，确保 Cilium/Calico 等 post-DNAT CNI 下非 22 Pod `targetPort` 正常连通），配置 `egressTo` 将替换默认后端出站目标（DNS 保持放行）。
 - **大规模集群并发与 API 限流调优**：当单集群路由数量达到数千至数万条或多网关并行时，可按需调高控制器参数：
   - `--gateway-max-concurrent-reconciles`（Chart `manager.gatewayMaxConcurrentReconciles`，默认 `4`）控制多网关并发规划数；
   - `--max-concurrent-reconciles`（默认 `8`）控制 `SSHRoute` 状态调谐并发数；
@@ -113,12 +113,12 @@ OpenSSH 与 Go `ssh.ServerConfig.AddHostKey` 为每种主机密钥算法仅保�
 | 现象 | 排查方向 |
 | --- | --- |
 | `ssh: handshake failed: no matching keys` / `Permission denied` | 客户端公钥是否在 `authorizedKeys` 或 `authorizedKeysFrom` 中；是否被 `failToBan` 临时封禁。 |
-| 连接被 Lua 路由/CIDR ACL/限流拒绝 | 查看 `kubectl -n sshgw-system logs deploy/sshgw-<gateway>` 与分片 `routes-00.dat`（含 `G`/`L`/`P`/`R` 记录）；核对网关级 `allowedCIDRs`/`deniedCIDRs`/`rateLimit`、目标命名空间 `kubectl get sap -n <backend-ns>`（注意 `AllowList` 所有临时 `expiresAt` 过期或配置非法时会输出 `P ... NONE` 强制 fail-closed）以及路由级 `allowedCIDRs`/`deniedCIDRs`；若经 `Cluster` 流量策略或未启用 `proxyProtocol` 导致看到节点/代理 IP，请切换 `externalTrafficPolicy: Local` 或启用 `proxyProtocol`。 |
-| 连接被拒绝或握手超时 | `kubectl -n sshgw-system logs deploy/sshgw-<gateway>`；确认 `SSHGateway` 为 `Ready=True`、Service 有地址；若启用 `proxyProtocol`，核对上游代理源 IP 是否在 `allowedAddresses` 且确实发送了 PROXY 头。 |
+| 连接被代理 CIDR ACL / 限流拒绝 | 查看 `kubectl -n sshgw-system logs deploy/sshgw-<gateway>` 与分片 `routes-00.dat`（含 `G`/`L`/`P`/`R` 记录）；核对网关级 `allowedCIDRs`/`deniedCIDRs`/`rateLimit`、目标命名空间 `kubectl get sap -n <backend-ns>`（注意 `AllowList` 所有临时 `expiresAt` 过期或配置非法时会输出 `P ... NONE` 强制 fail-closed）以及路由级 `allowedCIDRs`/`deniedCIDRs`；若经 `Cluster` 流量策略或未启用 `proxyProtocol` 导致看到节点/代理 IP，请切换 `externalTrafficPolicy: Local` 或启用 `proxyProtocol`。 |
+| 连接被拒绝或握手超时 | `kubectl -n sshgw-system logs deploy/sshgw-<gateway>`；确认 `SSHGateway` 为 `Ready=True`（以及 Pod `/readyz` 返回 `200`）、Service 有地址；若启用 `proxyProtocol`，核对上游代理源 IP 是否在 `allowedAddresses` 且确实发送了 PROXY 头。 |
 | 路由未生效（`Accepted=False`） | `kubectl describe sshroute` 查看条件 reason：`ParentNotAccepted`（目标父网关未就绪/被拒）、`Disabled`（路由或全部规则已停用）、`Expired`（超过 `expiresAt`）、`UsernameConflict`（用户名被更早创建的路由占用，或同一路由跨规则重复）、`ConfigTooLarge`（单条规则序列化超过 64 KiB）、`Invalid`、`InvalidAuthorizedKeys`（含 RSA 不在 2048–8192 位）、`InvalidCIDR`、`NotAllowedByListeners`、`NoMatchingParent`。 |
 | `ResolvedRefs=False` | 查看 reason：`RefNotPermitted`（跨命名空间后端缺少目标命名空间的 `SSHReferenceGrant`，或后端 `username`/`port` 不在授权范围内）、`BackendNotFound`（后端 Service 缺失或为 `ExternalName`）、`HostKeyNotFound`（内联 `hostKey` 非法或 `<service>-hostkey` 缺失）、`AuthorizedKeysSourceNotFound`（同命名空间 `authorizedKeysFrom` 引用的 ConfigMap/`type: Opaque` Secret 或 key 不存在；确保外部源带有 `sshgw.scclabs.dev/authorized-keys: "true"` 标签以免非法公钥内容被缓存裁剪）。 |
 | 后端报 `Permission denied (publickey)` | 后端 `sshd` 未信任 `sshgw-identity` 的活跃 `ssh-publickey`（轮换期间检查是否同步了 `authorized-publickeys`），或 `backendRefs[].username` 账号不存在。 |
-| 后端主机密钥校验失败 | `hostKey` 或 `<service>-hostkey` 与后端 `sshd` 实际主机密钥不一致（后端重建后常见），需重新同步；若后端同时暴露 ECDSA 与 Ed25519 主机密钥，Go `x/crypto/ssh` 会优先协商 `ecdsa-sha2-nistp256`，请仅在后端保留 Ed25519 `HostKey` 或改用实际协商的主机公钥。 |
+| 后端主机密钥校验失败 | `hostKey` 或 `<service>-hostkey` 与后端 `sshd` 实际主机密钥不一致（后端重建后常见），需重新同步对应算法的公钥（原生代理已自动按固定公钥锁定 `HostKeyAlgorithms`，支持多算法并存后端）。 |
 | 网关未创建或未更新数据面 | 查看 `SSHGateway` 条件与事件：`NotGatewayNamespace`（不在 `--gateway-namespace`）、`Invalid`（网关名 >49 字符或字段配置非法，如 `loadBalancerIP`/`externalHost`/`selector`/`loginGraceTime`/`proxyProtocol`/`failToBan`/`extraHostKeySecretName` 等）、`InvalidCIDR`、`ConfigTooLarge`（`Programmed=False`，超过 32 × 768 KiB 分片上限，需拆分到多个 `SSHGateway`）；若 `Programmed=False` 且提示主主机密钥或 `sshgw-identity` 私钥损坏，请人工修复对应 Secret。 |
 
 ## 卸载与清理

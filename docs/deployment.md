@@ -54,7 +54,7 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | `manager.labels` / `manager.annotations` | 空 | 控制器 Deployment 自定义标签与注解（保留核心受管标签）。 |
 | `manager.pod.labels` / `manager.pod.annotations` | 空 | 控制器 Pod 模板自定义标签与注解。 |
 | `gateway.namespace` | `""`（跟随 `.Release.Namespace`） | `SSHGateway` 与 `sshgw-identity` 所在命名空间，渲染为 `--gateway-namespace`。 |
-| `gateway.image` | `ghcr.io/tg123/sshpiperd:full-v1.6.3` | 每个网关运行的 sshpiper 镜像，渲染为 `--gateway-image`。必须是包含 `lua`/`metrics`/`failtoban` 插件的 `full` 变体。 |
+| `gateway.image` | `""`（默认跟随 `manager.image`） | 每个网关运行的 `sshgw-proxy` 镜像，渲染为 `--gateway-image`。留空时自动复用 `manager.image`（同一静态二进制内置控制面与原生代理引擎，无需额外拉取第三方镜像）。 |
 | `gatewayClass.create` / `name` / `description` | `false` / `sshgw` / 说明 | 是否由 Chart 创建默认 `SSHGatewayClass`（CRD 已存在或升级时按需开启；新建 `SSHGateway` 亦可省略 `spec.gatewayClassName`）。 |
 | `rbac.namespaced` | `false` | `false` 时创建最小权限分离的只读 `ClusterRole`（全局读 `Namespace`/`Service`/`Secret`/`ConfigMap` 与 5 个 CRD、写状态子资源、`create;patch` `events` 与 `events.k8s.io/events`）+ 仅限 `gateway.namespace` 的写权限 `Role`（管理网关 `Deployment`/`Service`/`ConfigMap`/`Secret`/`PodDisruptionBudget`/`NetworkPolicy`）；`true` 时仅在 `gateway.namespace` 创建单命名空间 `Role`/`RoleBinding`，自动向控制器传入 `--watch-namespace=<gateway.namespace>`，并关闭集群级 `SSHGatewayClass` 与 `Namespace` Watch（同时跳过 `sshgatewayclass` 角色）。若安装者无集群级 RBAC 权限，还需同时设置 `metrics.secure=false` 或 `metrics.enabled=false`（否则 `metrics-auth-role` 会为 `TokenReview`/`SubjectAccessReview` 创建集群级 `ClusterRole`）及 `crd.enabled=false`（由集群管理员预先安装 CRD）。 |
 | `rbac.helpers.enabled` | `false` | 安装 5 个 CRD（`sshgatewayclass`/`sshgateway`/`sshroute`/`sshreferencegrant`/`sshaccesspolicy`）的 admin/editor/viewer 便捷角色（`rbac.namespaced=true` 时跳过集群级 `sshgatewayclass` 角色）。 |
@@ -82,7 +82,7 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | 指标 | 类型 | 标签 | 说明 |
 | --- | --- | --- | --- |
 | `sshgw_routes_total` | Gauge | `gateway`, `status` (`accepted`\|`unresolved`\|`rejected`) | 各网关不同状态的路由数量。 |
-| `sshgw_gateway_pipes` | Gauge | `gateway` | 网关当前生效的 sshpiper pipe 数量。 |
+| `sshgw_gateway_pipes` | Gauge | `gateway` | 网关当前生效的路由条目（pipe）数量。 |
 | `sshgw_gateway_ready` | Gauge | `gateway` | 网关就绪状态（`1` 就绪，`0` 未就绪或被拒）。 |
 | `sshgw_gateway_config_bytes` | Gauge | `gateway` | 网关路由表配置总字节数。 |
 | `sshgw_gateway_config_shards` | Gauge | `gateway` | 网关路由表 `ConfigMap` 分片数。 |
@@ -90,20 +90,29 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 
 删除 `SSHGateway` 或切换归属控制器时自动清理该网关对应的所有指标时间序列。
 
-### 数据面指标（SSHGateway / sshpiper）
+### 数据面指标（SSHGateway / `sshgw-proxy`）
 
-在 `SSHGateway.spec.metrics.enabled=true` 时，网关自动挂载 `/sshpiperd/plugins/metrics` 并创建内部 `ClusterIP` Service `sshgw-<gateway>-metrics`（Pod 同时注入 `prometheus.io/scrape=true`、`prometheus.io/port`、`prometheus.io/path=/metrics` 注解；Prometheus Operator 可开启 Chart 的 `prometheus.gatewayMonitor.enabled=true` 自动抓取）：
+在 `SSHGateway.spec.metrics.enabled=true` 时，原生 `sshgw-proxy` 启动独立低基数 Prometheus HTTP 服务并创建内部 `ClusterIP` Service `sshgw-<gateway>-metrics`（Pod 同时注入 `prometheus.io/scrape=true`、`prometheus.io/port`、`prometheus.io/path=/metrics` 注解；Prometheus Operator 可开启 Chart 的 `prometheus.gatewayMonitor.enabled=true` 自动抓取）。所有指标严格避免将客户端 IP 或临时端口作为标签，杜绝基数爆炸：
 
-- `sshpiper_pipe_open_connections`：当前活跃 SSH 转发连接数。
-- `sshpiper_pipe_create_errors`：创建转发管道失败计数（需 `collectPipeCreateErrors: true`）。
-- `sshpiper_upstream_auth_failures`：网关登录后端认证失败计数（需 `collectUpstreamAuthFailures: true`）。
+| 指标 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `sshgw_proxy_active_connections` | Gauge | — | 当前打开的下游 TCP 连接数。 |
+| `sshgw_proxy_active_sessions` | Gauge | — | 当前已认证的活跃 SSH 会话数。 |
+| `sshgw_proxy_connections_total` | Counter | `result` | 按准入结果分类的下游 TCP 连接总数（`accepted`/`proxy_protocol_rejected`/`gateway_cidr_denied`/`failtoban_denied`/`rate_limited`/`max_connections`/`max_unauth_connections`/`not_ready`/`draining`/`invalid_remote_addr`）。 |
+| `sshgw_proxy_auth_total` | Counter | `result` | 按结果分类的 SSH 公钥认证评估总数（`success`/`key_mismatch`/`route_not_found`/`gateway_cidr_denied`/`policy_denied`/`route_cidr_denied`/`cert_rejected`/`config_not_ready`/`handshake_error`）。 |
+| `sshgw_proxy_upstream_errors_total` | Counter | `reason` | 按原因分类的上游后端连接/握手错误总数（`dial_failed`/`hostkey_mismatch`/`auth_failed`/`handshake_failed`/`identity_missing`/`hostkey_missing`）。 |
+| `sshgw_proxy_config_ready` | Gauge | — | 路由分片、主机密钥与身份密钥是否已就绪（`1` 就绪，`0` 未就绪）。 |
+| `sshgw_proxy_config_routes` | Gauge | — | 当前生效快照中的已编译路由总数。 |
+| `sshgw_proxy_config_shards` | Gauge | — | 当前生效快照中的配置分片数。 |
+| `sshgw_proxy_config_reload_errors_total` | Counter | — | 路由分片重载错误或瞬时多分片同步漂移次数。 |
+| `sshgw_proxy_handshake_duration_seconds` | Histogram | — | 下游 SSH 握手与公钥认证耗时分布（秒）。 |
 
 ## 控制器参数
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--gateway-namespace` | `sshgw-system` | `SSHGateway` 与 `sshgw-identity` 所在命名空间（不可为空，为空时启动即报错退出）。Chart 中由 `gateway.namespace` 渲染（默认 `.Release.Namespace`）。 |
-| `--gateway-image` | `ghcr.io/tg123/sshpiperd:full-v1.6.3` | 网关使用的 sshpiper 镜像，Chart 中由 `gateway.image` 渲染。 |
+| `--gateway-image` | `SSHGW_GATEWAY_IMAGE` 或 `ghcr.io/scclabs/sshgw:latest` | 网关数据面 `sshgw-proxy` 使用的镜像；Chart 中由 `gateway.image` 渲染（留空自动跟随 `manager.image`）。 |
 | `--watch-namespace` | `""`（集群范围） | 非空时启用单命名空间隔离模式：所有缓存与调谐限定在该命名空间（及 `--gateway-namespace`），关闭 `SSHGatewayClass` 与 `Namespace` Watch；指向未监听命名空间的 `parentRefs`/`backendRefs` 直接返回 `NoMatchingParent`/`RefNotPermitted` 而不查询集群。Chart 在 `rbac.namespaced=true` 时自动设为 `gateway.namespace`。 |
 | `--gateway-max-concurrent-reconciles` | `4` | `SSHGateway` 控制器最大并发调谐数（Chart 由 `manager.gatewayMaxConcurrentReconciles` 渲染）。 |
 | `--max-concurrent-reconciles` | `8` | `SSHRoute` 控制器最大并发调谐数。 |

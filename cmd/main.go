@@ -56,6 +56,11 @@ func init() {
 
 // nolint:gocyclo
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "proxy" {
+		runProxy(os.Args[2:])
+		return
+	}
+
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var enableLeaderElection bool
@@ -84,8 +89,12 @@ func main() {
 		"If set, HTTP/2 will be enabled for the metrics server.")
 	flag.StringVar(&gatewayNamespace, "gateway-namespace", "sshgw-system",
 		"The namespace SSHGateways are served in. It holds the SSH identity Secret.")
-	flag.StringVar(&gatewayImage, "gateway-image", sshgateway.DefaultGatewayImage,
-		"The sshpiper image that serves an SSHGateway.")
+	defaultGatewayImage := strings.TrimSpace(os.Getenv("SSHGW_GATEWAY_IMAGE"))
+	if defaultGatewayImage == "" {
+		defaultGatewayImage = sshgateway.DefaultGatewayImage
+	}
+	flag.StringVar(&gatewayImage, "gateway-image", defaultGatewayImage,
+		"The sshgw proxy image that serves an SSHGateway.")
 	flag.StringVar(&watchNamespace, "watch-namespace", "",
 		"If set, restricts watches and reconciles to this namespace (and --gateway-namespace) "+
 			"and disables cluster-scoped SSHGatewayClass and Namespace watches.")

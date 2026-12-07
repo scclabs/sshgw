@@ -87,7 +87,7 @@ spec:
         {{- end }}
         - --health-probe-bind-address=:{{ .Values.manager.healthProbe.port }}
         - --gateway-namespace={{ include "sshgw.gatewayNamespace" . }}
-        - --gateway-image={{ .Values.gateway.image }}
+        - --gateway-image={{ include "sshgw.gatewayImage" . }}
         {{- if .Values.manager.gatewayMaxConcurrentReconciles }}
         - --gateway-max-concurrent-reconciles={{ .Values.manager.gatewayMaxConcurrentReconciles }}
         {{- end }}
@@ -97,7 +97,7 @@ spec:
         {{- range .Values.manager.args }}
         - {{ tpl . $ | quote }}
         {{- end }}
-        image: "{{ .Values.manager.image.repository | default "controller" }}{{- if not (contains "@" (.Values.manager.image.repository | default "controller")) }}:{{ .Values.manager.image.tag | default .Chart.AppVersion }}{{- end }}"
+        image: {{ include "sshgw.managerImage" . | quote }}
         {{- with .Values.manager.image.pullPolicy }}
         imagePullPolicy: {{ . }}
         {{- end }}
