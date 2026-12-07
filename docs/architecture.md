@@ -12,7 +12,7 @@
                  │  用 Secret sshgw-identity 中的私钥登录后端
                  ▼
            SSHRoute 所在命名空间的 Service <backend>  (sshd)
-             主机密钥来自 Secret <backend>-hostkey
+             主机公钥来自 SSHRoute.hostKey 或 Secret <backend>-hostkey
 ```
 
 ## 对象模型
@@ -31,7 +31,7 @@
 
 | 对象 | 名称 | 内容 |
 | --- | --- | --- |
-| `Deployment` | `sshgw-<gateway>` | sshpiper 单副本。以 UID 65532 非 root 运行，`fsGroup` 65532，`seccompProfile: RuntimeDefault`，只读根文件系统（仅 `/tmp` 使用 16Mi 内存 `emptyDir`），丢弃全部 capability，禁止提权，不挂载 ServiceAccount token，关闭本地/远程端口转发，仅公钥认证。 |
+| `Deployment` | `sshgw-<gateway>` | sshpiper（默认 1 副本，支持 `spec.replicas` 与 `spec.resources` 配置，内置监听端口 TCP 就绪/存活探针）。以 UID 65532 非 root 运行，`fsGroup` 65532，`seccompProfile: RuntimeDefault`，只读根文件系统（仅 `/tmp` 使用 16Mi 内存 `emptyDir`），丢弃全部 capability，禁止提权，不挂载 ServiceAccount token，关闭本地/远程端口转发，仅公钥认证。 |
 | `Service` | `sshgw-<gateway>` | 暴露监听端口（默认 `2222`），类型由 `spec.serviceType` 决定，默认 `LoadBalancer`。 |
 | `ConfigMap` | `sshgw-<gateway>` | 键 `sshpiperd.yaml`，即 sshpiper 的路由表。 |
 | `Secret` | `sshgw-<gateway>-hostkey` | 键 `ssh_host_ed25519_key`，网关自身的 ed25519 主机密钥，**仅在首次创建时生成**，客户端可固定信任其指纹。 |

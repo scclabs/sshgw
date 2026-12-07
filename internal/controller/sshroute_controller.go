@@ -96,7 +96,8 @@ func (r *SSHRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			return ctrl.Result{}, err
 		}
 		routeConditions(&ps.Conditions, route.Generation, problem)
-		if meta.IsStatusConditionTrue(ps.Conditions, v1alpha1.SSHConditionAccepted) {
+		if meta.IsStatusConditionTrue(ps.Conditions, v1alpha1.SSHConditionAccepted) &&
+			meta.IsStatusConditionTrue(ps.Conditions, v1alpha1.SSHConditionResolvedRefs) {
 			ps.Endpoint = formatSSHEndpoint(primaryRouteUsername(route), v.gw.Status.Addresses)
 		}
 		ours = append(ours, ps)
@@ -161,7 +162,7 @@ func routeConditions(conds *[]metav1.Condition, gen int64, problem sshgateway.Pr
 		setSSHCondition(conds, gen, v1alpha1.SSHConditionAccepted, metav1.ConditionTrue,
 			v1alpha1.SSHReasonAccepted, "the route is attached to the gateway")
 		setSSHCondition(conds, gen, v1alpha1.SSHConditionResolvedRefs, metav1.ConditionTrue,
-			sshReasonResolvedRefs, "the backends and their host keys resolve")
+			v1alpha1.SSHReasonResolvedRefs, "the backends and their host keys resolve")
 	case sshgateway.ReasonBackendNotFound, sshgateway.ReasonHostKeyNotFound:
 		setSSHCondition(conds, gen, v1alpha1.SSHConditionAccepted, metav1.ConditionTrue,
 			v1alpha1.SSHReasonAccepted, "the route is attached to the gateway")
@@ -171,7 +172,7 @@ func routeConditions(conds *[]metav1.Condition, gen int64, problem sshgateway.Pr
 		setSSHCondition(conds, gen, v1alpha1.SSHConditionAccepted, metav1.ConditionFalse,
 			problem.Reason, problem.Message)
 		setSSHCondition(conds, gen, v1alpha1.SSHConditionResolvedRefs, metav1.ConditionTrue,
-			sshReasonResolvedRefs, "the backends and their host keys resolve")
+			v1alpha1.SSHReasonResolvedRefs, "the backends and their host keys resolve")
 	}
 }
 

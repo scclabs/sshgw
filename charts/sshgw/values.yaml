@@ -128,6 +128,17 @@ gateway:
   ##
   image: ghcr.io/tg123/sshpiperd:full-v1.6.1
 
+## Optional default SSHGatewayClass created by the chart.
+## Disabled by default because CRDs live in templates/crd/ and a fresh Helm
+## install validates CRs before applying CRDs; SSHGateway.spec.gatewayClassName
+## is optional and defaults to this controller. Enable on upgrade or when CRDs
+## are pre-installed.
+##
+gatewayClass:
+  create: false
+  name: sshgw
+  description: "Default SSH gateway class managed by sshgw"
+
 ## RBAC configuration
 ##
 rbac:
@@ -182,12 +193,10 @@ metrics:
   # Enable secure metrics: HTTPS with certs/auth (true) or HTTP (false).
   # Note: Metrics authn/authz needs ClusterRole access.
   secure: true
-
-## Cert-manager integration for TLS certificates.
-## Used for metrics endpoint certificates when enabled.
-##
-certManager:
-  enabled: false
+  # Optional existing TLS Secret (containing tls.crt, tls.key, and optionally ca.crt
+  # for Prometheus ServiceMonitor) mounted into the manager for HTTPS metrics.
+  # Leave empty to let controller-runtime generate a self-signed certificate.
+  tlsSecretName: ""
 
 ## Prometheus ServiceMonitor for metrics scraping.
 ## Requires prometheus-operator to be installed in the cluster.

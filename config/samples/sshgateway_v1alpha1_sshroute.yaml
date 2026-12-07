@@ -9,20 +9,22 @@ metadata:
   namespace: project-demo
 spec:
   parentRefs:
-    # The gateway of the gateway namespace.
+    # The gateway of the gateway namespace (default when namespace is omitted).
     - name: main
   rules:
     - matches:
         # The login name clients use. A name is claimed by the first route that
-        # matches it, so keep it unique across the cluster.
+        # matches it, so keep it unique across the gateway.
         - username: alice
       # The public keys allowed to log in as alice. Only key authentication is
       # accepted: there is no password.
       authorizedKeys:
         - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyReplaceMeWithYourOwnKeyExample alice@example.com
       backendRefs:
-        # The Service that exposes the sshd, in the namespace of the route. The
-        # Secret <name>-hostkey holds the sshd host key.
+        # The Service that exposes the sshd, in the namespace of the route.
+        # Either provide hostKey inline (OpenSSH public key line) or create a
+        # Secret named <name>-hostkey with key ssh_host_ed25519_key.
         - name: agent
           # The account the gateway logs in to the backend as.
           username: agent
+          # hostKey: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBackendHostPublicKeyExample

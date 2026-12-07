@@ -12,7 +12,7 @@ API 参考 Kubernetes Gateway API 的三段式模型（API Group：`sshgw.scclab
 
 关键特性：
 - **严格公钥与安全加固**：仅支持公钥认证（禁止 key options、证书、DSA 与 < 2048 位 RSA）；sshpiper 以 UID 65532 非 root 运行，丢弃全部 capability，关闭本地/远程端口转发。
-- **确定性主机密钥与身份密钥**：自动维护网关主密钥（`sshgw-<gateway>-hostkey`）与平台后端登录密钥（`sshgw-identity`），并对后端 `<service>-hostkey` 做严格校验。
+- **确定性主机密钥与身份密钥**：自动维护网关主密钥（`sshgw-<gateway>-hostkey`）与平台后端登录密钥（`sshgw-identity`），支持在 `SSHRoute` 中直接内联后端主机公钥（`hostKey`）或通过 `<service>-hostkey` Secret 校验后端主机身份。
 - **路由热更新**：sshpiper 在每个新连接上重新读取 `ConfigMap`，路由变更无需重启网关 Pod。
 
 ## 快速开始

@@ -43,10 +43,8 @@ const (
 	sshNS      = "project-" + sshProject
 )
 
-// createSSHBackend creates a backend the way a platform does: a Service that
-// exposes an sshd on port 22, and the Secret with the sshd host key. The Service
-// selects no pod; the gateway only reads the Service and its Secret.
-func createSSHBackend(name string) {
+// createSSHService creates a Service exposing sshd on port 22 in sshNS.
+func createSSHService(name string) *corev1.Service {
 	svc := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Namespace: sshNS, Name: name},
 		Spec: corev1.ServiceSpec{
@@ -56,7 +54,15 @@ func createSSHBackend(name string) {
 			}},
 		},
 	}
-	Expect(k8sClient.Create(ctx, svc)).To(Succeed())
+	ExpectWithOffset(1, k8sClient.Create(ctx, svc)).To(Succeed())
+	return svc
+}
+
+// createSSHBackend creates a backend the way a platform does: a Service that
+// exposes an sshd on port 22, and the Secret with the sshd host key. The Service
+// selects no pod; the gateway only reads the Service and its Secret.
+func createSSHBackend(name string) {
+	svc := createSSHService(name)
 
 	priv, _, err := sshgateway.GenerateEd25519()
 	Expect(err).NotTo(HaveOccurred())
@@ -287,6 +293,82 @@ var _ = Describe("SSH route controller", Ordered, func() {
 		Expect(formatSSHEndpoint("alice", []string{testExtHostAddr})).To(Equal("ssh://alice@" + testExtHostAddr))
 		Expect(formatSSHEndpoint("", []string{testExtHostAddr})).To(BeEmpty())
 		Expect(formatSSHEndpoint("alice", nil)).To(BeEmpty())
+
+		// A route whose backend cannot be resolved must NOT publish an endpoint.
+		missing := newSSHRoute("missing-endpoint-route", "missing-ep-alice", "absent-svc", keys)
+		Expect(k8sClient.Create(ctx, missing)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, missing))).To(Succeed())
+		})
+		Eventually(routeReason("missing-endpoint-route", v1.SSHConditionResolvedRefs), timeout, interval).
+			Should(Equal(v1.SSHReasonBackendNotFound))
+		Consistently(func() string {
+			latest := &v1.SSHRoute{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(missing), latest); err != nil {
+				return "err"
+			}
+			return latest.Status.Endpoint
+		}, 2*time.Second, interval).Should(BeEmpty())
+	})
+
+	It("supports inline backend hostKey and public-key-only hostkey Secrets", func() {
+		// Service without any <service>-hostkey Secret, pinned directly via inline hostKey.
+		inlineSvc := createSSHService("inline-hostkey-svc")
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, inlineSvc))).To(Succeed())
+		})
+
+		_, inlineHostPub, err := sshgateway.GenerateEd25519()
+		Expect(err).NotTo(HaveOccurred())
+		inlineRoute := newSSHRoute("inline-hostkey-route", "inline-alice", inlineSvc.Name, keys)
+		inlineRoute.Spec.Rules[0].BackendRefs[0].HostKey = inlineHostPub
+		Expect(k8sClient.Create(ctx, inlineRoute)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, inlineRoute))).To(Succeed())
+		})
+
+		Eventually(routeReason("inline-hostkey-route", v1.SSHConditionAccepted), timeout, interval).
+			Should(Equal(v1.SSHReasonAccepted))
+		Eventually(routeReason("inline-hostkey-route", v1.SSHConditionResolvedRefs), timeout, interval).
+			Should(Equal(v1.SSHReasonResolvedRefs))
+
+		// Service whose <service>-hostkey Secret holds a public key line instead of a private PEM.
+		pubSecSvc := createSSHService("pubsec-svc")
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pubSecSvc))).To(Succeed())
+		})
+		_, secHostPub, err := sshgateway.GenerateEd25519()
+		Expect(err).NotTo(HaveOccurred())
+		pubSec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: sshNS, Name: naming.SSHHostKeySecret(pubSecSvc.Name),
+			},
+			Data: map[string][]byte{sshgateway.SSHHostKeyKey: []byte(secHostPub + "\n")},
+		}
+		Expect(k8sClient.Create(ctx, pubSec)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pubSec))).To(Succeed())
+		})
+
+		pubSecRoute := newSSHRoute("pubsec-route", "pubsec-alice", pubSecSvc.Name, keys)
+		Expect(k8sClient.Create(ctx, pubSecRoute)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pubSecRoute))).To(Succeed())
+		})
+		Eventually(routeReason("pubsec-route", v1.SSHConditionResolvedRefs), timeout, interval).
+			Should(Equal(v1.SSHReasonResolvedRefs))
+
+		// Inline hostKey must reject private PEM keys (report HostKeyNotFound).
+		privPEM, _, err := sshgateway.GenerateEd25519()
+		Expect(err).NotTo(HaveOccurred())
+		badInline := newSSHRoute("bad-inline-hostkey", "bad-inline-alice", inlineSvc.Name, keys)
+		badInline.Spec.Rules[0].BackendRefs[0].HostKey = string(privPEM)
+		Expect(k8sClient.Create(ctx, badInline)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, badInline))).To(Succeed())
+		})
+		Eventually(routeReason("bad-inline-hostkey", v1.SSHConditionResolvedRefs), timeout, interval).
+			Should(Equal(v1.SSHReasonHostKeyNotFound))
 	})
 })
 

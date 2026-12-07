@@ -56,7 +56,7 @@ func newTestFakeClient(t *testing.T, objs ...client.Object) client.Client {
 		WithIndex(&v1.SSHRoute{}, indexRouteBackend, routeBackendIndexFunc).
 		WithIndex(&v1.SSHRoute{}, indexRouteParent, routeParentIndexFunc(configNamespace)).
 		WithIndex(&v1.SSHRoute{}, indexRouteUsername, routeUsernameIndexFunc).
-		WithStatusSubresource(&v1.SSHGateway{}, &v1.SSHRoute{}).
+		WithStatusSubresource(&v1.SSHGatewayClass{}, &v1.SSHGateway{}, &v1.SSHRoute{}).
 		Build()
 }
 
@@ -443,6 +443,65 @@ func TestDeploymentMatchesDetectsTemplateAndContainerDrift(t *testing.T) {
 	driftLabels.Spec.Template.Labels["tampered"] = "true"
 	if deploymentMatches(gw, driftLabels, desired) {
 		t.Fatal("deploymentMatches() missed PodTemplate Labels drift")
+	}
+
+	driftProbe := desired.DeepCopy()
+	driftProbe.Spec.Template.Spec.Containers[0].ReadinessProbe = nil
+	if deploymentMatches(gw, driftProbe, desired) {
+		t.Fatal("deploymentMatches() missed ReadinessProbe drift")
+	}
+
+	driftResources := desired.DeepCopy()
+	driftResources.Spec.Template.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
+	if deploymentMatches(gw, driftResources, desired) {
+		t.Fatal("deploymentMatches() missed container Resources drift")
+	}
+}
+
+func TestGatewayClassReconcilerAndOptionalGatewayClassName(t *testing.T) {
+	const (
+		ownedClassName   = "default-class"
+		foreignClassName = "foreign-class"
+	)
+	owned := &v1.SSHGatewayClass{
+		ObjectMeta: metav1.ObjectMeta{Name: ownedClassName, Generation: 1},
+		Spec:       v1.SSHGatewayClassSpec{ControllerName: v1.SSHGatewayControllerName},
+	}
+	foreign := &v1.SSHGatewayClass{
+		ObjectMeta: metav1.ObjectMeta{Name: foreignClassName, Generation: 1},
+		Spec:       v1.SSHGatewayClassSpec{ControllerName: "example.com/other"},
+	}
+	cl := newTestFakeClient(t, owned, foreign)
+	r := &SSHGatewayClassReconciler{Client: cl}
+	ctx := context.Background()
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: ownedClassName}}); err != nil {
+		t.Fatal(err)
+	}
+	gotOwned := &v1.SSHGatewayClass{}
+	if err := cl.Get(ctx, types.NamespacedName{Name: ownedClassName}, gotOwned); err != nil {
+		t.Fatal(err)
+	}
+	c := meta.FindStatusCondition(gotOwned.Status.Conditions, v1.SSHConditionAccepted)
+	if c == nil || c.Status != metav1.ConditionTrue || c.Reason != v1.SSHReasonAccepted {
+		t.Fatalf("owned class condition = %+v, want Accepted=True", c)
+	}
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: foreignClassName}}); err != nil {
+		t.Fatal(err)
+	}
+	gotForeign := &v1.SSHGatewayClass{}
+	if err := cl.Get(ctx, types.NamespacedName{Name: foreignClassName}, gotForeign); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotForeign.Status.Conditions) != 0 {
+		t.Fatalf("foreign class status was mutated: %+v", gotForeign.Status.Conditions)
+	}
+
+	// Empty gatewayClassName defaults to this controller.
+	ok, err := ownsClass(ctx, cl, "")
+	if err != nil || !ok {
+		t.Fatalf("ownsClass('') = (%v, %v), want (true, nil)", ok, err)
 	}
 }
 

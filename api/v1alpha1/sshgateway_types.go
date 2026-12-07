@@ -40,17 +40,16 @@ const (
 const (
 	SSHReasonAccepted              = "Accepted"
 	SSHReasonInvalid               = "Invalid"
-	SSHReasonGatewayClassNotFound  = "GatewayClassNotFound"
 	SSHReasonNotGatewayNamespace   = "NotGatewayNamespace"
 	SSHReasonNoMatchingParent      = "NoMatchingParent"
 	SSHReasonNotAllowedByListeners = "NotAllowedByListeners"
 	SSHReasonInvalidAuthorizedKeys = "InvalidAuthorizedKeys"
 	SSHReasonInvalidCIDR           = "InvalidCIDR"
 	SSHReasonUsernameConflict      = "UsernameConflict"
+	SSHReasonResolvedRefs          = "ResolvedRefs"
 	SSHReasonBackendNotFound       = "BackendNotFound"
 	SSHReasonHostKeyNotFound       = "HostKeyNotFound"
 	SSHReasonProgrammed            = "Programmed"
-	SSHReasonPending               = "Pending"
 	SSHReasonReady                 = "Ready"
 	SSHReasonNotReady              = "NotReady"
 )
@@ -118,12 +117,24 @@ type SSHListener struct {
 // SSHGatewaySpec defines the desired state of SSHGateway.
 type SSHGatewaySpec struct {
 	// gatewayClassName names the SSHGatewayClass that selects the controller.
-	// +kubebuilder:validation:MinLength=1
-	GatewayClassName string `json:"gatewayClassName"`
+	// When omitted, this controller serves the gateway directly.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	GatewayClassName string `json:"gatewayClassName,omitempty"`
 	// listeners of the gateway. sshpiper serves one port, so exactly one.
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=1
 	Listeners []SSHListener `json:"listeners"`
+	// replicas is the number of sshpiper gateway pods to run. Defaults to 1.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=32
+	// +kubebuilder:default=1
+	// +optional
+	Replicas *int32 `json:"replicas,omitempty"`
+	// resources sets compute resource requests and limits for the sshpiper container.
+	// Defaults to lightweight requests/limits when omitted.
+	// +optional
+	Resources *corev1.ResourceRequirements `json:"resources,omitempty"`
 	// serviceType exposes the gateway. LoadBalancer is the default.
 	// +kubebuilder:validation:Enum=LoadBalancer;NodePort;ClusterIP
 	// +kubebuilder:default=LoadBalancer

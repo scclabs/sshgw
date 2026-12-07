@@ -9,7 +9,10 @@ metadata:
   name: main
   namespace: sshgw-system
 spec:
+  # Optional: omit to let sshgw serve the gateway by default, or reference an
+  # SSHGatewayClass with controllerName: sshgw.scclabs.dev/ssh-gateway.
   gatewayClassName: sshgateway
+  replicas: 1
   listeners:
     - name: ssh
       # The port sshpiper listens on; the Service exposes the same port.
@@ -19,6 +22,7 @@ spec:
         # default when allowedRoutes is omitted.
         namespaces:
           from: All
-  # ClusterIP keeps the gateway inside the cluster. The platform Ingress exposes
-  # it as a TCP service on its 7443 TLS port; LoadBalancer suits cloud clusters.
+  # ClusterIP keeps the gateway inside the cluster (pair with externalHost when
+  # exposed via an upstream TCP proxy/Ingress); LoadBalancer suits cloud clusters.
   serviceType: ClusterIP
+  # externalHost: ssh.example.com:2222

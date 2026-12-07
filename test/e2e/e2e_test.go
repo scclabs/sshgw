@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026.
@@ -25,32 +24,29 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/scclabs/sshgw/pkg/sshgateway"
 	"github.com/scclabs/sshgw/test/utils"
 )
 
-// namespace where the project is deployed in
-const namespace = "sshgw-system"
-
-// serviceAccountName created for the project
-const serviceAccountName = "sshgw-controller-manager"
-
-// metricsServiceName is the name of the metrics service of the project
-const metricsServiceName = "sshgw-controller-manager-metrics-service"
-
-// metricsRoleBindingName is the name of the RBAC that will be created to allow get the metrics data
-const metricsRoleBindingName = "sshgw-metrics-binding"
+const (
+	namespace              = "sshgw-system"
+	serviceAccountName     = "sshgw-controller-manager"
+	metricsServiceName     = "sshgw-controller-manager-metrics-service"
+	metricsRoleBindingName = "sshgw-metrics-binding"
+	metricsClusterRoleName = "sshgw-metrics-reader"
+	e2eBackendNS           = "e2e-backend"
+	conditionTrue          = "True"
+)
 
 var _ = Describe("Manager", Ordered, func() {
 	var controllerPodName string
 
-	// Before running the tests, set up the environment by creating the namespace,
-	// enforce the restricted security policy to the namespace, installing CRDs,
-	// and deploying the controller.
 	BeforeAll(func() {
 		By("creating manager namespace")
 		cmd := exec.Command("kubectl", "create", "ns", namespace)
@@ -74,28 +70,27 @@ var _ = Describe("Manager", Ordered, func() {
 		Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller-manager")
 	})
 
-	// After all tests have been executed, clean up by undeploying the controller, uninstalling CRDs,
-	// and deleting the namespace.
 	AfterAll(func() {
-		By("cleaning up the curl pod for metrics")
-		cmd := exec.Command("kubectl", "delete", "pod", "curl-metrics", "-n", namespace)
-		_, _ = utils.Run(cmd)
+		By("cleaning up e2e backend namespace and gateway class")
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", e2eBackendNS, "--ignore-not-found"))
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "sshgateway", "--all", "-n", namespace, "--ignore-not-found"))
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "sshgatewayclass", "e2e-class", "--ignore-not-found"))
+
+		By("cleaning up the curl pod and metrics rolebinding")
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "pod", "curl-metrics", "-n", namespace, "--ignore-not-found"))
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "clusterrolebinding",
+			metricsRoleBindingName, "--ignore-not-found"))
 
 		By("undeploying the controller-manager")
-		cmd = exec.Command("make", "undeploy")
-		_, _ = utils.Run(cmd)
+		_, _ = utils.Run(exec.Command("make", "undeploy"))
 
 		By("uninstalling CRDs")
-		cmd = exec.Command("make", "uninstall")
-		_, _ = utils.Run(cmd)
+		_, _ = utils.Run(exec.Command("make", "uninstall"))
 
 		By("removing manager namespace")
-		cmd = exec.Command("kubectl", "delete", "ns", namespace)
-		_, _ = utils.Run(cmd)
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", namespace, "--ignore-not-found"))
 	})
 
-	// After each test, check for failures and collect logs, events,
-	// and pod descriptions for debugging.
 	AfterEach(func() {
 		specReport := CurrentSpecReport()
 		if specReport.Failed() {
@@ -117,15 +112,6 @@ var _ = Describe("Manager", Ordered, func() {
 				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get Kubernetes events: %s", err)
 			}
 
-			By("Fetching curl-metrics logs")
-			cmd = exec.Command("kubectl", "logs", "curl-metrics", "-n", namespace)
-			metricsOutput, err := utils.Run(cmd)
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Metrics logs:\n %s", metricsOutput)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get curl-metrics logs: %s", err)
-			}
-
 			By("Fetching controller manager pod description")
 			cmd = exec.Command("kubectl", "describe", "pod", controllerPodName, "-n", namespace)
 			podDescription, err := utils.Run(cmd)
@@ -144,7 +130,6 @@ var _ = Describe("Manager", Ordered, func() {
 		It("should run successfully", func() {
 			By("validating that the controller-manager pod is running as expected")
 			verifyControllerUp := func(g Gomega) {
-				By("getting the name of the controller-manager pod")
 				cmd := exec.Command("kubectl", "get",
 					"pods", "-l", "control-plane=controller-manager",
 					"-o", "go-template={{ range .items }}"+
@@ -161,7 +146,6 @@ var _ = Describe("Manager", Ordered, func() {
 				controllerPodName = podNames[0]
 				g.Expect(controllerPodName).To(ContainSubstring("controller-manager"))
 
-				By("validating the pod's status")
 				cmd = exec.Command("kubectl", "get",
 					"pods", controllerPodName, "-o", "jsonpath={.status.phase}",
 					"-n", namespace,
@@ -176,7 +160,7 @@ var _ = Describe("Manager", Ordered, func() {
 		It("should ensure the metrics endpoint is serving metrics", func() {
 			By("creating a ClusterRoleBinding for the service account to allow access to metrics")
 			cmd := exec.Command("kubectl", "create", "clusterrolebinding", metricsRoleBindingName,
-				"--clusterrole=sshgateway-metrics-reader",
+				"--clusterrole="+metricsClusterRoleName,
 				fmt.Sprintf("--serviceaccount=%s:%s", namespace, serviceAccountName),
 			)
 			_, err := utils.Run(cmd)
@@ -198,7 +182,7 @@ var _ = Describe("Manager", Ordered, func() {
 					"-o", "jsonpath={.status.conditions[?(@.type=='Ready')].status}")
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("True"), "Controller pod not ready")
+				g.Expect(output).To(Equal(conditionTrue), "Controller pod not ready")
 			}
 			Eventually(verifyControllerPodReady, 3*time.Minute, time.Second).Should(Succeed())
 
@@ -212,9 +196,12 @@ var _ = Describe("Manager", Ordered, func() {
 			}
 			Eventually(verifyMetricsServerStarted, 3*time.Minute, time.Second).Should(Succeed())
 
-			// +kubebuilder:scaffold:e2e-metrics-webhooks-readiness
-
 			By("creating the curl-metrics pod to access the metrics endpoint")
+			curlCmd := fmt.Sprintf(
+				"for i in $(seq 1 30); do curl -v -k -H 'Authorization: Bearer %s' "+
+					"https://%s.%s.svc.cluster.local:8443/metrics && exit 0 || sleep 2; done; exit 1",
+				token, metricsServiceName, namespace,
+			)
 			cmd = exec.Command("kubectl", "run", "curl-metrics", "--restart=Never",
 				"--namespace", namespace,
 				"--image=curlimages/curl:latest",
@@ -225,9 +212,7 @@ var _ = Describe("Manager", Ordered, func() {
 							"name": "curl",
 							"image": "curlimages/curl:latest",
 							"command": ["/bin/sh", "-c"],
-							"args": [
-								"for i in $(seq 1 30); do curl -v -k -H 'Authorization: Bearer %s' https://%s.%s.svc.cluster.local:8443/metrics && exit 0 || sleep 2; done; exit 1"
-							],
+							"args": [%q],
 							"securityContext": {
 								"readOnlyRootFilesystem": true,
 								"allowPrivilegeEscalation": false,
@@ -243,11 +228,11 @@ var _ = Describe("Manager", Ordered, func() {
 						}],
 						"serviceAccountName": "%s"
 					}
-				}`, token, metricsServiceName, namespace, serviceAccountName))
+				}`, curlCmd, serviceAccountName))
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred(), "Failed to create curl-metrics pod")
 
-			By("waiting for the curl-metrics pod to complete.")
+			By("waiting for the curl-metrics pod to complete")
 			verifyCurlUp := func(g Gomega) {
 				cmd := exec.Command("kubectl", "get", "pods", "curl-metrics",
 					"-o", "jsonpath={.status.phase}",
@@ -268,23 +253,148 @@ var _ = Describe("Manager", Ordered, func() {
 			Eventually(verifyMetricsAvailable, 2*time.Minute).Should(Succeed())
 		})
 
-		// +kubebuilder:scaffold:e2e-webhooks-checks
+		It("should reconcile SSHGatewayClass, SSHGateway, and SSHRoute end-to-end", func() {
+			_, clientPub, err := sshgateway.GenerateEd25519()
+			Expect(err).NotTo(HaveOccurred())
+			_, hostPub, err := sshgateway.GenerateEd25519()
+			Expect(err).NotTo(HaveOccurred())
 
-		// TODO: Customize the e2e test suite with scenarios specific to your project.
-		// Consider applying sample/CR(s) and check their status and/or verifying
-		// the reconciliation by using the metrics, i.e.:
-		// metricsOutput, err := getMetricsOutput()
-		// Expect(err).NotTo(HaveOccurred(), "Failed to retrieve logs from curl pod")
-		// Expect(metricsOutput).To(ContainSubstring(
-		//    fmt.Sprintf(`controller_runtime_reconcile_total{controller="%s",result="success"} 1`,
-		//    strings.ToLower(<Kind>),
-		// ))
+			manifests := fmt.Sprintf(`
+apiVersion: sshgw.scclabs.dev/v1alpha1
+kind: SSHGatewayClass
+metadata:
+  name: e2e-class
+spec:
+  controllerName: sshgw.scclabs.dev/ssh-gateway
+---
+apiVersion: sshgw.scclabs.dev/v1alpha1
+kind: SSHGateway
+metadata:
+  name: main
+  namespace: %s
+spec:
+  gatewayClassName: e2e-class
+  replicas: 1
+  externalHost: ssh.e2e.local:2222
+  serviceType: ClusterIP
+  listeners:
+    - name: ssh
+      port: 2222
+      allowedRoutes:
+        namespaces:
+          from: All
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: %s
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sshd
+  namespace: %s
+spec:
+  ports:
+    - name: ssh
+      port: 22
+      targetPort: 22
+---
+apiVersion: sshgw.scclabs.dev/v1alpha1
+kind: SSHRoute
+metadata:
+  name: inline-login
+  namespace: %s
+spec:
+  parentRefs:
+    - name: main
+  rules:
+    - matches:
+        - username: e2e-alice
+      authorizedKeys:
+        - %q
+      backendRefs:
+        - name: sshd
+          username: backend
+          hostKey: %q
+---
+apiVersion: sshgw.scclabs.dev/v1alpha1
+kind: SSHRoute
+metadata:
+  name: missing-backend
+  namespace: %s
+spec:
+  parentRefs:
+    - name: main
+  rules:
+    - matches:
+        - username: e2e-missing
+      authorizedKeys:
+        - %q
+      backendRefs:
+        - name: does-not-exist
+          username: backend
+`, namespace, e2eBackendNS, e2eBackendNS, e2eBackendNS, clientPub, hostPub, e2eBackendNS, clientPub)
+
+			By("applying SSHGatewayClass, SSHGateway, backend Service, and SSHRoutes")
+			applyFile := filepath.Join("/tmp", "sshgw-e2e-manifests.yaml")
+			Expect(os.WriteFile(applyFile, []byte(manifests), 0o600)).To(Succeed())
+			DeferCleanup(func() { _ = os.Remove(applyFile) })
+
+			_, err = utils.Run(exec.Command("kubectl", "apply", "-f", applyFile))
+			Expect(err).NotTo(HaveOccurred(), "Failed to apply e2e manifests")
+
+			By("verifying SSHGatewayClass is Accepted=True")
+			Eventually(func(g Gomega) {
+				out, err := utils.Run(exec.Command("kubectl", "get", "sshgatewayclass", "e2e-class",
+					"-o", "jsonpath={.status.conditions[?(@.type=='Accepted')].status}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(out).To(Equal(conditionTrue))
+			}).Should(Succeed())
+
+			By("verifying SSHGateway data plane becomes Ready=True under restricted PSS")
+			Eventually(func(g Gomega) {
+				out, err := utils.Run(exec.Command("kubectl", "get", "sshgateway", "main", "-n", namespace,
+					"-o", "jsonpath={.status.conditions[?(@.type=='Ready')].status}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(out).To(Equal(conditionTrue))
+			}, 3*time.Minute, 2*time.Second).Should(Succeed())
+
+			By("verifying sshgw-identity and sshgw-main-hostkey Secrets exist")
+			_, err = utils.Run(exec.Command("kubectl", "get", "secret", "sshgw-identity", "-n", namespace))
+			Expect(err).NotTo(HaveOccurred())
+			_, err = utils.Run(exec.Command("kubectl", "get", "secret", "sshgw-main-hostkey", "-n", namespace))
+			Expect(err).NotTo(HaveOccurred())
+
+			By("verifying inline hostKey SSHRoute is accepted, publishes endpoint, and renders ConfigMap")
+			Eventually(func(g Gomega) {
+				ep, err := utils.Run(exec.Command("kubectl", "get", "sshroute", "inline-login", "-n", e2eBackendNS,
+					"-o", "jsonpath={.status.endpoint}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(ep).To(Equal("ssh://e2e-alice@ssh.e2e.local:2222"))
+
+				cfg, err := utils.Run(exec.Command("kubectl", "get", "configmap", "sshgw-main", "-n", namespace,
+					"-o", `jsonpath={.data.sshpiperd\.yaml}`))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(cfg).To(ContainSubstring("username: e2e-alice"))
+			}).Should(Succeed())
+
+			By("verifying unresolved SSHRoute leaves status.endpoint empty")
+			Eventually(func(g Gomega) {
+				reason, err := utils.Run(exec.Command("kubectl", "get", "sshroute", "missing-backend", "-n", e2eBackendNS,
+					"-o", "jsonpath={.status.parents[0].conditions[?(@.type=='ResolvedRefs')].reason}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(reason).To(Equal("BackendNotFound"))
+
+				ep, err := utils.Run(exec.Command("kubectl", "get", "sshroute", "missing-backend", "-n", e2eBackendNS,
+					"-o", "jsonpath={.status.endpoint}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(strings.TrimSpace(ep)).To(BeEmpty())
+			}).Should(Succeed())
+		})
 	})
 })
 
-// serviceAccountToken returns a token for the specified service account in the given namespace.
-// It uses the Kubernetes TokenRequest API to generate a token by directly sending a request
-// and parsing the resulting token from the API response.
 func serviceAccountToken() (string, error) {
 	const tokenRequestRawString = `{
 		"apiVersion": "authentication.k8s.io/v1",
@@ -301,7 +411,6 @@ func serviceAccountToken() (string, error) {
 
 	var out string
 	verifyTokenCreation := func(g Gomega) {
-		By("executing kubectl command to create the token")
 		cmd := exec.Command("kubectl", "create", "--raw", fmt.Sprintf(
 			"/api/v1/namespaces/%s/serviceaccounts/%s/token",
 			namespace,
@@ -311,7 +420,6 @@ func serviceAccountToken() (string, error) {
 		output, err := cmd.CombinedOutput()
 		g.Expect(err).NotTo(HaveOccurred())
 
-		By("parsing the JSON output to extract the token")
 		var token tokenRequest
 		err = json.Unmarshal(output, &token)
 		g.Expect(err).NotTo(HaveOccurred())
@@ -323,15 +431,11 @@ func serviceAccountToken() (string, error) {
 	return out, err
 }
 
-// getMetricsOutput retrieves and returns the logs from the curl pod used to access the metrics endpoint.
 func getMetricsOutput() (string, error) {
-	By("getting the curl-metrics logs")
 	cmd := exec.Command("kubectl", "logs", "curl-metrics", "-n", namespace)
 	return utils.Run(cmd)
 }
 
-// tokenRequest is a simplified representation of the Kubernetes TokenRequest API response,
-// containing only the token field that we need to extract.
 type tokenRequest struct {
 	Status struct {
 		Token string `json:"token"`

@@ -78,6 +78,8 @@ spec:
         - --metrics-bind-address=:{{ .Values.metrics.port }}
         {{- if not .Values.metrics.secure }}
         - --metrics-secure=false
+        {{- else if .Values.metrics.tlsSecretName }}
+        - --metrics-cert-path=/tmp/k8s-metrics-server/metrics-certs
         {{- end }}
         {{- else }}
         # Bind to :0 to disable the controller-runtime managed metrics server
@@ -123,8 +125,16 @@ spec:
           {}
           {{- end }}
         volumeMounts:
-          {{- if .Values.manager.extraVolumeMounts }}
-          {{- toYaml .Values.manager.extraVolumeMounts | nindent 10 }}
+          {{- $hasMetricsTLS := and .Values.metrics.enabled .Values.metrics.secure .Values.metrics.tlsSecretName }}
+          {{- if or $hasMetricsTLS .Values.manager.extraVolumeMounts }}
+          {{- if $hasMetricsTLS }}
+          - mountPath: /tmp/k8s-metrics-server/metrics-certs
+            name: metrics-certs
+            readOnly: true
+          {{- end }}
+          {{- with .Values.manager.extraVolumeMounts }}
+          {{- toYaml . | nindent 10 }}
+          {{- end }}
           {{- else }}
           []
           {{- end }}
@@ -139,8 +149,17 @@ spec:
       terminationGracePeriodSeconds: {{ .Values.manager.terminationGracePeriodSeconds }}
       {{- end }}
       volumes:
-        {{- if .Values.manager.extraVolumes }}
-        {{- toYaml .Values.manager.extraVolumes | nindent 8 }}
+        {{- $hasMetricsTLS := and .Values.metrics.enabled .Values.metrics.secure .Values.metrics.tlsSecretName }}
+        {{- if or $hasMetricsTLS .Values.manager.extraVolumes }}
+        {{- if $hasMetricsTLS }}
+        - name: metrics-certs
+          secret:
+            secretName: {{ .Values.metrics.tlsSecretName }}
+            optional: false
+        {{- end }}
+        {{- with .Values.manager.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
         {{- else }}
         []
         {{- end }}

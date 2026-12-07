@@ -70,7 +70,7 @@ spec:
                       minLength: 1
                       type: string
                     namespace:
-                      description: namespace of the SSHGateway. Defaults to the route's
+                      description: namespace of the SSHGateway. Defaults to the gateway
                         namespace.
                       type: string
                     sectionName:
@@ -114,10 +114,18 @@ spec:
                         description: SSHBackendRef is the Service a matched connection
                           is forwarded to.
                         properties:
+                          hostKey:
+                            description: |-
+                              hostKey is an optional OpenSSH public host key line (e.g. "ssh-ed25519 AAAA...")
+                              that pins the sshd behind the Service directly without requiring a
+                              <name>-hostkey Secret. Only public keys are accepted.
+                            maxLength: 16384
+                            type: string
                           name:
                             description: |-
-                              name of the Service in the route's namespace that exposes an sshd. The
-                              Secret <name>-hostkey holds the SSH host key of that sshd; the gateway pins it.
+                              name of the Service in the route's namespace that exposes an sshd. When
+                              hostKey is omitted, the Secret <name>-hostkey holds the SSH host key of
+                              that sshd and the gateway pins it.
                             maxLength: 63
                             minLength: 1
                             type: string
@@ -275,7 +283,7 @@ spec:
                           type: string
                         namespace:
                           description: namespace of the SSHGateway. Defaults to the
-                            route's namespace.
+                            gateway namespace.
                           type: string
                         sectionName:
                           description: sectionName is the listener of the gateway.

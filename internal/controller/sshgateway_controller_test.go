@@ -23,6 +23,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -97,6 +98,22 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 		// The yaml plugin reads the routing table from the mounted ConfigMap.
 		Expect(args).To(ContainElements("--config", sshpiperConfigDir+"/"+sshgateway.ConfigKey, "--no-check-perm"))
 		Expect(deploy.Spec.Template.Spec.SecurityContext.RunAsNonRoot).To(HaveValue(BeTrue()))
+		Expect(deploy.Spec.Replicas).To(HaveValue(BeEquivalentTo(1)))
+		Expect(deploy.Spec.Template.Spec.Containers[0].ReadinessProbe).NotTo(BeNil())
+		Expect(deploy.Spec.Template.Spec.Containers[0].LivenessProbe).NotTo(BeNil())
+		Expect(deploy.Spec.Template.Spec.Containers[0].Resources.Requests).To(HaveKey(corev1.ResourceCPU))
+
+		Eventually(func() metav1.ConditionStatus {
+			sc := &v1.SSHGatewayClass{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Name: sshClassName}, sc); err != nil {
+				return ""
+			}
+			c := meta.FindStatusCondition(sc.Status.Conditions, v1.SSHConditionAccepted)
+			if c == nil {
+				return ""
+			}
+			return c.Status
+		}, timeout, interval).Should(Equal(metav1.ConditionTrue))
 
 		cm := &corev1.ConfigMap{}
 		Eventually(func() error {
@@ -293,5 +310,49 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 			}
 			return latest.Status.Addresses
 		}, timeout, interval).Should(ContainElement(testExtHostPort))
+	})
+
+	It("reconciles custom spec.replicas and spec.resources onto the sshpiper Deployment", func() {
+		ensureSSHGateway()
+		name := naming.SSHGatewayName(sshGatewayName)
+		gw := &v1.SSHGateway{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw)).To(Succeed())
+		origSpec := gw.Spec.DeepCopy()
+		DeferCleanup(func() {
+			Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				latest := &v1.SSHGateway{}
+				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
+					return client.IgnoreNotFound(err)
+				}
+				latest.Spec = *origSpec
+				return k8sClient.Update(ctx, latest)
+			})).To(Succeed())
+		})
+
+		customCPU := resource.MustParse("50m")
+		customMem := resource.MustParse("64Mi")
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			latest := &v1.SSHGateway{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
+				return err
+			}
+			latest.Spec.Replicas = new(int32(2))
+			latest.Spec.Resources = &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    customCPU,
+					corev1.ResourceMemory: customMem,
+				},
+			}
+			return k8sClient.Update(ctx, latest)
+		})).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			deploy := &appsv1.Deployment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, deploy)).To(Succeed())
+			g.Expect(deploy.Spec.Replicas).To(HaveValue(BeEquivalentTo(2)))
+			req := deploy.Spec.Template.Spec.Containers[0].Resources.Requests
+			g.Expect(req.Cpu().Cmp(customCPU)).To(Equal(0))
+			g.Expect(req.Memory().Cmp(customMem)).To(Equal(0))
+		}, timeout, interval).Should(Succeed())
 	})
 })

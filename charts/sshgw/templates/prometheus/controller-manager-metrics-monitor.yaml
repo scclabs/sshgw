@@ -30,17 +30,17 @@ spec:
     {{- if .Values.metrics.secure }}
     tlsConfig:
       serverName: {{ include "sshgw.resourceName" (dict "suffix" "controller-manager-metrics-service" "context" $) }}.{{ .Release.Namespace }}.svc
-      {{- if .Values.certManager.enabled }}
+      {{- if .Values.metrics.tlsSecretName }}
       ca:
         secret:
-          name: metrics-server-cert
+          name: {{ .Values.metrics.tlsSecretName }}
           key: ca.crt
       cert:
         secret:
-          name: metrics-server-cert
+          name: {{ .Values.metrics.tlsSecretName }}
           key: tls.crt
       keySecret:
-        name: metrics-server-cert
+        name: {{ .Values.metrics.tlsSecretName }}
         key: tls.key
       {{- else }}
       insecureSkipVerify: true
