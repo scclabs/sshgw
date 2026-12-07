@@ -45,9 +45,6 @@ import (
 // the routes attached to it, and the status of a route is the plan's verdict on it,
 // so both controllers run the same functions over the same cluster state.
 
-// sshReasonResolvedRefs is the reason of a ResolvedRefs condition that holds.
-const sshReasonResolvedRefs = "ResolvedRefs"
-
 // parentVerdict is what one parentRef of an SSHRoute means for the route.
 type parentVerdict struct {
 	gateway types.NamespacedName
@@ -192,8 +189,12 @@ func admitsCached(
 }
 
 // ownsClass reports whether the SSHGatewayClass named class is served by this
-// controller. A missing class is not ours.
+// controller. An empty class name defaults to this controller; a missing named
+// class is not ours.
 func ownsClass(ctx context.Context, c client.Reader, class string) (bool, error) {
+	if class == "" {
+		return true, nil
+	}
 	sc := &v1.SSHGatewayClass{}
 	if err := c.Get(ctx, types.NamespacedName{Name: class}, sc); err != nil {
 		return false, client.IgnoreNotFound(err)
@@ -419,21 +420,29 @@ func resolveRulesCached(
 			if port == 0 {
 				port = sshPort
 			}
-			cacheKey := fmt.Sprintf("%s/%s:%d", route.Namespace, ref.Name, port)
 			var rb resolvedBackend
 			var hit bool
-			if cache != nil {
-				rb, hit = cache[cacheKey]
-			}
-			if !hit {
+			if ref.HostKey == "" {
+				cacheKey := fmt.Sprintf("%s/%s:%d", route.Namespace, ref.Name, port)
+				if cache != nil {
+					rb, hit = cache[cacheKey]
+				}
+				if !hit {
+					addr, key, err := resolveBackend(ctx, c, route.Namespace, ref)
+					if err != nil {
+						return nil, err
+					}
+					rb = resolvedBackend{addr: addr, hostKey: key}
+					if cache != nil {
+						cache[cacheKey] = rb
+					}
+				}
+			} else {
 				addr, key, err := resolveBackend(ctx, c, route.Namespace, ref)
 				if err != nil {
 					return nil, err
 				}
 				rb = resolvedBackend{addr: addr, hostKey: key}
-				if cache != nil {
-					cache[cacheKey] = rb
-				}
 			}
 			rule.Backend, rule.BackendUser, rule.HostKey = rb.addr, ref.Username, rb.hostKey
 		}
@@ -444,7 +453,8 @@ func resolveRulesCached(
 
 // resolveBackend finds the Service ref names, in namespace, and the host key of
 // the sshd behind it. ExternalName Services are rejected to prevent CNAME/SSRF
-// cross-namespace or external redirection.
+// cross-namespace or external redirection. When ref.HostKey is provided, it is
+// parsed directly as an OpenSSH public key without looking up <service>-hostkey.
 func resolveBackend(
 	ctx context.Context,
 	c client.Reader,
@@ -464,11 +474,20 @@ func resolveBackend(
 	}
 	addr := net.JoinHostPort(fmt.Sprintf("%s.%s.svc", svc.Name, namespace), strconv.Itoa(int(port)))
 
+	if ref.HostKey != "" {
+		key, err := sshgateway.ParsePublicKey(ref.HostKey)
+		if err != nil {
+			// An invalid inline host key reports HostKeyNotFound.
+			return addr, nil, nil
+		}
+		return addr, key, nil
+	}
+
 	sec := &corev1.Secret{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: naming.SSHHostKeySecret(svc.Name)}, sec); err != nil {
 		return addr, nil, client.IgnoreNotFound(err)
 	}
-	key, err := sshgateway.PublicKeyOf(sec.Data[sshgateway.SSHHostKeyKey])
+	key, err := sshgateway.ParseHostKey(sec.Data[sshgateway.SSHHostKeyKey])
 	if err != nil {
 		// An unreadable host key is no host key: the route reports HostKeyNotFound.
 		return addr, nil, nil

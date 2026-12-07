@@ -63,12 +63,9 @@ vet: ## Run go vet against code.
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
-# TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
 # The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
 # kubectl kuberc is disabled by default for test isolation; enable with:
 # - KUBECTL_KUBERC=true
-# CertManager is installed by default; skip with:
-# - CERT_MANAGER_INSTALL_SKIP=true
 KIND_CLUSTER ?= sshgw-test-e2e
 
 .PHONY: setup-test-e2e
@@ -312,10 +309,11 @@ HELM_OCI_REPO ?= oci://ghcr.io/scclabs/charts
 CHART_VERSION ?=
 
 .PHONY: helm-lint
-helm-lint: install-helm ## Lint the Helm chart and render it with the default values and a custom gateway namespace.
+helm-lint: install-helm ## Lint the Helm chart and render it with default, custom gateway namespace, and optional settings.
 	$(HELM) lint $(HELM_CHART_DIR)
 	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) >/dev/null
 	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set gateway.namespace=gateway-other >/dev/null
+	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set gatewayClass.create=true --set metrics.tlsSecretName=metrics-tls --set prometheus.enabled=true >/dev/null
 
 .PHONY: helm-package
 helm-package: install-helm ## Package the Helm chart into dist/. CHART_VERSION sets the chart and app version.

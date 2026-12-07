@@ -25,9 +25,9 @@ kubectl -n sshgw-system get secret sshgw-main-hostkey \
 | `ssh: handshake failed: no matching keys` / `Permission denied` | 客户端的公钥是否在对应规则的 `authorizedKeys` 中；`allowedCIDRs`/`deniedCIDRs` 是否把来源地址挡掉。 |
 | 连接被拒绝或无响应 | `kubectl -n sshgw-system logs deploy/sshgw-main`；确认 `SSHGateway` 的 `Ready=True`、Service 有地址。 |
 | 路由未生效 | `kubectl describe sshroute` 看条件 reason；`UsernameConflict` 时确认用户名是否被更早创建的路由占用。 |
-| `ResolvedRefs=False` | 后端 Service 或 `<service>-hostkey` 缺失、键名不是 `ssh_host_ed25519_key`。 |
+| `ResolvedRefs=False` | 后端 Service 缺失、内联 `hostKey` 格式非法，或 `<service>-hostkey` 缺失/键名不是 `ssh_host_ed25519_key`。 |
 | 后端报 `Permission denied (publickey)` | 后端 `sshd` 未信任 `sshgw-identity` 的 `ssh-publickey`，或 `backendRefs[].username` 账号不存在。 |
-| 后端主机密钥校验失败 | `<service>-hostkey` 与后端 `sshd` 实际主机密钥不一致（后端重建后常见），需重新同步该 Secret。 |
+| 后端主机密钥校验失败 | `hostKey` 或 `<service>-hostkey` 与后端 `sshd` 实际主机密钥不一致（后端重建后常见），需重新同步。 |
 | 网关未创建 Deployment | `SSHGateway` 不在网关命名空间，或该命名空间已有更早创建的网关；查看条件 reason。 |
 
 查看当前生效的路由表：

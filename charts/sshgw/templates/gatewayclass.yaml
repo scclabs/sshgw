@@ -1,0 +1,16 @@
+{{- if .Values.gatewayClass.create }}
+apiVersion: sshgw.scclabs.dev/v1alpha1
+kind: SSHGatewayClass
+metadata:
+  name: {{ .Values.gatewayClass.name | default "sshgw" }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "sshgw.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  controllerName: sshgw.scclabs.dev/ssh-gateway
+  {{- with .Values.gatewayClass.description }}
+  description: {{ . | quote }}
+  {{- end }}
+{{- end }}

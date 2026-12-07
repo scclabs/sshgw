@@ -247,3 +247,50 @@ func TestFormatAuthorizedKeyWithCIDRs(t *testing.T) {
 		t.Fatal("FormatAuthorizedKeyWithCIDRs() accepted user-supplied key options, want error")
 	}
 }
+
+func TestParsePublicKeyAndParseHostKey(t *testing.T) {
+	privPEM, pubLine, err := GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pub, err := ParsePublicKey(pubLine + " host@backend\n")
+	if err != nil {
+		t.Fatalf("ParsePublicKey(pubLine) error = %v", err)
+	}
+	if got := AuthorizedKeyLine(pub); got != pubLine {
+		t.Fatalf("ParsePublicKey() = %q, want %q", got, pubLine)
+	}
+
+	// ParsePublicKey must reject private PEM keys, options, and empty strings.
+	if _, err := ParsePublicKey(string(privPEM)); err == nil {
+		t.Fatal("ParsePublicKey(privPEM) succeeded, want error")
+	}
+	if _, err := ParsePublicKey(`from="10.0.0.0/8" ` + pubLine); err == nil {
+		t.Fatal("ParsePublicKey(with options) succeeded, want error")
+	}
+	if _, err := ParsePublicKey("   "); err == nil {
+		t.Fatal("ParsePublicKey(empty) succeeded, want error")
+	}
+
+	// ParseHostKey accepts both a public key line and a legacy private PEM.
+	fromPub, err := ParseHostKey([]byte(pubLine + "\n"))
+	if err != nil {
+		t.Fatalf("ParseHostKey(pubLine) error = %v", err)
+	}
+	if got := AuthorizedKeyLine(fromPub); got != pubLine {
+		t.Fatalf("ParseHostKey(pubLine) = %q, want %q", got, pubLine)
+	}
+
+	fromPriv, err := ParseHostKey(privPEM)
+	if err != nil {
+		t.Fatalf("ParseHostKey(privPEM) error = %v", err)
+	}
+	if got := AuthorizedKeyLine(fromPriv); got != pubLine {
+		t.Fatalf("ParseHostKey(privPEM) = %q, want %q", got, pubLine)
+	}
+
+	if _, err := ParseHostKey(nil); err == nil {
+		t.Fatal("ParseHostKey(nil) succeeded, want error")
+	}
+}

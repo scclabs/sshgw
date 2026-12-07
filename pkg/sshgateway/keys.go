@@ -97,8 +97,47 @@ func PublicKeyOf(privatePEM []byte) (ssh.PublicKey, error) {
 		return nil, fmt.Errorf("parse private key: %w", err)
 	}
 	pub := signer.PublicKey()
+	if err := validatePublicKey(pub); err != nil {
+		return nil, fmt.Errorf("parse private key: %w", err)
+	}
 	publicKeyCache.set(digest, pub)
 	return pub, nil
+}
+
+// ParsePublicKey validates and parses a single-line OpenSSH public key.
+// Options, certificates, DSA keys, unsupported key types, weak/oversized RSA
+// keys, and private keys are rejected.
+func ParsePublicKey(line string) (ssh.PublicKey, error) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return nil, errors.New("parse key: empty key")
+	}
+	digest := sha256.Sum256([]byte(trimmed))
+	if cached, ok := publicKeyCache.get(digest); ok {
+		return cached, nil
+	}
+	pub, err := parseAndValidatePublicKey(trimmed)
+	if err != nil {
+		return nil, err
+	}
+	publicKeyCache.set(digest, pub)
+	return pub, nil
+}
+
+// ParseHostKey parses a backend host key stored in a <service>-hostkey Secret.
+// It accepts either a single-line OpenSSH public key or an OpenSSH PEM private
+// key (from which only the public key is extracted).
+func ParseHostKey(raw []byte) (ssh.PublicKey, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("parse host key: empty key data")
+	}
+	if len(raw) > MaxPrivateKeyPEMBytes {
+		return nil, fmt.Errorf("parse host key: exceeds %d bytes", MaxPrivateKeyPEMBytes)
+	}
+	if bytes.Contains(raw, []byte("PRIVATE KEY")) {
+		return PublicKeyOf(raw)
+	}
+	return ParsePublicKey(string(raw))
 }
 
 // AuthorizedKeyLine formats a public key as one authorized_keys line without
@@ -134,52 +173,67 @@ func hasDisallowedControlChars(s string) bool {
 	return false
 }
 
-// NormalizeAuthorizedKey checks one public key of a route and returns it in
-// canonical form. Keys with options (from=, command=, ...) and certificates are
-// rejected: a route grants a plain login and nothing more. DSA keys, unsupported
-// key types, and RSA keys outside [MinRSABits, MaxRSABits] are rejected as well.
-func NormalizeAuthorizedKey(line string) (string, error) {
-	if len(line) > MaxAuthorizedKeyLineBytes {
-		return "", fmt.Errorf("key exceeds maximum length of %d bytes", MaxAuthorizedKeyLineBytes)
-	}
-	if strings.ContainsAny(line, "\r\n") {
-		return "", errors.New("a key must be a single line")
-	}
-	if hasDisallowedControlChars(line) {
-		return "", errors.New("key contains invalid control characters")
-	}
-	if cached, ok := normalizedKeyCache.get(line); ok {
-		return cached, nil
-	}
-	key, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(line))
-	if err != nil {
-		return "", fmt.Errorf("parse key: %w", err)
-	}
-	if len(options) > 0 {
-		return "", errors.New("key options are not allowed")
-	}
-	if len(bytes.TrimSpace(rest)) > 0 {
-		return "", errors.New("unexpected data after the key")
-	}
+func validatePublicKey(key ssh.PublicKey) error {
 	if _, ok := key.(*ssh.Certificate); ok {
-		return "", errors.New("certificates are not allowed")
+		return errors.New("certificates are not allowed")
 	}
 	if key.Type() == "ssh-dss" {
-		return "", errors.New("DSA keys are not allowed")
+		return errors.New("DSA keys are not allowed")
 	}
 	if !isAllowedPublicKeyType(key.Type()) {
-		return "", fmt.Errorf("unsupported key type %q", key.Type())
+		return fmt.Errorf("unsupported key type %q", key.Type())
 	}
 	if ck, ok := key.(ssh.CryptoPublicKey); ok {
 		if rk, ok := ck.CryptoPublicKey().(*rsa.PublicKey); ok {
 			bits := rk.N.BitLen()
 			if bits < MinRSABits {
-				return "", fmt.Errorf("RSA keys must have at least %d bits", MinRSABits)
+				return fmt.Errorf("RSA keys must have at least %d bits", MinRSABits)
 			}
 			if bits > MaxRSABits {
-				return "", fmt.Errorf("RSA keys must have at most %d bits", MaxRSABits)
+				return fmt.Errorf("RSA keys must have at most %d bits", MaxRSABits)
 			}
 		}
+	}
+	return nil
+}
+
+func parseAndValidatePublicKey(line string) (ssh.PublicKey, error) {
+	if len(line) > MaxAuthorizedKeyLineBytes {
+		return nil, fmt.Errorf("key exceeds maximum length of %d bytes", MaxAuthorizedKeyLineBytes)
+	}
+	if strings.ContainsAny(line, "\r\n") {
+		return nil, errors.New("a key must be a single line")
+	}
+	if hasDisallowedControlChars(line) {
+		return nil, errors.New("key contains invalid control characters")
+	}
+	key, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(line))
+	if err != nil {
+		return nil, fmt.Errorf("parse key: %w", err)
+	}
+	if len(options) > 0 {
+		return nil, errors.New("key options are not allowed")
+	}
+	if len(bytes.TrimSpace(rest)) > 0 {
+		return nil, errors.New("unexpected data after the key")
+	}
+	if err := validatePublicKey(key); err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
+// NormalizeAuthorizedKey checks one public key of a route and returns it in
+// canonical form. Keys with options (from=, command=, ...) and certificates are
+// rejected: a route grants a plain login and nothing more. DSA keys, unsupported
+// key types, and RSA keys outside [MinRSABits, MaxRSABits] are rejected as well.
+func NormalizeAuthorizedKey(line string) (string, error) {
+	if cached, ok := normalizedKeyCache.get(line); ok {
+		return cached, nil
+	}
+	key, err := parseAndValidatePublicKey(line)
+	if err != nil {
+		return "", err
 	}
 	canonical := AuthorizedKeyLine(key)
 	normalizedKeyCache.set(line, canonical)

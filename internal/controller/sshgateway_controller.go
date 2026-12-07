@@ -301,6 +301,9 @@ func deploymentMatches(gw *v1alpha1.SSHGateway, existing, desired *appsv1.Deploy
 		ec[0].Image != dc[0].Image ||
 		!slices.Equal(ec[0].Args, dc[0].Args) ||
 		!equality.Semantic.DeepEqual(ec[0].Ports, dc[0].Ports) ||
+		!equality.Semantic.DeepEqual(ec[0].Resources, dc[0].Resources) ||
+		!equality.Semantic.DeepEqual(ec[0].ReadinessProbe, dc[0].ReadinessProbe) ||
+		!equality.Semantic.DeepEqual(ec[0].LivenessProbe, dc[0].LivenessProbe) ||
 		!equality.Semantic.DeepEqual(ec[0].VolumeMounts, dc[0].VolumeMounts) ||
 		!equality.Semantic.DeepEqual(ec[0].SecurityContext, dc[0].SecurityContext) ||
 		!equality.Semantic.DeepEqual(existing.Spec.Template.Spec.SecurityContext, desired.Spec.Template.Spec.SecurityContext) ||
@@ -507,6 +510,22 @@ func sshpiperConfigMap(gw *v1alpha1.SSHGateway, name string, config []byte) *cor
 	}
 }
 
+func sshpiperResources(gw *v1alpha1.SSHGateway) corev1.ResourceRequirements {
+	if gw.Spec.Resources != nil {
+		return *gw.Spec.Resources.DeepCopy()
+	}
+	return corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("10m"),
+			corev1.ResourceMemory: resource.MustParse("32Mi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("128Mi"),
+		},
+	}
+}
+
 // sshpiperDeployment runs sshpiper with the yaml plugin, which routes logins by
 // the ConfigMap of the gateway. It runs unprivileged, without forwarding, and
 // has no API access: it reads only its mounted files.
@@ -518,10 +537,15 @@ func sshpiperDeployment(
 ) *appsv1.Deployment {
 	labels := sshpiperLabels(gw)
 	tmpLimit := resource.MustParse("16Mi")
+	replicas := int32(1)
+	if gw.Spec.Replicas != nil && *gw.Spec.Replicas > 0 {
+		replicas = *gw.Spec.Replicas
+	}
+	tcpAction := &corev1.TCPSocketAction{Port: intstr.FromInt32(port)}
 	return &appsv1.Deployment{
 		ObjectMeta: sshpiperMeta(gw, name),
 		Spec: appsv1.DeploymentSpec{
-			Replicas: new(int32(1)),
+			Replicas: new(replicas),
 			Selector: &metav1.LabelSelector{MatchLabels: labels},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
@@ -550,7 +574,24 @@ func sshpiperDeployment(
 							// group-readable, which the plugin's 0400 check refuses.
 							"--no-check-perm",
 						},
-						Ports: []corev1.ContainerPort{{Name: sshPortName, ContainerPort: port, Protocol: corev1.ProtocolTCP}},
+						Ports:     []corev1.ContainerPort{{Name: sshPortName, ContainerPort: port, Protocol: corev1.ProtocolTCP}},
+						Resources: sshpiperResources(gw),
+						ReadinessProbe: &corev1.Probe{
+							ProbeHandler:        corev1.ProbeHandler{TCPSocket: tcpAction},
+							InitialDelaySeconds: 2,
+							TimeoutSeconds:      2,
+							PeriodSeconds:       5,
+							SuccessThreshold:    1,
+							FailureThreshold:    3,
+						},
+						LivenessProbe: &corev1.Probe{
+							ProbeHandler:        corev1.ProbeHandler{TCPSocket: tcpAction.DeepCopy()},
+							InitialDelaySeconds: 10,
+							TimeoutSeconds:      2,
+							PeriodSeconds:       15,
+							SuccessThreshold:    1,
+							FailureThreshold:    3,
+						},
 						VolumeMounts: []corev1.VolumeMount{
 							{Name: sshpiperServerKeyVolume, MountPath: sshpiperServerKeyDir, ReadOnly: true},
 							{Name: sshpiperConfigVolume, MountPath: sshpiperConfigDir, ReadOnly: true},

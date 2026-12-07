@@ -26,7 +26,7 @@ type ParentReference struct {
 	// name of the SSHGateway.
 	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`
-	// namespace of the SSHGateway. Defaults to the route's namespace.
+	// namespace of the SSHGateway. Defaults to the gateway namespace.
 	// +optional
 	Namespace *string `json:"namespace,omitempty"`
 	// sectionName is the listener of the gateway. Defaults to every listener.
@@ -44,8 +44,9 @@ type SSHRouteMatch struct {
 
 // SSHBackendRef is the Service a matched connection is forwarded to.
 type SSHBackendRef struct {
-	// name of the Service in the route's namespace that exposes an sshd. The
-	// Secret <name>-hostkey holds the SSH host key of that sshd; the gateway pins it.
+	// name of the Service in the route's namespace that exposes an sshd. When
+	// hostKey is omitted, the Secret <name>-hostkey holds the SSH host key of
+	// that sshd and the gateway pins it.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	Name string `json:"name"`
@@ -58,6 +59,12 @@ type SSHBackendRef struct {
 	// backend must accept the platform identity key for it.
 	// +kubebuilder:validation:Pattern="^[a-z_][a-z0-9_-]{0,31}$"
 	Username string `json:"username"`
+	// hostKey is an optional OpenSSH public host key line (e.g. "ssh-ed25519 AAAA...")
+	// that pins the sshd behind the Service directly without requiring a
+	// <name>-hostkey Secret. Only public keys are accepted.
+	// +kubebuilder:validation:MaxLength=16384
+	// +optional
+	HostKey string `json:"hostKey,omitempty"`
 }
 
 // SSHRouteRule forwards the connections of some usernames to a backend.

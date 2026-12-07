@@ -62,6 +62,7 @@ rules:
 - apiGroups:
   - sshgw.scclabs.dev
   resources:
+  - sshgatewayclasses/status
   - sshgateways/status
   - sshroutes/status
   verbs:

@@ -107,6 +107,7 @@ var _ = BeforeSuite(func() {
 	Expect(SetupIndexes(ctx, mgr.GetFieldIndexer(), configNamespace)).To(Succeed())
 
 	for _, r := range []interface{ SetupWithManager(ctrl.Manager) error }{
+		&SSHGatewayClassReconciler{Client: mgr.GetClient()},
 		&SSHGatewayReconciler{
 			Client: mgr.GetClient(), Scheme: mgr.GetScheme(),
 			GatewayNamespace: configNamespace, GatewayImage: testGatewayImage,
