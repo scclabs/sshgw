@@ -26,9 +26,12 @@ import (
 )
 
 const (
-	indexRouteBackend  = "spec.rules.backendRefs.name"
-	indexRouteParent   = "spec.parentRefs.gateway"
-	indexRouteUsername = "spec.rules.matches.username"
+	indexRouteBackend           = "spec.rules.backendRefs.name"
+	indexRouteParent            = "spec.parentRefs.gateway"
+	indexRouteUsername          = "spec.rules.matches.username"
+	indexRouteBackendNamespace  = "spec.rules.backendRefs.namespace"
+	indexRouteAuthKeysConfigMap = "spec.rules.authorizedKeysFrom.configMapRef"
+	indexRouteAuthKeysSecret    = "spec.rules.authorizedKeysFrom.secretRef"
 )
 
 func backendKey(namespace, name string) string {
@@ -43,7 +46,10 @@ func routeBackendIndexFunc(obj client.Object) []string {
 	var keys []string
 	for _, rule := range route.Spec.Rules {
 		for _, ref := range rule.BackendRefs {
-			k := backendKey(route.Namespace, ref.Name)
+			if ref.Name == "" {
+				continue
+			}
+			k := backendKey(backendNamespace(route.Namespace, ref), ref.Name)
 			if !slices.Contains(keys, k) {
 				keys = append(keys, k)
 			}
@@ -55,10 +61,10 @@ func routeBackendIndexFunc(obj client.Object) []string {
 func routeParentIndexFunc(gatewayNamespace string) client.IndexerFunc {
 	return func(obj client.Object) []string {
 		route, ok := obj.(*v1.SSHRoute)
-		if !ok {
+		if !ok || len(route.Spec.ParentRefs) == 0 {
 			return nil
 		}
-		var keys []string
+		keys := make([]string, 0, len(route.Spec.ParentRefs))
 		for _, ref := range route.Spec.ParentRefs {
 			k := parentGateway(ref, gatewayNamespace).String()
 			if !slices.Contains(keys, k) {
@@ -85,16 +91,82 @@ func routeUsernameIndexFunc(obj client.Object) []string {
 	return keys
 }
 
+func routeBackendNamespaceIndexFunc(obj client.Object) []string {
+	route, ok := obj.(*v1.SSHRoute)
+	if !ok {
+		return nil
+	}
+	var keys []string
+	for _, rule := range route.Spec.Rules {
+		for _, ref := range rule.BackendRefs {
+			bNS := backendNamespace(route.Namespace, ref)
+			if bNS != route.Namespace && !slices.Contains(keys, bNS) {
+				keys = append(keys, bNS)
+			}
+		}
+	}
+	return keys
+}
+
+func routeAuthKeysConfigMapIndexFunc(obj client.Object) []string {
+	route, ok := obj.(*v1.SSHRoute)
+	if !ok {
+		return nil
+	}
+	var keys []string
+	for _, rule := range route.Spec.Rules {
+		for _, src := range rule.AuthorizedKeysFrom {
+			if src.ConfigMapRef == nil || src.ConfigMapRef.Name == "" {
+				continue
+			}
+			k := backendKey(route.Namespace, src.ConfigMapRef.Name)
+			if !slices.Contains(keys, k) {
+				keys = append(keys, k)
+			}
+		}
+	}
+	return keys
+}
+
+func routeAuthKeysSecretIndexFunc(obj client.Object) []string {
+	route, ok := obj.(*v1.SSHRoute)
+	if !ok {
+		return nil
+	}
+	var keys []string
+	for _, rule := range route.Spec.Rules {
+		for _, src := range rule.AuthorizedKeysFrom {
+			if src.SecretRef == nil || src.SecretRef.Name == "" {
+				continue
+			}
+			k := backendKey(route.Namespace, src.SecretRef.Name)
+			if !slices.Contains(keys, k) {
+				keys = append(keys, k)
+			}
+		}
+	}
+	return keys
+}
+
 // SetupIndexes registers field indexers on SSHRoute so watches and planners
-// resolve backends, parent gateways, and username collisions in O(1).
+// resolve backends, parent gateways, usernames, cross-namespace grants, and
+// external authorized_keys sources in O(1).
 func SetupIndexes(ctx context.Context, indexer client.FieldIndexer, gatewayNamespace string) error {
-	if err := indexer.IndexField(ctx, &v1.SSHRoute{}, indexRouteBackend, routeBackendIndexFunc); err != nil {
-		return err
+	indexes := []struct {
+		field string
+		fn    client.IndexerFunc
+	}{
+		{indexRouteBackend, routeBackendIndexFunc},
+		{indexRouteParent, routeParentIndexFunc(gatewayNamespace)},
+		{indexRouteUsername, routeUsernameIndexFunc},
+		{indexRouteBackendNamespace, routeBackendNamespaceIndexFunc},
+		{indexRouteAuthKeysConfigMap, routeAuthKeysConfigMapIndexFunc},
+		{indexRouteAuthKeysSecret, routeAuthKeysSecretIndexFunc},
 	}
-	if err := indexer.IndexField(
-		ctx, &v1.SSHRoute{}, indexRouteParent, routeParentIndexFunc(gatewayNamespace),
-	); err != nil {
-		return err
+	for _, idx := range indexes {
+		if err := indexer.IndexField(ctx, &v1.SSHRoute{}, idx.field, idx.fn); err != nil {
+			return err
+		}
 	}
-	return indexer.IndexField(ctx, &v1.SSHRoute{}, indexRouteUsername, routeUsernameIndexFunc)
+	return nil
 }

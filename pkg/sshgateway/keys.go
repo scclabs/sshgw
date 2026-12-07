@@ -14,7 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"slices"
 	"strings"
 	"sync"
 
@@ -29,6 +28,8 @@ const (
 	MaxRSABits = 16384
 	// MaxAuthorizedKeyLineBytes bounds authorized_keys input lines to prevent parser DoS.
 	MaxAuthorizedKeyLineBytes = 16384
+	// MaxAuthorizedKeysPerRule bounds the distinct authorized public keys admitted by one rule.
+	MaxAuthorizedKeysPerRule = 256
 	// MaxPrivateKeyPEMBytes bounds PEM host keys read from cluster Secrets.
 	MaxPrivateKeyPEMBytes = 65536
 	maxKeyCacheEntries    = 16384
@@ -146,6 +147,15 @@ func AuthorizedKeyLine(key ssh.PublicKey) string {
 	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
 }
 
+// FingerprintSHA256 returns the OpenSSH SHA-256 fingerprint ("SHA256:...") of
+// pub, or an empty string when pub is nil.
+func FingerprintSHA256(pub ssh.PublicKey) string {
+	if pub == nil {
+		return ""
+	}
+	return ssh.FingerprintSHA256(pub)
+}
+
 // isAllowedPublicKeyType permits modern non-certificate OpenSSH key algorithms
 // and rejects legacy DSA or unknown/custom types.
 func isAllowedPublicKeyType(typ string) bool {
@@ -240,6 +250,50 @@ func NormalizeAuthorizedKey(line string) (string, error) {
 	return canonical, nil
 }
 
+// ParseAuthorizedKeysBlock parses a multi-line OpenSSH authorized_keys block
+// such as a ConfigMap or Secret value. Blank lines and '#' comment lines are
+// skipped; every remaining line is strictly validated via NormalizeAuthorizedKey
+// (rejecting options, certificates, DSA, unsupported key types, weak/oversized
+// RSA keys, and control characters). Duplicate keys are collapsed preserving
+// first-seen order. An empty key set or more than maxKeys distinct keys returns
+// an error. When maxKeys <= 0, MaxAuthorizedKeysPerRule is used.
+func ParseAuthorizedKeysBlock(raw string, maxKeys int) ([]string, error) {
+	if maxKeys <= 0 {
+		maxKeys = MaxAuthorizedKeysPerRule
+	}
+	var (
+		keys []string
+		seen map[string]struct{}
+	)
+	lineNum := 0
+	for line := range strings.SplitSeq(raw, "\n") {
+		lineNum++
+		trimmed := strings.Trim(strings.TrimSuffix(line, "\r"), " \t")
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		norm, err := NormalizeAuthorizedKey(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: %w", lineNum, err)
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, 4)
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		if len(keys) >= maxKeys {
+			return nil, fmt.Errorf("authorized keys exceed maximum of %d keys", maxKeys)
+		}
+		seen[norm] = struct{}{}
+		keys = append(keys, norm)
+	}
+	if len(keys) == 0 {
+		return nil, errors.New("authorized keys block contains no keys")
+	}
+	return keys, nil
+}
+
 // KnownHostsLine returns the known_hosts entry that pins key for the sshd at
 // addr (host:port), in the form the SSH client checks it against.
 func KnownHostsLine(addr string, key ssh.PublicKey) string {
@@ -259,6 +313,20 @@ func KnownHostsData(addr string, key ssh.PublicKey) string {
 	return base64.StdEncoding.EncodeToString(raw)
 }
 
+func canonicalizeCIDR(entry, trimmed string) (string, error) {
+	pfx, err := netip.ParsePrefix(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid CIDR %q: %w", entry, err)
+	}
+	if pfx.Addr().Is4In6() {
+		if pfx.Bits() < 96 {
+			return "", fmt.Errorf("invalid IPv4-mapped CIDR %q: prefix length must be >= 96", entry)
+		}
+		pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96)
+	}
+	return pfx.Masked().String(), nil
+}
+
 // ParseCIDRList validates a slice of CIDR blocks with netip.ParsePrefix,
 // unmaps IPv4-mapped IPv6 prefixes, and returns their canonical deduplicated
 // string representation.
@@ -267,20 +335,50 @@ func ParseCIDRList(raw []string) ([]string, error) {
 		return nil, nil
 	}
 	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, entry := range raw {
+		canonical, err := canonicalizeCIDR(entry, strings.TrimSpace(entry))
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[canonical]; !dup {
+			seen[canonical] = struct{}{}
+			out = append(out, canonical)
+		}
+	}
+	return out, nil
+}
+
+// ParseIPOrCIDRList validates a slice of IP addresses or CIDR blocks, unmaps
+// IPv4-mapped IPv6 addresses and prefixes, and returns their canonical
+// deduplicated string representation.
+func ParseIPOrCIDRList(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
 	for _, entry := range raw {
 		trimmed := strings.TrimSpace(entry)
-		pfx, err := netip.ParsePrefix(trimmed)
-		if err != nil {
-			return nil, fmt.Errorf("invalid CIDR %q: %w", entry, err)
-		}
-		if pfx.Addr().Is4In6() {
-			if pfx.Bits() < 96 {
-				return nil, fmt.Errorf("invalid IPv4-mapped CIDR %q: prefix length must be >= 96", entry)
+		var canonical string
+		if strings.Contains(trimmed, "/") {
+			var err error
+			canonical, err = canonicalizeCIDR(entry, trimmed)
+			if err != nil {
+				return nil, err
 			}
-			pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96)
+		} else {
+			addr, err := netip.ParseAddr(trimmed)
+			if err != nil {
+				return nil, fmt.Errorf("invalid IP or CIDR %q: %w", entry, err)
+			}
+			if addr.Zone() != "" {
+				return nil, fmt.Errorf("invalid IP %q: IPv6 zone is not allowed", entry)
+			}
+			canonical = addr.Unmap().String()
 		}
-		canonical := pfx.Masked().String()
-		if !slices.Contains(out, canonical) {
+		if _, dup := seen[canonical]; !dup {
+			seen[canonical] = struct{}{}
 			out = append(out, canonical)
 		}
 	}

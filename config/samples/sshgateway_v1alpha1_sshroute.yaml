@@ -5,26 +5,44 @@ metadata:
     app.kubernetes.io/name: sshgw
     app.kubernetes.io/managed-by: kustomize
   name: agent-login
-  # The namespace of the backend Service this route reaches.
+  # The namespace of the route (and default namespace for backendRefs).
   namespace: project-demo
 spec:
   parentRefs:
     # The gateway of the gateway namespace (default when namespace is omitted).
     - name: main
+  # Optional route lifecycle controls:
+  # disabled: false
+  # expiresAt: "2026-12-31T23:59:59Z"
   rules:
     - matches:
-        # The login name clients use. A name is claimed by the first route that
-        # matches it, so keep it unique across the gateway.
+        # The login name clients use. A name is claimed by the first active route
+        # that matches it, so keep it unique across the gateway.
         - username: alice
+      # disabled: false
       # The public keys allowed to log in as alice. Only key authentication is
       # accepted: there is no password.
       authorizedKeys:
         - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyReplaceMeWithYourOwnKeyExample alice@example.com
+      # Optional: load keys from same-namespace ConfigMaps/Secrets (default key: authorized_keys).
+      # authorizedKeysFrom:
+      #   - configMapRef:
+      #       name: alice-keys
+      #       key: authorized_keys
+      # Optional client source IP ACLs (deniedCIDRs takes precedence over allowedCIDRs):
+      # allowedCIDRs:
+      #   - 10.0.0.0/8
+      # deniedCIDRs:
+      #   - 10.0.0.99/32
       backendRefs:
-        # The Service that exposes the sshd, in the namespace of the route.
+        # The Service that exposes the sshd. Omit namespace to target a Service
+        # in this route's namespace; cross-namespace references require an
+        # SSHReferenceGrant in the target namespace.
         # Either provide hostKey inline (OpenSSH public key line) or create a
         # Secret named <name>-hostkey with key ssh_host_ed25519_key.
         - name: agent
+          # namespace: shared-backends
+          # port: 22
           # The account the gateway logs in to the backend as.
           username: agent
           # hostKey: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBackendHostPublicKeyExample

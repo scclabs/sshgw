@@ -116,6 +116,114 @@ func TestGenerateEd25519RoundTrip(t *testing.T) {
 	}
 }
 
+func TestFingerprintSHA256(t *testing.T) {
+	if got := FingerprintSHA256(nil); got != "" {
+		t.Fatalf("FingerprintSHA256(nil) = %q, want empty", got)
+	}
+	_, line, err := GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := ParsePublicKey(line)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := FingerprintSHA256(pub)
+	want := ssh.FingerprintSHA256(pub)
+	if got != want || !strings.HasPrefix(got, "SHA256:") {
+		t.Fatalf("FingerprintSHA256() = %q, want %q", got, want)
+	}
+}
+
+func TestParseAuthorizedKeysBlock(t *testing.T) {
+	_, k1, err := GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, k2, err := GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, k3, err := GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weakRSA, err := ssh.NewPublicKey(&rsaKey.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pub1, err := ParsePublicKey(k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := &ssh.Certificate{Key: pub1, CertType: ssh.UserCert, ValidBefore: ssh.CertTimeInfinity}
+	if err := cert.SignCert(rand.Reader, mustSigner(t)); err != nil {
+		t.Fatal(err)
+	}
+	certLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(cert)))
+
+	t.Run("parses comments blanks crlf and deduplicates", func(t *testing.T) {
+		block := strings.Join([]string{
+			"# team keys",
+			"   # indented comment",
+			"",
+			"  " + k1 + " alice@laptop\r",
+			"\t\r",
+			k2 + " bob@desktop",
+			k1 + " alice@backup\r",
+		}, "\n")
+		got, err := ParseAuthorizedKeysBlock(block, 2)
+		if err != nil {
+			t.Fatalf("ParseAuthorizedKeysBlock() error = %v", err)
+		}
+		want := []string{k1, k2}
+		if !slices.Equal(got, want) {
+			t.Fatalf("ParseAuthorizedKeysBlock() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("zero maxKeys defaults to MaxAuthorizedKeysPerRule", func(t *testing.T) {
+		got, err := ParseAuthorizedKeysBlock(k1+"\n", 0)
+		if err != nil {
+			t.Fatalf("ParseAuthorizedKeysBlock() error = %v", err)
+		}
+		if !slices.Equal(got, []string{k1}) {
+			t.Fatalf("ParseAuthorizedKeysBlock() = %v, want [%s]", got, k1)
+		}
+	})
+
+	tests := []struct {
+		name    string
+		raw     string
+		maxKeys int
+		wantErr string
+	}{
+		{name: "empty block", raw: "", maxKeys: 10, wantErr: "contains no keys"},
+		{name: "comments and blanks only", raw: "# comment\n  \n\t\r\n", maxKeys: 10, wantErr: "contains no keys"},
+		{name: "rejects options on second line", raw: k1 + "\ncommand=\"id\" " + k2, maxKeys: 10, wantErr: "line 2:"},
+		{name: "rejects no-pty option", raw: "no-pty " + k1, maxKeys: 10, wantErr: "key options are not allowed"},
+		{name: "rejects certificates", raw: k1 + "\n" + certLine, maxKeys: 10, wantErr: "certificates are not allowed"},
+		{name: "rejects weak rsa", raw: AuthorizedKeyLine(weakRSA), maxKeys: 10, wantErr: "at least 2048 bits"},
+		{name: "rejects embedded CR", raw: k1 + "\r" + k2, maxKeys: 10, wantErr: "must be a single line"},
+		{name: "rejects control char", raw: k1 + "\x00", maxKeys: 10, wantErr: "invalid control characters"},
+		{name: "enforces maxKeys", raw: k1 + "\n" + k2 + "\n" + k3, maxKeys: 2, wantErr: "exceed maximum"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParseAuthorizedKeysBlock(tt.raw, tt.maxKeys)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("ParseAuthorizedKeysBlock() = (%v, %v), want error containing %q", got, err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestKnownHostsData(t *testing.T) {
 	_, line, err := GenerateEd25519()
 	if err != nil {
@@ -148,6 +256,7 @@ func TestKnownHostsData(t *testing.T) {
 const (
 	testAllowCIDR  = "10.0.0.0/8"
 	testAllowCIDR2 = "172.16.0.0/12"
+	testIPv4       = "10.0.0.1"
 )
 
 func TestParseCIDRList(t *testing.T) {
@@ -163,12 +272,12 @@ func TestParseCIDRList(t *testing.T) {
 	if empty, err := ParseCIDRList(nil); err != nil || empty != nil {
 		t.Fatalf("ParseCIDRList(nil) = (%v, %v), want (nil, nil)", empty, err)
 	}
-	if _, err := ParseCIDRList([]string{"10.0.0.1"}); err == nil {
+	if _, err := ParseCIDRList([]string{testIPv4}); err == nil {
 		t.Fatal("ParseCIDRList() succeeded for bare IP without mask, want error")
 	}
 
 	// IPv4-mapped IPv6 prefixes >= /96 are unmapped to canonical IPv4 CIDRs and deduplicated.
-	unmapped, err := ParseCIDRList([]string{"::ffff:10.0.0.5/104", "10.0.0.0/8"})
+	unmapped, err := ParseCIDRList([]string{"::ffff:10.0.0.5/104", testAllowCIDR})
 	if err != nil {
 		t.Fatalf("ParseCIDRList(4in6) error = %v", err)
 	}
@@ -179,6 +288,50 @@ func TestParseCIDRList(t *testing.T) {
 	// IPv4-mapped IPv6 prefixes < /96 span beyond IPv4 and must be rejected.
 	if _, err := ParseCIDRList([]string{"::ffff:0:0/64"}); err == nil {
 		t.Fatal("ParseCIDRList(::ffff:0:0/64) succeeded, want error")
+	}
+}
+
+func TestParseIPOrCIDRList(t *testing.T) {
+	if empty, err := ParseIPOrCIDRList(nil); err != nil || empty != nil {
+		t.Fatalf("ParseIPOrCIDRList(nil) = (%v, %v), want (nil, nil)", empty, err)
+	}
+	if empty, err := ParseIPOrCIDRList([]string{}); err != nil || empty != nil {
+		t.Fatalf("ParseIPOrCIDRList(empty) = (%v, %v), want (nil, nil)", empty, err)
+	}
+
+	got, err := ParseIPOrCIDRList([]string{
+		" " + testIPv4 + " ",
+		"::ffff:10.0.0.1",
+		"2001:0db8::0001",
+		"192.168.2.9/24",
+		"::ffff:10.0.0.5/104",
+		testAllowCIDR,
+		"2001:db8:1::9/48",
+	})
+	if err != nil {
+		t.Fatalf("ParseIPOrCIDRList() error = %v", err)
+	}
+	want := []string{testIPv4, "2001:db8::1", "192.168.2.0/24", testAllowCIDR, "2001:db8:1::/48"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ParseIPOrCIDRList() = %v, want %v", got, want)
+	}
+
+	invalid := []struct {
+		name  string
+		entry string
+	}{
+		{name: "empty entry", entry: ""},
+		{name: "not an ip", entry: "not-an-ip"},
+		{name: "invalid cidr prefix", entry: "10.0.0.1/33"},
+		{name: "4in6 prefix below 96", entry: "::ffff:0:0/64"},
+		{name: "ipv6 zone", entry: "fe80::1%eth0"},
+	}
+	for _, tt := range invalid {
+		t.Run(tt.name, func(t *testing.T) {
+			if res, err := ParseIPOrCIDRList([]string{tt.entry}); err == nil {
+				t.Fatalf("ParseIPOrCIDRList(%q) = %v, want error", tt.entry, res)
+			}
+		})
 	}
 }
 

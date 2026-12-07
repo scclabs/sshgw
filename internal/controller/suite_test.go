@@ -50,7 +50,7 @@ const (
 	timeout  = 30 * time.Second
 	interval = 250 * time.Millisecond
 	// testGatewayImage is the sshpiper image the specs' gateways run.
-	testGatewayImage = "ghcr.io/tg123/sshpiperd:full-v1.6.1"
+	testGatewayImage = "ghcr.io/tg123/sshpiperd:full-v1.6.3"
 )
 
 var (
@@ -106,13 +106,25 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 	Expect(SetupIndexes(ctx, mgr.GetFieldIndexer(), configNamespace)).To(Succeed())
 
+	recorder := mgr.GetEventRecorder("sshgw")
 	for _, r := range []interface{ SetupWithManager(ctrl.Manager) error }{
-		&SSHGatewayClassReconciler{Client: mgr.GetClient()},
-		&SSHGatewayReconciler{
-			Client: mgr.GetClient(), Scheme: mgr.GetScheme(),
-			GatewayNamespace: configNamespace, GatewayImage: testGatewayImage,
+		&SSHGatewayClassReconciler{
+			Client:   mgr.GetClient(),
+			Recorder: recorder,
 		},
-		&SSHRouteReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), GatewayNamespace: configNamespace},
+		&SSHGatewayReconciler{
+			Client:           mgr.GetClient(),
+			Scheme:           mgr.GetScheme(),
+			GatewayNamespace: configNamespace,
+			GatewayImage:     testGatewayImage,
+			Recorder:         recorder,
+		},
+		&SSHRouteReconciler{
+			Client:           mgr.GetClient(),
+			Scheme:           mgr.GetScheme(),
+			GatewayNamespace: configNamespace,
+			Recorder:         recorder,
+		},
 	} {
 		Expect(r.SetupWithManager(mgr)).To(Succeed())
 	}

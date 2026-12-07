@@ -1,0 +1,27 @@
+{{- if .Values.rbac.helpers.enabled }}
+apiVersion: rbac.authorization.k8s.io/v1
+{{- if .Values.rbac.namespaced }}
+kind: Role
+{{- else }}
+kind: ClusterRole
+{{- end }}
+metadata:
+{{- if .Values.rbac.namespaced }}
+  namespace: {{ .Release.Namespace }}
+{{- end }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "sshgw.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  name: {{ include "sshgw.resourceName" (dict "suffix" "sshreferencegrant-viewer-role" "context" $) }}
+rules:
+- apiGroups:
+  - sshgw.scclabs.dev
+  resources:
+  - sshreferencegrants
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}

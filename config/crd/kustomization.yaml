@@ -3,4 +3,5 @@ resources:
 - bases/sshgw.scclabs.dev_sshgateways.yaml
 - bases/sshgw.scclabs.dev_sshroutes.yaml
 - bases/sshgw.scclabs.dev_sshgatewayclasses.yaml
+- bases/sshgw.scclabs.dev_sshreferencegrants.yaml
 # +kubebuilder:scaffold:crdkustomizeresource

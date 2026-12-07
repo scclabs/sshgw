@@ -18,8 +18,11 @@ package v1alpha1
 
 import (
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // Condition types of the SSH gateway API. They follow the Gateway API naming.
@@ -34,24 +37,33 @@ const (
 	// SSHConditionResolvedRefs is set on the parents of SSHRoutes whose
 	// backends exist and carry a host key.
 	SSHConditionResolvedRefs = "ResolvedRefs"
+	// SSHConditionExpired is set on the parents of SSHRoutes that specify
+	// spec.expiresAt, reporting True once the expiry timestamp has passed.
+	SSHConditionExpired = "Expired"
 )
 
 // Reasons of the SSH gateway conditions.
 const (
-	SSHReasonAccepted              = "Accepted"
-	SSHReasonInvalid               = "Invalid"
-	SSHReasonNotGatewayNamespace   = "NotGatewayNamespace"
-	SSHReasonNoMatchingParent      = "NoMatchingParent"
-	SSHReasonNotAllowedByListeners = "NotAllowedByListeners"
-	SSHReasonInvalidAuthorizedKeys = "InvalidAuthorizedKeys"
-	SSHReasonInvalidCIDR           = "InvalidCIDR"
-	SSHReasonUsernameConflict      = "UsernameConflict"
-	SSHReasonResolvedRefs          = "ResolvedRefs"
-	SSHReasonBackendNotFound       = "BackendNotFound"
-	SSHReasonHostKeyNotFound       = "HostKeyNotFound"
-	SSHReasonProgrammed            = "Programmed"
-	SSHReasonReady                 = "Ready"
-	SSHReasonNotReady              = "NotReady"
+	SSHReasonAccepted                     = "Accepted"
+	SSHReasonInvalid                      = "Invalid"
+	SSHReasonNotGatewayNamespace          = "NotGatewayNamespace"
+	SSHReasonNoMatchingParent             = "NoMatchingParent"
+	SSHReasonNotAllowedByListeners        = "NotAllowedByListeners"
+	SSHReasonInvalidAuthorizedKeys        = "InvalidAuthorizedKeys"
+	SSHReasonInvalidCIDR                  = "InvalidCIDR"
+	SSHReasonUsernameConflict             = "UsernameConflict"
+	SSHReasonResolvedRefs                 = "ResolvedRefs"
+	SSHReasonBackendNotFound              = "BackendNotFound"
+	SSHReasonHostKeyNotFound              = "HostKeyNotFound"
+	SSHReasonRefNotPermitted              = "RefNotPermitted"
+	SSHReasonAuthorizedKeysSourceNotFound = "AuthorizedKeysSourceNotFound"
+	SSHReasonDisabled                     = "Disabled"
+	SSHReasonExpired                      = "Expired"
+	SSHReasonNotExpired                   = "NotExpired"
+	SSHReasonConfigTooLarge               = "ConfigTooLarge"
+	SSHReasonProgrammed                   = "Programmed"
+	SSHReasonReady                        = "Ready"
+	SSHReasonNotReady                     = "NotReady"
 )
 
 // SSHListenerProtocol is the protocol a listener accepts.
@@ -60,6 +72,33 @@ type SSHListenerProtocol string
 
 // SSHProtocol is the only protocol: SSH, with public-key authentication only.
 const SSHProtocol SSHListenerProtocol = "SSH"
+
+// SSHLogLevel controls the verbosity of sshpiperd logs.
+// +kubebuilder:validation:Enum=debug;info;warn;error
+type SSHLogLevel string
+
+const (
+	// SSHLogLevelDebug enables verbose debug logging in sshpiperd.
+	SSHLogLevelDebug SSHLogLevel = "debug"
+	// SSHLogLevelInfo enables standard informational logging in sshpiperd.
+	SSHLogLevelInfo SSHLogLevel = "info"
+	// SSHLogLevelWarn logs warnings and errors only.
+	SSHLogLevelWarn SSHLogLevel = "warn"
+	// SSHLogLevelError logs errors only.
+	SSHLogLevelError SSHLogLevel = "error"
+)
+
+// SSHScreenRecordingFormat selects the output format for sshpiperd session
+// screen recordings.
+// +kubebuilder:validation:Enum=asciicast;typescript
+type SSHScreenRecordingFormat string
+
+const (
+	// SSHScreenRecordingFormatAsciicast writes recordings in asciinema cast format.
+	SSHScreenRecordingFormatAsciicast SSHScreenRecordingFormat = "asciicast"
+	// SSHScreenRecordingFormatTypescript writes recordings in script(1) typescript format.
+	SSHScreenRecordingFormatTypescript SSHScreenRecordingFormat = "typescript"
+)
 
 // RouteNamespacesFrom selects the namespaces whose SSHRoutes may attach.
 // +kubebuilder:validation:Enum=Same;All;Selector
@@ -75,6 +114,8 @@ const (
 )
 
 // RouteNamespaces selects the namespaces an SSHGateway accepts routes from.
+// +kubebuilder:validation:XValidation:rule="!(has(self.from) && self.from == 'Selector') || has(self.selector)",message="selector is required when from is Selector"
+// +kubebuilder:validation:XValidation:rule="(has(self.from) && self.from == 'Selector') || !has(self.selector)",message="selector is only allowed when from is Selector"
 type RouteNamespaces struct {
 	// from is Same (the default), All or Selector.
 	// +kubebuilder:default=Same
@@ -114,7 +155,153 @@ type SSHListener struct {
 	AllowedRoutes *AllowedRoutes `json:"allowedRoutes,omitempty"`
 }
 
+// SSHGatewayPDBSpec configures a PodDisruptionBudget for the gateway Deployment.
+// +kubebuilder:validation:XValidation:rule="!(has(self.minAvailable) && has(self.maxUnavailable))",message="minAvailable and maxUnavailable are mutually exclusive"
+type SSHGatewayPDBSpec struct {
+	// enabled creates a PodDisruptionBudget for the gateway Deployment when true.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// minAvailable is the minimum number or percentage of gateway pods that must
+	// remain available during voluntary disruptions. Defaults to 1 when both
+	// minAvailable and maxUnavailable are omitted.
+	// +optional
+	MinAvailable *intstr.IntOrString `json:"minAvailable,omitempty"`
+	// maxUnavailable is the maximum number or percentage of gateway pods that may
+	// be unavailable during voluntary disruptions.
+	// +optional
+	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
+}
+
+// SSHGatewayMetricsSpec configures the sshpiperd Prometheus metrics plugin.
+type SSHGatewayMetricsSpec struct {
+	// enabled runs the sshpiperd metrics plugin and exposes it via an internal
+	// ClusterIP Service.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// port the sshpiperd metrics HTTP endpoint listens on. Defaults to 9000.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	// +kubebuilder:default=9000
+	// +optional
+	Port int32 `json:"port,omitempty"`
+	// collectPipeCreateErrors records metrics when sshpiper fails to create a pipe.
+	// +optional
+	CollectPipeCreateErrors bool `json:"collectPipeCreateErrors,omitempty"`
+	// collectUpstreamAuthFailures records metrics when upstream authentication fails.
+	// +optional
+	CollectUpstreamAuthFailures bool `json:"collectUpstreamAuthFailures,omitempty"`
+}
+
+// SSHGatewayFailToBanSpec configures the sshpiperd failtoban plugin.
+type SSHGatewayFailToBanSpec struct {
+	// enabled turns on the failtoban plugin to temporarily ban client IPs after
+	// repeated authentication failures.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// maxFailures is the number of failed authentication attempts before an IP is
+	// banned. Defaults to 5.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=1000
+	// +kubebuilder:default=5
+	// +optional
+	MaxFailures int32 `json:"maxFailures,omitempty"`
+	// banDuration is how long a banned IP stays blocked (e.g. "60m"). Defaults to
+	// 60m when omitted.
+	// +optional
+	BanDuration *metav1.Duration `json:"banDuration,omitempty"`
+	// logOnly logs ban decisions without blocking connections when true.
+	// +optional
+	LogOnly bool `json:"logOnly,omitempty"`
+	// ignoreIPs lists client IPs or CIDRs exempt from banning. Loopback addresses
+	// and the node host IP are always ignored automatically.
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	IgnoreIPs []string `json:"ignoreIPs,omitempty"`
+}
+
+// SSHGatewayProxyProtocolSpec configures PROXY protocol header parsing on sshpiperd.
+// +kubebuilder:validation:XValidation:rule="!(has(self.enabled) && self.enabled) || (has(self.allowedAddresses) && size(self.allowedAddresses) > 0)",message="allowedAddresses must be non-empty when proxyProtocol is enabled"
+type SSHGatewayProxyProtocolSpec struct {
+	// enabled enables PROXY protocol v1/v2 parsing for connections arriving from
+	// trusted proxies or load balancers.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// allowedAddresses lists the trusted proxy IPs or CIDRs permitted to send
+	// PROXY protocol headers. Required when enabled is true.
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	AllowedAddresses []string `json:"allowedAddresses,omitempty"`
+	// readHeaderTimeout bounds how long sshpiperd waits to read the PROXY header
+	// (must be > 0 and <= 30s when set).
+	// +optional
+	ReadHeaderTimeout *metav1.Duration `json:"readHeaderTimeout,omitempty"`
+}
+
+// SSHGatewayNetworkPolicySpec configures a NetworkPolicy for the gateway pods.
+type SSHGatewayNetworkPolicySpec struct {
+	// enabled creates a NetworkPolicy for the gateway pods when true.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// ingressFrom restricts peers allowed to reach the SSH listener port.
+	// When empty, any source is permitted to reach the SSH port.
+	// +kubebuilder:validation:MaxItems=32
+	// +optional
+	IngressFrom []networkingv1.NetworkPolicyPeer `json:"ingressFrom,omitempty"`
+	// metricsIngressFrom restricts peers allowed to scrape the metrics port when
+	// metrics are enabled.
+	// +kubebuilder:validation:MaxItems=32
+	// +optional
+	MetricsIngressFrom []networkingv1.NetworkPolicyPeer `json:"metricsIngressFrom,omitempty"`
+	// egressTo configures destination peers the gateway pods may connect to (DNS
+	// egress on TCP/UDP port 53 is always allowed). When empty, egress defaults
+	// to DNS plus the gateway's allowed route namespaces and authorized backend
+	// namespaces; when non-empty, it replaces those default backend egress peers.
+	// +kubebuilder:validation:MaxItems=32
+	// +optional
+	EgressTo []networkingv1.NetworkPolicyPeer `json:"egressTo,omitempty"`
+}
+
+// SSHGatewayAuditSpec configures sshpiperd session screen recording.
+// +kubebuilder:validation:XValidation:rule="!(has(self.enabled) && self.enabled) || ((has(self.persistentVolumeClaimName) && size(self.persistentVolumeClaimName) > 0) != (has(self.emptyDir) && self.emptyDir))",message="when audit is enabled, specify exactly one of persistentVolumeClaimName or emptyDir"
+type SSHGatewayAuditSpec struct {
+	// enabled turns on sshpiperd session screen recording when true.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// format selects the recording file format (asciicast or typescript).
+	// Defaults to asciicast.
+	// +kubebuilder:default=asciicast
+	// +optional
+	Format SSHScreenRecordingFormat `json:"format,omitempty"`
+	// usernameAsSubdir stores recordings in per-username subdirectories when true.
+	// Defaults to true.
+	// +kubebuilder:default=true
+	// +optional
+	UsernameAsSubdir *bool `json:"usernameAsSubdir,omitempty"`
+	// persistentVolumeClaimName names an existing PersistentVolumeClaim in the
+	// gateway namespace to store recordings. Mutually exclusive with emptyDir.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	PersistentVolumeClaimName string `json:"persistentVolumeClaimName,omitempty"`
+	// emptyDir stores recordings in a pod-local emptyDir volume when true.
+	// Mutually exclusive with persistentVolumeClaimName.
+	// +optional
+	EmptyDir bool `json:"emptyDir,omitempty"`
+	// emptyDirSizeLimit sets the maximum size of the recording emptyDir volume
+	// (defaults to 256Mi when emptyDir is true and omitted).
+	// +optional
+	EmptyDirSizeLimit *resource.Quantity `json:"emptyDirSizeLimit,omitempty"`
+}
+
 // SSHGatewaySpec defines the desired state of SSHGateway.
+// +kubebuilder:validation:XValidation:rule="!has(self.loadBalancerSourceRanges) || size(self.loadBalancerSourceRanges) == 0 || !has(self.serviceType) || self.serviceType == 'LoadBalancer'",message="loadBalancerSourceRanges is only allowed when serviceType is LoadBalancer"
+// +kubebuilder:validation:XValidation:rule="(!has(self.loadBalancerClass) && (!has(self.loadBalancerIP) || size(self.loadBalancerIP) == 0)) || !has(self.serviceType) || self.serviceType == 'LoadBalancer'",message="loadBalancerClass and loadBalancerIP are only allowed when serviceType is LoadBalancer"
+// +kubebuilder:validation:XValidation:rule="!has(self.nodePort) || !has(self.serviceType) || self.serviceType != 'ClusterIP'",message="nodePort is not allowed when serviceType is ClusterIP"
+// +kubebuilder:validation:XValidation:rule="(!has(self.externalTrafficPolicy) || size(self.externalTrafficPolicy) == 0) || !has(self.serviceType) || self.serviceType != 'ClusterIP'",message="externalTrafficPolicy is not allowed when serviceType is ClusterIP"
+// +kubebuilder:validation:XValidation:rule="!has(self.ipFamilies) || self.ipFamilies.all(f, f == 'IPv4' || f == 'IPv6')",message="ipFamilies entries must be IPv4 or IPv6"
+// +kubebuilder:validation:XValidation:rule="!has(self.ipFamilies) || size(self.ipFamilies) <= 1 || !((self.ipFamilies[0] == 'IPv4' && self.ipFamilies[1] == 'IPv4') || (self.ipFamilies[0] == 'IPv6' && self.ipFamilies[1] == 'IPv6'))",message="ipFamilies entries must be unique"
+// +kubebuilder:validation:XValidation:rule="!has(self.ipFamilies) || size(self.ipFamilies) <= 1 || (has(self.ipFamilyPolicy) && self.ipFamilyPolicy != 'SingleStack')",message="ipFamilyPolicy must be PreferDualStack or RequireDualStack when two ipFamilies are specified"
+// +kubebuilder:validation:XValidation:rule="!(has(self.metrics) && has(self.metrics.enabled) && self.metrics.enabled) || !has(self.listeners) || size(self.listeners) == 0 || !has(self.listeners[0].port) || ((has(self.metrics.port) && self.metrics.port > 0 ? self.metrics.port : 9000) != self.listeners[0].port)",message="metrics.port must not equal the SSH listener port"
+// +kubebuilder:validation:XValidation:rule="!has(self.externalHost) || (!self.externalHost.contains(' ') && !self.externalHost.contains('\\t') && !self.externalHost.contains('\\n') && !self.externalHost.contains('\\r') && !self.externalHost.contains('@') && !self.externalHost.contains('/') && !self.externalHost.contains('?') && !self.externalHost.contains('#'))",message="externalHost must not contain whitespace, userinfo, path, query, or fragment"
 type SSHGatewaySpec struct {
 	// gatewayClassName names the SSHGatewayClass that selects the controller.
 	// When omitted, this controller serves the gateway directly.
@@ -158,8 +345,110 @@ type SSHGatewaySpec struct {
 	// (e.g. "ssh.example.com" or "ssh.example.com:2222"). When set, it is
 	// published first in status.addresses (using the listener port when no port
 	// is specified) and used to build SSHRoute status endpoints.
+	// +kubebuilder:validation:MaxLength=512
 	// +optional
 	ExternalHost string `json:"externalHost,omitempty"`
+
+	// podDisruptionBudget configures a PodDisruptionBudget for the gateway pods.
+	// +optional
+	PodDisruptionBudget *SSHGatewayPDBSpec `json:"podDisruptionBudget,omitempty"`
+	// terminationGracePeriodSeconds sets the graceful shutdown period for gateway
+	// pods in seconds. Defaults to 300 when omitted.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=86400
+	// +optional
+	TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds,omitempty"`
+	// imagePullSecrets lists Secrets used to pull the sshpiper container image.
+	// +kubebuilder:validation:MaxItems=16
+	// +optional
+	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+	// nodeSelector constrains gateway pods to nodes with matching labels.
+	// +optional
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+	// tolerations allow gateway pods to schedule onto nodes with matching taints.
+	// +kubebuilder:validation:MaxItems=32
+	// +optional
+	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+	// affinity configures node and pod scheduling affinity rules for gateway pods.
+	// +optional
+	Affinity *corev1.Affinity `json:"affinity,omitempty"`
+	// topologySpreadConstraints controls how gateway pods are spread across
+	// failure domains such as zones or nodes.
+	// +kubebuilder:validation:MaxItems=16
+	// +optional
+	TopologySpreadConstraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
+	// priorityClassName assigns a PriorityClass to the gateway pods.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	PriorityClassName string `json:"priorityClassName,omitempty"`
+	// podLabels adds custom labels to the gateway pod template metadata.
+	// +optional
+	PodLabels map[string]string `json:"podLabels,omitempty"`
+	// podAnnotations adds custom annotations to the gateway pod template metadata.
+	// +optional
+	PodAnnotations map[string]string `json:"podAnnotations,omitempty"`
+
+	// nodePort pins a specific NodePort for NodePort or LoadBalancer Services.
+	// +kubebuilder:validation:Minimum=30000
+	// +kubebuilder:validation:Maximum=32767
+	// +optional
+	NodePort *int32 `json:"nodePort,omitempty"`
+	// loadBalancerClass selects the load balancer implementation for a
+	// LoadBalancer Service.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	LoadBalancerClass *string `json:"loadBalancerClass,omitempty"`
+	// loadBalancerIP requests a specific IP address for a LoadBalancer Service.
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	LoadBalancerIP string `json:"loadBalancerIP,omitempty"`
+	// ipFamilyPolicy controls single-stack or dual-stack IP allocation on the
+	// gateway Service.
+	// +kubebuilder:validation:Enum=SingleStack;PreferDualStack;RequireDualStack
+	// +optional
+	IPFamilyPolicy *corev1.IPFamilyPolicy `json:"ipFamilyPolicy,omitempty"`
+	// ipFamilies specifies the ordered list of IP families (IPv4, IPv6) assigned
+	// to the gateway Service.
+	// +kubebuilder:validation:MaxItems=2
+	// +optional
+	IPFamilies []corev1.IPFamily `json:"ipFamilies,omitempty"`
+
+	// metrics configures the sshpiperd Prometheus metrics plugin and its internal
+	// ClusterIP Service.
+	// +optional
+	Metrics *SSHGatewayMetricsSpec `json:"metrics,omitempty"`
+	// failToBan configures the sshpiperd failtoban brute-force protection plugin.
+	// +optional
+	FailToBan *SSHGatewayFailToBanSpec `json:"failToBan,omitempty"`
+	// bannerText sets the SSH pre-authentication banner sent by sshpiperd.
+	// +kubebuilder:validation:MaxLength=4096
+	// +optional
+	BannerText string `json:"bannerText,omitempty"`
+	// loginGraceTime bounds the SSH authentication handshake timeout (1s..10m).
+	// +optional
+	LoginGraceTime *metav1.Duration `json:"loginGraceTime,omitempty"`
+	// logLevel sets the sshpiperd log verbosity. Defaults to info.
+	// +kubebuilder:default=info
+	// +optional
+	LogLevel SSHLogLevel `json:"logLevel,omitempty"`
+	// proxyProtocol configures PROXY protocol v1/v2 support for connections from
+	// trusted proxies or load balancers.
+	// +optional
+	ProxyProtocol *SSHGatewayProxyProtocolSpec `json:"proxyProtocol,omitempty"`
+	// networkPolicy configures a NetworkPolicy restricting gateway pod traffic.
+	// +optional
+	NetworkPolicy *SSHGatewayNetworkPolicySpec `json:"networkPolicy,omitempty"`
+	// extraHostKeySecretName names an additional Secret in the gateway namespace
+	// holding a private host key (under ssh_host_ed25519_key) of a different
+	// algorithm (e.g. ECDSA or RSA) to serve alongside the primary Ed25519 host
+	// key. Ed25519 keys are rejected to prevent overwriting the primary host key.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	ExtraHostKeySecretName string `json:"extraHostKeySecretName,omitempty"`
+	// audit configures sshpiperd session screen recording.
+	// +optional
+	Audit *SSHGatewayAuditSpec `json:"audit,omitempty"`
 }
 
 // SSHListenerStatus is the observed state of a listener.
@@ -178,6 +467,30 @@ type SSHGatewayStatus struct {
 	// listeners reports the state of each listener.
 	// +optional
 	Listeners []SSHListenerStatus `json:"listeners,omitempty"`
+	// hostKeyFingerprint is the SHA256 fingerprint of the gateway's primary SSH
+	// host key.
+	// +optional
+	HostKeyFingerprint string `json:"hostKeyFingerprint,omitempty"`
+	// extraHostKeyFingerprint is the SHA256 fingerprint of the additional SSH
+	// host key configured via spec.extraHostKeySecretName.
+	// +optional
+	ExtraHostKeyFingerprint string `json:"extraHostKeyFingerprint,omitempty"`
+	// identityPublicKeyFingerprint is the SHA256 fingerprint of the active
+	// platform identity public key used to authenticate to backends.
+	// +optional
+	IdentityPublicKeyFingerprint string `json:"identityPublicKeyFingerprint,omitempty"`
+	// nextIdentityPublicKeyFingerprint is the SHA256 fingerprint of the staged
+	// next platform identity public key during a prepared key rotation.
+	// +optional
+	NextIdentityPublicKeyFingerprint string `json:"nextIdentityPublicKeyFingerprint,omitempty"`
+	// configShards is the number of ConfigMap shards holding the rendered
+	// sshpiperd routing configuration.
+	// +optional
+	ConfigShards int32 `json:"configShards,omitempty"`
+	// configSizeBytes is the total byte size of the rendered sshpiperd routing
+	// configuration across all shards.
+	// +optional
+	ConfigSizeBytes int64 `json:"configSizeBytes,omitempty"`
 	// conditions represent the current state of the SSHGateway.
 	// +listType=map
 	// +listMapKey=type

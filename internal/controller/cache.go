@@ -17,10 +17,13 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	toolscache "k8s.io/client-go/tools/cache"
@@ -28,15 +31,52 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/sshgw/api/v1alpha1"
+	"github.com/scclabs/sshgw/internal/naming"
 	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
 
-const lastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
+const (
+	lastAppliedAnnotation  = "kubectl.kubernetes.io/last-applied-configuration"
+	sshgwNamePrefix        = "sshgw-"
+	sshHostKeyPrefix       = "ssh_host_"
+	privateKeyPEMMarker    = "PRIVATE KEY"
+	maxCachedAuthKeysBytes = 256 * 1024
+)
+
+var (
+	privateKeyPEMBytes = []byte(privateKeyPEMMarker)
+
+	sshPublicKeyTokenStrings = [...]string{
+		"ssh-ed25519 ",
+		"ssh-rsa ",
+		"ecdsa-sha2-",
+		"sk-ssh-",
+		"sk-ecdsa-",
+	}
+
+	sshPublicKeyTokenBytes = func() [][]byte {
+		out := make([][]byte, len(sshPublicKeyTokenStrings))
+		for i, s := range sshPublicKeyTokenStrings {
+			out[i] = []byte(s)
+		}
+		return out
+	}()
+
+	identitySecretKeys = [...]string{
+		sshgateway.SSHIdentityPrivateKeyKey,
+		sshgateway.SSHIdentityPublicKeyKey,
+		sshgateway.SSHIdentityNextPrivateKeyKey,
+		sshgateway.SSHIdentityNextPublicKeyKey,
+		sshgateway.SSHIdentityPrevPrivateKeyKey,
+		sshgateway.SSHIdentityPrevPublicKeyKey,
+		sshgateway.SSHIdentityAuthorizedKeysKey,
+	}
+)
 
 // CacheOptions builds a memory-minimal informer cache configuration.
-// It scopes Deployment and ConfigMap watches to gatewayNamespace, filters
-// Secrets server-side to Opaque, strips ManagedFields and large annotations,
-// and drops unused payload fields from cached cluster objects.
+// It scopes Deployment, PodDisruptionBudget, and NetworkPolicy watches to
+// gatewayNamespace, filters Secrets server-side to Opaque, strips ManagedFields
+// and large annotations, and drops unused payload fields from cached objects.
 func CacheOptions(gatewayNamespace string) cache.Options {
 	var gwNS map[string]cache.Config
 	if gatewayNamespace != "" {
@@ -51,9 +91,18 @@ func CacheOptions(gatewayNamespace string) cache.Options {
 				Transform:             stripCommonMeta,
 				UnsafeDisableDeepCopy: new(true),
 			},
-			&corev1.ConfigMap{}: {
+			&policyv1.PodDisruptionBudget{}: {
 				Namespaces:            gwNS,
-				Transform:             transformConfigMap,
+				Transform:             stripCommonMeta,
+				UnsafeDisableDeepCopy: new(true),
+			},
+			&networkingv1.NetworkPolicy{}: {
+				Namespaces:            gwNS,
+				Transform:             stripCommonMeta,
+				UnsafeDisableDeepCopy: new(true),
+			},
+			&corev1.ConfigMap{}: {
+				Transform:             transformConfigMap(gatewayNamespace),
 				UnsafeDisableDeepCopy: new(true),
 			},
 			&corev1.Namespace{}: {
@@ -76,24 +125,28 @@ func CacheOptions(gatewayNamespace string) cache.Options {
 				Transform:             stripCommonMeta,
 				UnsafeDisableDeepCopy: new(true),
 			},
+			&v1.SSHReferenceGrant{}: {
+				Transform:             stripCommonMeta,
+				UnsafeDisableDeepCopy: new(true),
+			},
 		},
 	}
 }
 
-func stripMeta(meta metav1.Object, dropAllAnnotations bool) {
-	meta.SetManagedFields(nil)
+func stripMeta(obj metav1.Object, dropAllAnnotations bool) {
+	obj.SetManagedFields(nil)
 	if dropAllAnnotations {
-		meta.SetAnnotations(nil)
+		obj.SetAnnotations(nil)
 		return
 	}
-	ann := meta.GetAnnotations()
+	ann := obj.GetAnnotations()
 	if len(ann) == 0 {
 		return
 	}
 	if _, ok := ann[lastAppliedAnnotation]; ok {
 		delete(ann, lastAppliedAnnotation)
 		if len(ann) == 0 {
-			meta.SetAnnotations(nil)
+			obj.SetAnnotations(nil)
 		}
 	}
 }
@@ -117,18 +170,22 @@ func transformNamespace(obj any) (any, error) {
 	return ns, nil
 }
 
-func transformConfigMap(obj any) (any, error) {
-	cm, ok := obj.(*corev1.ConfigMap)
-	if !ok {
-		return obj, nil
+func transformConfigMap(gatewayNamespace string) toolscache.TransformFunc {
+	return func(obj any) (any, error) {
+		cm, ok := obj.(*corev1.ConfigMap)
+		if !ok {
+			return obj, nil
+		}
+		stripMeta(cm, true)
+		cm.Finalizers = nil
+		cm.BinaryData = nil
+		inGWNS := gatewayNamespace != "" && cm.Namespace == gatewayNamespace
+		if inGWNS && strings.HasPrefix(cm.Name, sshgwNamePrefix) {
+			return cm, nil
+		}
+		cm.Data = filterConfigMapKeys(cm.Data, hasAuthorizedKeysLabel(cm.Labels))
+		return cm, nil
 	}
-	stripMeta(cm, true)
-	cm.Finalizers = nil
-	cm.BinaryData = nil
-	if !strings.HasPrefix(cm.Name, "sshgw-") {
-		cm.Data = nil
-	}
-	return cm, nil
 }
 
 func transformService(gatewayNamespace string) toolscache.TransformFunc {
@@ -137,15 +194,20 @@ func transformService(gatewayNamespace string) toolscache.TransformFunc {
 		if !ok {
 			return obj, nil
 		}
-		stripMeta(svc, svc.Namespace != gatewayNamespace)
+		inGWNS := gatewayNamespace != "" && svc.Namespace == gatewayNamespace
+		stripMeta(svc, !inGWNS)
 		svc.Finalizers = nil
-		if svc.Namespace == gatewayNamespace {
+		if inGWNS {
 			svc.Spec = corev1.ServiceSpec{
 				Type:                     svc.Spec.Type,
 				Selector:                 svc.Spec.Selector,
 				ExternalTrafficPolicy:    svc.Spec.ExternalTrafficPolicy,
 				Ports:                    svc.Spec.Ports,
 				LoadBalancerSourceRanges: svc.Spec.LoadBalancerSourceRanges,
+				LoadBalancerClass:        svc.Spec.LoadBalancerClass,
+				LoadBalancerIP:           svc.Spec.LoadBalancerIP,
+				IPFamilyPolicy:           svc.Spec.IPFamilyPolicy,
+				IPFamilies:               svc.Spec.IPFamilies,
 			}
 			svc.Status = corev1.ServiceStatus{
 				LoadBalancer: svc.Status.LoadBalancer,
@@ -164,32 +226,105 @@ func transformSecret(gatewayNamespace string) toolscache.TransformFunc {
 		if !ok {
 			return obj, nil
 		}
-		stripMeta(sec, true)
+		inGWNS := gatewayNamespace != "" && sec.Namespace == gatewayNamespace
+		isIdentity := inGWNS && sec.Name == naming.SSHIdentitySecretName
+		stripMeta(sec, !isIdentity)
 		sec.Finalizers = nil
 		sec.StringData = nil
-		if sec.Namespace == gatewayNamespace {
-			keep := make(map[string][]byte, 2)
-			for _, k := range []string{sshgateway.SSHHostKeyKey, sshPrivateKeyKey, sshPublicKeyKey} {
-				if v, exists := sec.Data[k]; exists {
-					keep[k] = v
-				}
-			}
-			if len(keep) == 0 {
-				sec.Data = nil
-			} else {
-				sec.Data = keep
-			}
+		if isIdentity {
+			sec.Data = filterSecretIdentityKeys(sec.Data)
 			return sec, nil
 		}
-		if strings.HasSuffix(sec.Name, "-hostkey") {
-			if v, exists := sec.Data[sshgateway.SSHHostKeyKey]; exists {
-				sec.Data = map[string][]byte{sshgateway.SSHHostKeyKey: v}
-			} else {
-				sec.Data = nil
-			}
-			return sec, nil
-		}
-		sec.Data = nil
+		isHostKey := strings.HasSuffix(sec.Name, hostKeySecretSuffix)
+		labeled := hasAuthorizedKeysLabel(sec.Labels)
+		sec.Data = filterSecretKeys(sec.Data, inGWNS, isHostKey, labeled)
 		return sec, nil
 	}
+}
+
+func hasAuthorizedKeysLabel(lbls map[string]string) bool {
+	return lbls[naming.LabelAuthorizedKeys] == "true"
+}
+
+func filterConfigMapKeys(data map[string]string, labeled bool) map[string]string {
+	if len(data) == 0 {
+		return nil
+	}
+	var keep map[string]string
+	for k, v := range data {
+		if shouldKeepAuthorizedKeysString(labeled, k, v) {
+			if keep == nil {
+				keep = make(map[string]string, 2)
+			}
+			keep[k] = v
+		}
+	}
+	return keep
+}
+
+func filterSecretIdentityKeys(data map[string][]byte) map[string][]byte {
+	if len(data) == 0 {
+		return nil
+	}
+	var keep map[string][]byte
+	for _, k := range identitySecretKeys {
+		if v, exists := data[k]; exists {
+			if keep == nil {
+				keep = make(map[string][]byte, len(identitySecretKeys))
+			}
+			keep[k] = v
+		}
+	}
+	return keep
+}
+
+func filterSecretKeys(data map[string][]byte, inGWNS, isHostKey, labeled bool) map[string][]byte {
+	if len(data) == 0 {
+		return nil
+	}
+	var keep map[string][]byte
+	for k, v := range data {
+		keepKey := (inGWNS && strings.HasPrefix(k, sshHostKeyPrefix)) ||
+			(isHostKey && k == sshgateway.SSHHostKeyKey) ||
+			shouldKeepAuthorizedKeysBytes(labeled, k, v)
+		if keepKey {
+			if keep == nil {
+				keep = make(map[string][]byte, 2)
+			}
+			keep[k] = v
+		}
+	}
+	return keep
+}
+
+func shouldKeepAuthorizedKeysString(labeled bool, key, val string) bool {
+	if len(val) > maxCachedAuthKeysBytes || strings.Contains(val, privateKeyPEMMarker) {
+		return false
+	}
+	return labeled || key == sshgateway.DefaultAuthorizedKeysDataKey || hasSSHPublicKeyToken(val)
+}
+
+func shouldKeepAuthorizedKeysBytes(labeled bool, key string, val []byte) bool {
+	if len(val) > maxCachedAuthKeysBytes || bytes.Contains(val, privateKeyPEMBytes) {
+		return false
+	}
+	return labeled || key == sshgateway.DefaultAuthorizedKeysDataKey || hasSSHPublicKeyTokenBytes(val)
+}
+
+func hasSSHPublicKeyToken(s string) bool {
+	for _, tok := range sshPublicKeyTokenStrings {
+		if strings.Contains(s, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSSHPublicKeyTokenBytes(b []byte) bool {
+	for _, tok := range sshPublicKeyTokenBytes {
+		if bytes.Contains(b, tok) {
+			return true
+		}
+	}
+	return false
 }
