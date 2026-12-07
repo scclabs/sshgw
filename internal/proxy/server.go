@@ -3,6 +3,8 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -27,10 +29,16 @@ const (
 	defaultShutdownDrainTimeout = 290 * time.Second
 	defaultMaxConnections       = 4096
 	defaultMaxUnauthConnections = 512
+	defaultMaxUnauthPerIP       = 32
 	defaultMaxSessionsPerConn   = 16
 	defaultMaxAuthTries         = 6
 	defaultTCPKeepAlivePeriod   = 30 * time.Second
 	defaultHTTPShutdownTimeout  = 5 * time.Second
+	defaultHTTPReadHeaderTime   = 5 * time.Second
+	defaultHTTPReadTimeout      = 10 * time.Second
+	defaultHTTPWriteTimeout     = 10 * time.Second
+	defaultHTTPIdleTimeout      = 60 * time.Second
+	defaultHTTPMaxHeaderBytes   = 8 << 10
 	proxySSHVersion             = "SSH-2.0-sshgw"
 
 	sshReqKeepalive      = "keepalive@openssh.com"
@@ -38,6 +46,41 @@ const (
 	sshReqHostkeys       = "hostkeys-00@openssh.com"
 	sshReqHostkeysProve  = "hostkeys-prove-00@openssh.com"
 	sshChannelSession    = "session"
+
+	permExtBackend   = "sshgw-backend"
+	permExtKeySHA256 = "sshgw-key-sha256"
+
+	connTrackerShards   = 64
+	smallIOBufSize      = 1024
+	mediumIOBufSize     = 4096
+	bulkIOBufSize       = 32 * 1024
+	promoteFullReads    = 2
+	demoteSmallReads    = 4
+	demoteReadThreshold = 1024
+)
+
+var (
+	errUpstreamHostKeyMismatch = errors.New("upstream host key mismatch")
+	errServerShuttingDown      = errors.New("proxy server shutting down")
+
+	smallIOBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, smallIOBufSize)
+			return &b
+		},
+	}
+	mediumIOBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, mediumIOBufSize)
+			return &b
+		},
+	}
+	bulkIOBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, bulkIOBufSize)
+			return &b
+		},
+	}
 )
 
 // ServerConfig configures the native sshgw SSH gateway proxy engine.
@@ -51,16 +94,73 @@ type ServerConfig struct {
 	ConfigPollInterval   time.Duration
 	SecretPollInterval   time.Duration
 	ShardSyncGrace       time.Duration
+	SecretSyncGrace      time.Duration
 	LoginGraceTime       time.Duration
 	UpstreamDialTimeout  time.Duration
 	ShutdownDrainTimeout time.Duration
 	MaxConnections       int
 	MaxUnauthConnections int
+	MaxUnauthPerIP       int
 	BannerText           string
 	ProxyProtocol        ProxyProtocolConfig
 	FailToBan            FailToBanConfig
 	Audit                AuditConfig
 	Logger               *slog.Logger
+}
+
+type connTrackerShard struct {
+	mu     sync.Mutex
+	closed bool
+	conns  map[io.Closer]struct{}
+}
+
+type connTracker struct {
+	shards [connTrackerShards]connTrackerShard
+}
+
+func newConnTracker() *connTracker {
+	t := &connTracker{}
+	for i := range t.shards {
+		t.shards[i].conns = make(map[io.Closer]struct{}, 16)
+	}
+	return t
+}
+
+func (t *connTracker) track(shardIdx uint64, c io.Closer) bool {
+	sh := &t.shards[shardIdx&(connTrackerShards-1)]
+	sh.mu.Lock()
+	if sh.closed {
+		sh.mu.Unlock()
+		_ = c.Close()
+		return false
+	}
+	sh.conns[c] = struct{}{}
+	sh.mu.Unlock()
+	return true
+}
+
+func (t *connTracker) untrack(shardIdx uint64, c io.Closer) {
+	sh := &t.shards[shardIdx&(connTrackerShards-1)]
+	sh.mu.Lock()
+	delete(sh.conns, c)
+	sh.mu.Unlock()
+}
+
+func (t *connTracker) closeAll() {
+	for i := range t.shards {
+		sh := &t.shards[i]
+		sh.mu.Lock()
+		sh.closed = true
+		conns := make([]io.Closer, 0, len(sh.conns))
+		for c := range sh.conns {
+			conns = append(conns, c)
+		}
+		sh.conns = nil
+		sh.mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}
 }
 
 // Server is the native Go SSH proxy data plane powered by golang.org/x/crypto/ssh.
@@ -73,13 +173,21 @@ type Server struct {
 	metrics     *Metrics
 	rateLimiter *RateLimiter
 	failToBan   *FailToBan
+	unauthPerIP *UnauthLimiter
 	audit       *AuditManager
 	store       *Store
+	proxyProto  compiledProxyProtocol
+	banner      string
+	dialer      net.Dialer
 
-	connSem   chan struct{}
-	unauthSem chan struct{}
+	connSem    chan struct{}
+	unauthSem  chan struct{}
+	conns      *connTracker
+	nextConnID atomic.Uint64
 
-	draining atomic.Bool
+	draining   atomic.Bool
+	hardCtx    context.Context
+	hardCancel context.CancelFunc
 
 	mu           sync.Mutex
 	started      bool
@@ -91,7 +199,6 @@ type Server struct {
 	storeCancel  context.CancelFunc
 	storeDone    chan struct{}
 	acceptDone   chan struct{}
-	activeConns  map[io.Closer]struct{}
 	connsWG      sync.WaitGroup
 	shutdownOnce sync.Once
 }
@@ -116,6 +223,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.MaxUnauthConnections <= 0 {
 		cfg.MaxUnauthConnections = min(defaultMaxUnauthConnections, cfg.MaxConnections)
 	}
+	if cfg.MaxUnauthPerIP <= 0 {
+		cfg.MaxUnauthPerIP = min(defaultMaxUnauthPerIP, cfg.MaxUnauthConnections)
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -123,6 +233,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	auditMgr, err := NewAuditManager(cfg.Audit)
 	if err != nil {
 		return nil, fmt.Errorf("initialize audit manager: %w", err)
+	}
+
+	banner := cfg.BannerText
+	if banner != "" && !strings.HasSuffix(banner, "\n") {
+		banner += "\n"
 	}
 
 	metrics := NewMetrics()
@@ -135,10 +250,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		ConfigPollInterval: cfg.ConfigPollInterval,
 		SecretPollInterval: cfg.SecretPollInterval,
 		ShardSyncGrace:     cfg.ShardSyncGrace,
+		SecretSyncGrace:    cfg.SecretSyncGrace,
 		RateLimiter:        rateLimiter,
 		Metrics:            metrics,
 		Logger:             cfg.Logger,
 	})
+	hardCtx, hardCancel := context.WithCancel(context.Background())
 
 	return &Server{
 		cfg:         cfg,
@@ -146,11 +263,20 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		metrics:     metrics,
 		rateLimiter: rateLimiter,
 		failToBan:   failToBan,
+		unauthPerIP: NewUnauthLimiter(cfg.MaxUnauthPerIP),
 		audit:       auditMgr,
 		store:       store,
-		connSem:     make(chan struct{}, cfg.MaxConnections),
-		unauthSem:   make(chan struct{}, cfg.MaxUnauthConnections),
-		activeConns: make(map[io.Closer]struct{}),
+		proxyProto:  compileProxyProtocol(cfg.ProxyProtocol),
+		banner:      banner,
+		dialer: net.Dialer{
+			Timeout:   cfg.UpstreamDialTimeout,
+			KeepAlive: defaultTCPKeepAlivePeriod,
+		},
+		connSem:    make(chan struct{}, cfg.MaxConnections),
+		unauthSem:  make(chan struct{}, cfg.MaxUnauthConnections),
+		conns:      newConnTracker(),
+		hardCtx:    hardCtx,
+		hardCancel: hardCancel,
 	}, nil
 }
 
@@ -197,6 +323,17 @@ func (s *Server) Ready() (bool, string) {
 	return s.store.Ready()
 }
 
+func newHardenedHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: defaultHTTPReadHeaderTime,
+		ReadTimeout:       defaultHTTPReadTimeout,
+		WriteTimeout:      defaultHTTPWriteTimeout,
+		IdleTimeout:       defaultHTTPIdleTimeout,
+		MaxHeaderBytes:    defaultHTTPMaxHeaderBytes,
+	}
+}
+
 // Start loads initial configuration and begins accepting SSH, probe, and metrics traffic.
 func (s *Server) Start(ctx context.Context) error {
 	s.mu.Lock()
@@ -207,10 +344,17 @@ func (s *Server) Start(ctx context.Context) error {
 	s.started = true
 	s.mu.Unlock()
 
+	resetStarted := func() {
+		s.mu.Lock()
+		s.started = false
+		s.mu.Unlock()
+	}
+
 	s.store.LoadAll()
 
 	sshLn, err := net.Listen("tcp", s.cfg.ListenAddr)
 	if err != nil {
+		resetStarted()
 		return fmt.Errorf("listen ssh %s: %w", s.cfg.ListenAddr, err)
 	}
 
@@ -219,6 +363,7 @@ func (s *Server) Start(ctx context.Context) error {
 		probeLn, err = net.Listen("tcp", s.cfg.ProbeAddr)
 		if err != nil {
 			_ = sshLn.Close()
+			resetStarted()
 			return fmt.Errorf("listen probe %s: %w", s.cfg.ProbeAddr, err)
 		}
 	}
@@ -231,6 +376,7 @@ func (s *Server) Start(ctx context.Context) error {
 			if probeLn != nil {
 				_ = probeLn.Close()
 			}
+			resetStarted()
 			return fmt.Errorf("listen metrics %s: %w", s.cfg.MetricsAddr, err)
 		}
 	}
@@ -247,10 +393,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 	if probeLn != nil {
 		s.probeAddr = probeLn.Addr().String()
-		s.probeServer = &http.Server{
-			Handler:           newProbeMux(s.Ready),
-			ReadHeaderTimeout: 5 * time.Second,
-		}
+		s.probeServer = newHardenedHTTPServer(newProbeMux(s.Ready))
 		go func() {
 			if serveErr := s.probeServer.Serve(probeLn); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 				s.logger.Error("Probe HTTP server exited unexpectedly", "error", serveErr)
@@ -262,16 +405,15 @@ func (s *Server) Start(ctx context.Context) error {
 		mux := http.NewServeMux()
 		mux.Handle("/metrics", s.metrics.Handler())
 		s.metricsAddr = metricsLn.Addr().String()
-		s.metricsSrv = &http.Server{
-			Handler:           mux,
-			ReadHeaderTimeout: 5 * time.Second,
-		}
+		s.metricsSrv = newHardenedHTTPServer(mux)
 		go func() {
 			if serveErr := s.metricsSrv.Serve(metricsLn); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 				s.logger.Error("Metrics HTTP server exited unexpectedly", "error", serveErr)
 			}
 		}()
 	}
+	probeAddr := s.probeAddr
+	metricsAddr := s.metricsAddr
 	s.mu.Unlock()
 
 	go func() {
@@ -286,8 +428,8 @@ func (s *Server) Start(ctx context.Context) error {
 
 	s.logger.Info("Started sshgw proxy server",
 		"listenAddr", sshLn.Addr().String(),
-		"probeAddr", s.probeAddr,
-		"metricsAddr", s.metricsAddr)
+		"probeAddr", probeAddr,
+		"metricsAddr", metricsAddr)
 	return nil
 }
 
@@ -304,8 +446,8 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 // Shutdown stops accepting new SSH connections, flips /readyz to 503, waits for
-// active sessions to finish until ctx expires, force-closes any remaining
-// connections, and shuts down auxiliary HTTP servers.
+// active sessions to finish until ctx expires, cancels in-flight upstream dials
+// and force-closes any remaining connections, and shuts down auxiliary HTTP servers.
 func (s *Server) Shutdown(ctx context.Context) error {
 	var firstErr error
 	s.shutdownOnce.Do(func() {
@@ -339,10 +481,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 		select {
 		case <-drained:
+			s.hardCancel()
 			s.logger.Info("All active SSH sessions drained cleanly")
 		case <-ctx.Done():
 			s.logger.Warn("Drain timeout reached; closing remaining active SSH connections")
-			s.closeAllActiveConns()
+			s.hardCancel()
+			s.conns.closeAll()
 			<-drained
 		}
 
@@ -384,7 +528,7 @@ func (s *Server) acceptLoop(ln net.Listener) {
 		}
 
 		if s.draining.Load() {
-			s.metrics.ConnectionsTotal.WithLabelValues("draining").Inc()
+			s.metrics.connDraining.Inc()
 			_ = rawConn.Close()
 			continue
 		}
@@ -392,7 +536,7 @@ func (s *Server) acceptLoop(ln net.Listener) {
 		select {
 		case s.connSem <- struct{}{}:
 		default:
-			s.metrics.ConnectionsTotal.WithLabelValues("max_connections").Inc()
+			s.metrics.connMaxConnections.Inc()
 			_ = rawConn.Close()
 			continue
 		}
@@ -401,7 +545,7 @@ func (s *Server) acceptLoop(ln net.Listener) {
 		case s.unauthSem <- struct{}{}:
 		default:
 			<-s.connSem
-			s.metrics.ConnectionsTotal.WithLabelValues("max_unauth_connections").Inc()
+			s.metrics.connMaxUnauth.Inc()
 			_ = rawConn.Close()
 			continue
 		}
@@ -411,56 +555,40 @@ func (s *Server) acceptLoop(ln net.Listener) {
 			_ = tcpConn.SetKeepAlivePeriod(defaultTCPKeepAlivePeriod)
 		}
 
-		s.trackConn(rawConn)
+		shardIdx := s.nextConnID.Add(1)
+		if !s.conns.track(shardIdx, rawConn) {
+			<-s.unauthSem
+			<-s.connSem
+			s.metrics.connDraining.Inc()
+			continue
+		}
 		s.metrics.ActiveConnections.Inc()
-		s.connsWG.Add(1)
-		go func(c net.Conn) {
-			defer s.connsWG.Done()
+		s.connsWG.Go(func() {
 			defer s.metrics.ActiveConnections.Dec()
-			defer s.untrackConn(c)
+			defer s.conns.untrack(shardIdx, rawConn)
 			defer func() { <-s.connSem }()
-			s.handleConn(c)
-		}(rawConn)
+			s.handleConn(rawConn, shardIdx)
+		})
 	}
 }
 
-func (s *Server) trackConn(c io.Closer) {
-	s.mu.Lock()
-	s.activeConns[c] = struct{}{}
-	s.mu.Unlock()
-}
-
-func (s *Server) untrackConn(c io.Closer) {
-	s.mu.Lock()
-	delete(s.activeConns, c)
-	s.mu.Unlock()
-}
-
-func (s *Server) closeAllActiveConns() {
-	s.mu.Lock()
-	conns := make([]io.Closer, 0, len(s.activeConns))
-	for c := range s.activeConns {
-		conns = append(conns, c)
-	}
-	s.mu.Unlock()
-	for _, c := range conns {
-		_ = c.Close()
-	}
-}
-
-func (s *Server) handleConn(rawConn net.Conn) {
+func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 	var unauthReleaseOnce sync.Once
+	var trackedPerIP netip.Addr
 	releaseUnauth := func() {
 		unauthReleaseOnce.Do(func() {
+			if trackedPerIP.IsValid() {
+				s.unauthPerIP.Release(trackedPerIP)
+			}
 			<-s.unauthSem
 		})
 	}
 	defer releaseUnauth()
 	defer func() { _ = rawConn.Close() }()
 
-	conn, err := unwrapProxyProtocol(rawConn, s.cfg.ProxyProtocol)
+	conn, err := unwrapProxyProtocolCompiled(rawConn, s.proxyProto)
 	if err != nil {
-		s.metrics.ConnectionsTotal.WithLabelValues("proxy_protocol_rejected").Inc()
+		s.metrics.connProxyProtoRejected.Inc()
 		s.logger.Warn("Rejected connection due to PROXY protocol error",
 			"peer", rawConn.RemoteAddr().String(), "error", err)
 		return
@@ -468,46 +596,53 @@ func (s *Server) handleConn(rawConn net.Conn) {
 
 	clientIP, ok := extractRemoteAddrIP(conn.RemoteAddr())
 	if !ok {
-		s.metrics.ConnectionsTotal.WithLabelValues("invalid_remote_addr").Inc()
+		s.metrics.connInvalidRemoteAddr.Inc()
 		return
 	}
 
 	snap := s.store.Snapshot()
-	hostKeys := s.store.HostKeys()
-	if snap == nil || len(hostKeys) == 0 {
-		s.metrics.ConnectionsTotal.WithLabelValues("not_ready").Inc()
+	hkState := s.store.hostKeysState()
+	if snap == nil || hkState == nil || len(hkState.signers) == 0 || s.store.Identity() == nil {
+		s.metrics.connNotReady.Inc()
 		return
 	}
 
-	// Pre-handshake defenses: gateway CIDR, FailToBan, and bounded per-IP RateLimit.
+	// Pre-handshake defenses: gateway CIDR, FailToBan, bounded RateLimit, and per-IP unauth cap.
 	if !checkGatewayCIDR(clientIP, snap.GWAllow, snap.GWDeny) {
-		s.metrics.ConnectionsTotal.WithLabelValues("gateway_cidr_denied").Inc()
+		s.metrics.connGatewayCIDRDenied.Inc()
 		s.logger.Debug("Rejected connection by gateway CIDR policy", "clientIP", clientIP.String())
 		return
 	}
 	if !s.failToBan.Allow(clientIP) {
-		s.metrics.ConnectionsTotal.WithLabelValues("failtoban_denied").Inc()
+		s.metrics.connFailToBanDenied.Inc()
 		return
 	}
 	if !s.rateLimiter.Allow(clientIP) {
-		s.metrics.ConnectionsTotal.WithLabelValues("rate_limited").Inc()
+		s.metrics.connRateLimited.Inc()
 		return
 	}
+	if !s.unauthPerIP.Acquire(clientIP) {
+		s.metrics.connMaxUnauthPerIP.Inc()
+		return
+	}
+	trackedPerIP = clientIP
 
-	s.metrics.ConnectionsTotal.WithLabelValues("accepted").Inc()
+	s.metrics.connAccepted.Inc()
 
 	if err := conn.SetDeadline(time.Now().Add(s.cfg.LoginGraceTime)); err != nil {
 		return
 	}
 
 	handshakeStart := time.Now()
-	downConn, downChans, downReqs, route, authReason, err := s.authenticateDownstream(conn, clientIP, hostKeys)
+	downConn, downChans, downReqs, route, authReason, err := s.authenticateDownstream(conn, clientIP, hkState)
 	s.metrics.HandshakeDuration.Observe(time.Since(handshakeStart).Seconds())
 	releaseUnauth()
 
 	if err != nil {
-		s.metrics.AuthTotal.WithLabelValues(authReason).Inc()
-		s.failToBan.RecordFailure(clientIP)
+		s.metrics.incAuth(authReason)
+		if authReason != authResultConfigNotReady && !s.draining.Load() {
+			s.failToBan.RecordFailure(clientIP)
+		}
 		s.logger.Info("Downstream SSH authentication failed",
 			"clientIP", clientIP.String(), "reason", authReason, "error", err)
 		return
@@ -519,17 +654,17 @@ func (s *Server) handleConn(rawConn net.Conn) {
 		return
 	}
 
-	s.metrics.AuthTotal.WithLabelValues("success").Inc()
+	s.failToBan.RecordSuccess(clientIP)
+	s.metrics.authSuccess.Inc()
 
-	upConn, upChans, upReqs, err := s.dialUpstream(route)
+	upConn, rawUpConn, upChans, upReqs, err := s.dialUpstream(route, shardIdx)
 	if err != nil {
 		s.logger.Warn("Failed to connect to upstream SSH backend",
 			"user", downConn.User(), "backend", route.Backend, "error", err)
 		return
 	}
-	s.trackConn(upConn)
 	defer func() {
-		s.untrackConn(upConn)
+		s.conns.untrack(shardIdx, rawUpConn)
 		_ = upConn.Close()
 	}()
 
@@ -545,133 +680,160 @@ func (s *Server) handleConn(rawConn net.Conn) {
 	s.bridgeConnections(downConn, downChans, downReqs, upConn, upChans, upReqs)
 }
 
+// authorizeAuthAttempt enforces fail-closed 3-layer CIDR access control
+// (gateway ∧ target-namespace SSHAccessPolicies ∧ route) and O(1) key digest
+// verification against the latest immutable routing snapshot.
+func (s *Server) authorizeAuthAttempt(
+	username string,
+	clientIP netip.Addr,
+	keyDigest [32]byte,
+) (*sshgateway.CompiledRoute, string, error) {
+	curSnap := s.store.Snapshot()
+	if curSnap == nil {
+		return nil, authResultConfigNotReady, errors.New("gateway route configuration unavailable")
+	}
+	if !checkGatewayCIDR(clientIP, curSnap.GWAllow, curSnap.GWDeny) {
+		return nil, authResultGatewayCIDRDenied, errors.New("client address denied by gateway policy")
+	}
+	route, ok := curSnap.LookupUser(username)
+	if !ok {
+		return nil, authResultRouteNotFound, errors.New("authentication denied")
+	}
+	if route.DenyAll || !checkAccessPolicies(clientIP, route.AccessPolicies) {
+		return nil, authResultPolicyDenied, errors.New("client address denied by access policy")
+	}
+	if !checkRouteCIDR(clientIP, route.AllowCIDRs, route.DenyCIDRs) {
+		return nil, authResultRouteCIDRDenied, errors.New("client address denied by route policy")
+	}
+	if !route.Keys.ContainsDigest(keyDigest) {
+		return nil, authResultKeyMismatch, errors.New("public key rejected")
+	}
+	return route, authResultSuccess, nil
+}
+
 func (s *Server) authenticateDownstream(
 	conn net.Conn,
 	clientIP netip.Addr,
-	hostKeys []ssh.Signer,
-) (*ssh.ServerConn, <-chan ssh.NewChannel, <-chan *ssh.Request, *sshgateway.ParsedRoute, string, error) {
-	var matchedRoute *sshgateway.ParsedRoute
-	lastReason := "handshake_error"
+	hkState *hostKeysHolder,
+) (*ssh.ServerConn, <-chan ssh.NewChannel, <-chan *ssh.Request, *sshgateway.CompiledRoute, string, error) {
+	lastReason := authResultHandshakeError
 
 	// Pure public-key authentication ONLY: PasswordCallback, KeyboardInteractiveCallback,
-	// and NoClientAuth are intentionally unset so only "publickey" is offered.
-	srvCfg := &ssh.ServerConfig{
-		ServerVersion: proxySSHVersion,
-		MaxAuthTries:  defaultMaxAuthTries,
-		PublicKeyCallback: func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-			matchedRoute = nil
-			if _, isCert := key.(*ssh.Certificate); isCert {
-				lastReason = "cert_rejected"
-				return nil, errors.New("ssh certificates are not permitted")
-			}
-
-			curSnap := s.store.Snapshot()
-			if curSnap == nil {
-				lastReason = "config_not_ready"
-				return nil, errors.New("gateway route configuration unavailable")
-			}
-
-			// Re-evaluate gateway CIDR against latest snapshot in case policy updated mid-handshake.
-			if !checkGatewayCIDR(clientIP, curSnap.GWAllow, curSnap.GWDeny) {
-				lastReason = "gateway_cidr_denied"
-				return nil, errors.New("client address denied by gateway policy")
-			}
-
-			route, ok := curSnap.Users[meta.User()]
-			if !ok {
-				lastReason = "route_not_found"
-				return nil, errors.New("authentication denied")
-			}
-			if !checkAccessPolicies(clientIP, route.AccessPolicies) {
-				lastReason = "policy_denied"
-				return nil, errors.New("client address denied by access policy")
-			}
-			if !checkRouteCIDR(clientIP, route.AllowedCIDRs, route.DeniedCIDRs) {
-				lastReason = "route_cidr_denied"
-				return nil, errors.New("client address denied by route policy")
-			}
-
-			if _, keyOK := route.WireKeys[string(key.Marshal())]; !keyOK {
-				lastReason = "key_mismatch"
-				return nil, errors.New("public key rejected")
-			}
-
-			matchedRoute = route
-			lastReason = "success"
-			return &ssh.Permissions{
-				Extensions: map[string]string{
-					"sshgw-backend": route.Backend,
-				},
-			}, nil
-		},
-	}
-
-	if s.cfg.BannerText != "" {
-		banner := s.cfg.BannerText
-		if !strings.HasSuffix(banner, "\n") {
-			banner += "\n"
+	// and NoClientAuth remain unset on the pre-built ServerConfig template so only
+	// "publickey" is offered.
+	srvCfg := hkState.baseCfg
+	srvCfg.PublicKeyCallback = func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+		if _, isCert := key.(*ssh.Certificate); isCert {
+			lastReason = authResultCertRejected
+			return nil, errors.New("ssh certificates are not permitted")
 		}
+		keyDigest := sha256.Sum256(key.Marshal())
+		route, reason, evalErr := s.authorizeAuthAttempt(meta.User(), clientIP, keyDigest)
+		if evalErr != nil {
+			lastReason = reason
+			return nil, evalErr
+		}
+		lastReason = authResultSuccess
+		return &ssh.Permissions{
+			Extensions: map[string]string{
+				permExtBackend:   route.Backend,
+				permExtKeySHA256: hex.EncodeToString(keyDigest[:]),
+			},
+		}, nil
+	}
+	if s.banner != "" {
+		banner := s.banner
 		srvCfg.BannerCallback = func(_ ssh.ConnMetadata) string {
 			return banner
 		}
 	}
 
-	for _, signer := range hostKeys {
-		srvCfg.AddHostKey(signer)
-	}
-
-	downConn, downChans, downReqs, err := ssh.NewServerConn(conn, srvCfg)
+	downConn, downChans, downReqs, err := ssh.NewServerConn(conn, &srvCfg)
 	if err != nil {
 		return nil, nil, nil, nil, lastReason, err
 	}
-	if matchedRoute == nil {
+
+	// Post-auth re-verification against the latest snapshot using the key digest
+	// bound to this connection's SSH Permissions. This eliminates x/crypto/ssh
+	// pubKeyCache probe-sequence confusion AND enforces revocations applied during
+	// the login grace window.
+	keyDigest, ok := parsePermissionsKeyDigest(downConn.Permissions)
+	if !ok {
 		_ = downConn.Close()
-		return nil, nil, nil, nil, "route_not_found", errors.New("authentication succeeded without matched route")
+		return nil, nil, nil, nil, authResultKeyMismatch, errors.New("authentication succeeded without bound key digest")
 	}
-	return downConn, downChans, downReqs, matchedRoute, "success", nil
+	route, reason, evalErr := s.authorizeAuthAttempt(downConn.User(), clientIP, keyDigest)
+	if evalErr != nil {
+		_ = downConn.Close()
+		return nil, nil, nil, nil, reason, evalErr
+	}
+	return downConn, downChans, downReqs, route, authResultSuccess, nil
 }
 
-func (s *Server) dialUpstream(route *sshgateway.ParsedRoute) (ssh.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
+func parsePermissionsKeyDigest(perms *ssh.Permissions) ([32]byte, bool) {
+	var dig [32]byte
+	if perms == nil || perms.Extensions == nil {
+		return dig, false
+	}
+	rawHex := perms.Extensions[permExtKeySHA256]
+	if len(rawHex) != 64 {
+		return dig, false
+	}
+	n, err := hex.Decode(dig[:], []byte(rawHex))
+	if err != nil || n != 32 {
+		return dig, false
+	}
+	return dig, true
+}
+
+func (s *Server) dialUpstream(
+	route *sshgateway.CompiledRoute,
+	shardIdx uint64,
+) (ssh.Conn, net.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
 	identity := s.store.Identity()
 	if identity == nil {
-		s.metrics.UpstreamErrors.WithLabelValues("identity_missing").Inc()
-		return nil, nil, nil, errors.New("gateway identity key unavailable")
+		s.metrics.incUpstreamError(upstreamReasonIdentityMissing)
+		return nil, nil, nil, nil, errors.New("gateway identity key unavailable")
 	}
-	if route.HostKey == nil {
-		s.metrics.UpstreamErrors.WithLabelValues("hostkey_missing").Inc()
-		return nil, nil, nil, errors.New("route backend host key missing")
+	if len(route.HostKeyWire) == 0 {
+		s.metrics.incUpstreamError(upstreamReasonHostKeyMissing)
+		return nil, nil, nil, nil, errors.New("route backend host key missing")
 	}
 
-	expectedWire := route.HostKey.Marshal()
-	dialer := &net.Dialer{
-		Timeout:   s.cfg.UpstreamDialTimeout,
-		KeepAlive: defaultTCPKeepAlivePeriod,
-	}
-	rawUpConn, err := dialer.Dial("tcp", route.Backend)
+	dialCtx, dialCancel := context.WithTimeout(s.hardCtx, s.cfg.UpstreamDialTimeout)
+	defer dialCancel()
+
+	rawUpConn, err := s.dialer.DialContext(dialCtx, "tcp", route.Backend)
 	if err != nil {
-		s.metrics.UpstreamErrors.WithLabelValues("dial_failed").Inc()
-		return nil, nil, nil, fmt.Errorf("dial upstream %s: %w", route.Backend, err)
+		s.metrics.incUpstreamError(upstreamReasonDialFailed)
+		return nil, nil, nil, nil, fmt.Errorf("dial upstream %s: %w", route.Backend, err)
+	}
+	if !s.conns.track(shardIdx, rawUpConn) {
+		s.metrics.incUpstreamError(upstreamReasonDialFailed)
+		return nil, nil, nil, nil, errServerShuttingDown
 	}
 
 	if err := rawUpConn.SetDeadline(time.Now().Add(s.cfg.UpstreamDialTimeout)); err != nil {
+		s.conns.untrack(shardIdx, rawUpConn)
 		_ = rawUpConn.Close()
-		s.metrics.UpstreamErrors.WithLabelValues("handshake_failed").Inc()
-		return nil, nil, nil, err
+		s.metrics.incUpstreamError(upstreamReasonHandshakeFailed)
+		return nil, nil, nil, nil, err
 	}
 
+	expectedWire := route.HostKeyWire
 	hostKeyMatched := false
 	clientCfg := &ssh.ClientConfig{
 		ClientVersion:     proxySSHVersion,
 		User:              route.BackendUser,
 		Auth:              []ssh.AuthMethod{ssh.PublicKeys(identity)},
-		HostKeyAlgorithms: hostKeyAlgorithmsFor(route.HostKey.Type()),
+		HostKeyAlgorithms: route.HostKeyAlgos,
 		Timeout:           s.cfg.UpstreamDialTimeout,
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			if _, isCert := key.(*ssh.Certificate); isCert {
-				return errors.New("upstream ssh host certificate is not permitted")
+				return fmt.Errorf("%w: upstream ssh host certificate is not permitted", errUpstreamHostKeyMismatch)
 			}
 			if !bytes.Equal(key.Marshal(), expectedWire) {
-				return fmt.Errorf("upstream host key mismatch for %s", route.Backend)
+				return fmt.Errorf("%w for %s", errUpstreamHostKeyMismatch, route.Backend)
 			}
 			hostKeyMatched = true
 			return nil
@@ -680,32 +842,25 @@ func (s *Server) dialUpstream(route *sshgateway.ParsedRoute) (ssh.Conn, <-chan s
 
 	upConn, upChans, upReqs, err := ssh.NewClientConn(rawUpConn, route.Backend, clientCfg)
 	if err != nil {
+		s.conns.untrack(shardIdx, rawUpConn)
 		_ = rawUpConn.Close()
-		reason := "handshake_failed"
-		if !hostKeyMatched && strings.Contains(err.Error(), "host key") {
-			reason = "hostkey_mismatch"
+		reason := upstreamReasonHandshakeFailed
+		if errors.Is(err, errUpstreamHostKeyMismatch) {
+			reason = upstreamReasonHostKeyMismatch
 		} else if hostKeyMatched && strings.Contains(err.Error(), "unable to authenticate") {
-			reason = "auth_failed"
+			reason = upstreamReasonAuthFailed
 		}
-		s.metrics.UpstreamErrors.WithLabelValues(reason).Inc()
-		return nil, nil, nil, fmt.Errorf("upstream ssh handshake %s: %w", route.Backend, err)
+		s.metrics.incUpstreamError(reason)
+		return nil, nil, nil, nil, fmt.Errorf("upstream ssh handshake %s: %w", route.Backend, err)
 	}
 
 	if err := rawUpConn.SetDeadline(time.Time{}); err != nil {
+		s.conns.untrack(shardIdx, rawUpConn)
 		_ = upConn.Close()
-		s.metrics.UpstreamErrors.WithLabelValues("handshake_failed").Inc()
-		return nil, nil, nil, err
+		s.metrics.incUpstreamError(upstreamReasonHandshakeFailed)
+		return nil, nil, nil, nil, err
 	}
-	return upConn, upChans, upReqs, nil
-}
-
-// hostKeyAlgorithmsFor constrains SSH host key negotiation to the algorithm family
-// of the route's pinned host key so multi-key backends always present the pinned key.
-func hostKeyAlgorithmsFor(keyType string) []string {
-	if keyType == ssh.KeyAlgoRSA {
-		return []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSA}
-	}
-	return []string{keyType}
+	return upConn, rawUpConn, upChans, upReqs, nil
 }
 
 func (s *Server) bridgeConnections(
@@ -717,16 +872,21 @@ func (s *Server) bridgeConnections(
 	upReqs <-chan *ssh.Request,
 ) {
 	var wg sync.WaitGroup
+	var noMoreSessions atomic.Bool
 
-	// Reject all server-initiated channels from upstream (disables remote forwarding, x11, agent).
+	// Reject all server-initiated channels from upstream (disables remote forwarding,
+	// x11, agent). Closing downConn when upChans closes tears down the opposite side
+	// without dedicating a separate upConn.Wait goroutine.
 	wg.Go(func() {
 		for newCh := range upChans {
 			_ = newCh.Reject(ssh.Prohibited, "upstream-initiated channels are disabled")
 		}
+		_ = downConn.Close()
 	})
 
-	// Handle upstream global requests: drop hostkeys-00@openssh.com so backend host keys
-	// are never leaked to clients, answer keepalives, reject everything else.
+	// Handle upstream global requests: drop hostkeys-00@openssh.com and
+	// hostkeys-prove-00@openssh.com so backend host keys never leak to clients,
+	// answer keepalives, reject everything else.
 	wg.Go(func() {
 		for req := range upReqs {
 			switch req.Type {
@@ -746,8 +906,8 @@ func (s *Server) bridgeConnections(
 		}
 	})
 
-	// Handle downstream global requests: allow keepalive and no-more-sessions;
-	// reject tcpip-forward / streamlocal-forward and all other global requests.
+	// Handle downstream global requests: allow keepalive and local+upstream
+	// no-more-sessions (empty payload only); reject tcpip-forward and everything else.
 	wg.Go(func() {
 		for req := range downReqs {
 			switch req.Type {
@@ -756,9 +916,17 @@ func (s *Server) bridgeConnections(
 					_ = req.Reply(true, nil)
 				}
 			case sshReqNoMoreSessions:
-				ok, payload, err := upConn.SendRequest(req.Type, req.WantReply, req.Payload)
+				if len(req.Payload) != 0 {
+					if req.WantReply {
+						_ = req.Reply(false, nil)
+					}
+					continue
+				}
+				if !noMoreSessions.Swap(true) {
+					_, _, _ = upConn.SendRequest(req.Type, false, nil)
+				}
 				if req.WantReply {
-					_ = req.Reply(err == nil && ok, payload)
+					_ = req.Reply(true, nil)
 				}
 			default:
 				if req.WantReply {
@@ -768,24 +936,19 @@ func (s *Server) bridgeConnections(
 		}
 	})
 
-	// Close the opposite SSH connection as soon as either side closes so no goroutine hangs.
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_ = upConn.Wait()
-		_ = downConn.Close()
-	}()
-	go func() {
-		defer wg.Done()
-		_ = downConn.Wait()
-		_ = upConn.Close()
-	}()
-
 	sessionSem := make(chan struct{}, defaultMaxSessionsPerConn)
 	var sessWG sync.WaitGroup
 	for newCh := range downChans {
+		if noMoreSessions.Load() {
+			_ = newCh.Reject(ssh.Prohibited, "no more sessions permitted")
+			continue
+		}
 		if newCh.ChannelType() != sshChannelSession {
 			_ = newCh.Reject(ssh.Prohibited, "only session channels are permitted")
+			continue
+		}
+		if len(newCh.ExtraData()) != 0 {
+			_ = newCh.Reject(ssh.Prohibited, "session channel extra data is not permitted")
 			continue
 		}
 		select {
@@ -794,25 +957,32 @@ func (s *Server) bridgeConnections(
 			_ = newCh.Reject(ssh.ResourceShortage, "maximum concurrent sessions per connection exceeded")
 			continue
 		}
-		sessWG.Add(1)
-		go func(ch ssh.NewChannel) {
-			defer sessWG.Done()
+		sessWG.Go(func() {
 			defer func() { <-sessionSem }()
-			s.handleSessionChannel(downConn.User(), ch, upConn)
-		}(newCh)
+			s.handleSessionChannel(downConn.User(), newCh, upConn)
+		})
 	}
 
-	sessWG.Wait()
+	// Downstream transport closed: close upstream immediately to unblock active sessions.
 	_ = upConn.Close()
+	sessWG.Wait()
 	_ = downConn.Close()
 	wg.Wait()
 }
 
 func (s *Server) handleSessionChannel(username string, newCh ssh.NewChannel, upConn ssh.Conn) {
+	var abortFn atomic.Pointer[func()]
 	var rec *SessionRecorder
 	if s.audit != nil {
 		var err error
-		rec, err = s.audit.OpenSession(username)
+		rec, err = s.audit.OpenSessionWithCallback(username, func(writeErr error) {
+			s.metrics.AuditWriteErrors.Inc()
+			s.logger.Error("Audit recording write failed; terminating session fail-closed",
+				"user", username, "error", writeErr)
+			if fn := abortFn.Load(); fn != nil && *fn != nil {
+				(*fn)()
+			}
+		})
 		if err != nil {
 			s.logger.Error("Audit recording failed; rejecting session channel fail-closed",
 				"user", username, "error", err)
@@ -822,7 +992,7 @@ func (s *Server) handleSessionChannel(username string, newCh ssh.NewChannel, upC
 		defer func() { _ = rec.Close() }()
 	}
 
-	upCh, upChReqs, err := upConn.OpenChannel(sshChannelSession, newCh.ExtraData())
+	upCh, upChReqs, err := upConn.OpenChannel(sshChannelSession, nil)
 	if err != nil {
 		if openErr, ok := errors.AsType[*ssh.OpenChannelError](err); ok {
 			_ = newCh.Reject(openErr.Reason, openErr.Message)
@@ -838,7 +1008,63 @@ func (s *Server) handleSessionChannel(username string, newCh ssh.NewChannel, upC
 		return
 	}
 
-	bridgeSession(downCh, downChReqs, upCh, upChReqs, rec)
+	bridgeSession(downCh, downChReqs, upCh, upChReqs, rec, &abortFn)
+}
+
+// sessionStartGate orders downstream exec/shell/subsystem SSH_MSG_CHANNEL_SUCCESS
+// replies ahead of upstream EOF/exit-status/CLOSE without ever holding a mutex
+// across blocking network I/O (eliminating bidirectional request deadlocks).
+type sessionStartGate struct {
+	mu   sync.Mutex
+	done chan struct{}
+}
+
+func (g *sessionStartGate) begin() {
+	g.mu.Lock()
+	if g.done == nil {
+		g.done = make(chan struct{})
+	}
+	g.mu.Unlock()
+}
+
+func (g *sessionStartGate) end() {
+	g.mu.Lock()
+	if g.done != nil {
+		close(g.done)
+		g.done = nil
+	}
+	g.mu.Unlock()
+}
+
+func (g *sessionStartGate) wait() {
+	g.mu.Lock()
+	ch := g.done
+	g.mu.Unlock()
+	if ch != nil {
+		<-ch
+	}
+}
+
+// auditFirstWriter writes to the session recorder BEFORE forwarding bytes to
+// the downstream client so a mid-session disk/audit failure terminates the
+// session fail-closed before unrecorded output is delivered.
+type auditFirstWriter struct {
+	rec    *SessionRecorder
+	dst    io.Writer
+	stderr bool
+}
+
+func (w auditFirstWriter) Write(p []byte) (int, error) {
+	var err error
+	if w.stderr {
+		_, err = w.rec.WriteStderr(p)
+	} else {
+		_, err = w.rec.Write(p)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return w.dst.Write(p)
 }
 
 func bridgeSession(
@@ -847,52 +1073,55 @@ func bridgeSession(
 	upCh ssh.Channel,
 	upChReqs <-chan *ssh.Request,
 	rec *SessionRecorder,
+	abortFn *atomic.Pointer[func()],
 ) {
 	var closeDownOnce, closeUpOnce sync.Once
 	closeDown := func() { closeDownOnce.Do(func() { _ = downCh.Close() }) }
 	closeUp := func() { closeUpOnce.Do(func() { _ = upCh.Close() }) }
 
-	// reqMu serializes downstream request replies (e.g. exec/shell/subsystem
-	// SSH_MSG_CHANNEL_SUCCESS) ahead of upstream exit-status/EOF/CLOSE so fast
-	// commands can never close the downstream channel before the exec reply lands.
-	var reqMu sync.Mutex
+	abort := func() {
+		closeDown()
+		closeUp()
+	}
+	if abortFn != nil {
+		abortFn.Store(&abort)
+	}
 
-	// 1. Downstream -> Upstream stdin (with half-close CloseWrite propagation).
+	var startGate sessionStartGate
+
+	// 1. Downstream -> Upstream stdin (adaptive pooled buffer + CloseWrite propagation).
 	var stdinWG sync.WaitGroup
 	stdinWG.Go(func() {
-		_, _ = io.Copy(upCh, downCh)
+		_ = copyAdaptive(upCh, downCh, smallIOBufSize)
 		_ = upCh.CloseWrite()
 	})
 
-	// 2. Upstream -> Downstream stdout & stderr (with CloseWrite once both hit EOF).
+	// 2. Upstream -> Downstream stdout & stderr (both captured by audit recorder when enabled).
 	var outWG sync.WaitGroup
-	outWG.Add(2)
-	go func() {
-		defer outWG.Done()
+	outWG.Go(func() {
 		var dst io.Writer = downCh
 		if rec != nil {
-			dst = io.MultiWriter(downCh, rec)
+			dst = auditFirstWriter{rec: rec, dst: downCh}
 		}
-		_, _ = io.Copy(dst, upCh)
-	}()
-	go func() {
-		defer outWG.Done()
-		_, _ = io.Copy(downCh.Stderr(), upCh.Stderr())
-	}()
-
-	outDone := make(chan struct{})
-	go func() {
-		outWG.Wait()
-		reqMu.Lock()
-		_ = downCh.CloseWrite()
-		reqMu.Unlock()
-		close(outDone)
-	}()
+		if err := copyAdaptive(dst, upCh, mediumIOBufSize); err != nil && rec != nil && rec.WriteError() != nil {
+			abort()
+		}
+	})
+	outWG.Go(func() {
+		var dst io.Writer = downCh.Stderr()
+		if rec != nil {
+			dst = auditFirstWriter{rec: rec, dst: downCh.Stderr(), stderr: true}
+		}
+		if err := copyAdaptive(dst, upCh.Stderr(), smallIOBufSize); err != nil && rec != nil && rec.WriteError() != nil {
+			abort()
+		}
+	})
 
 	// 3. Downstream -> Upstream channel requests (strict allowlist; blocks x11-req & agent forwarding).
 	downReqsDone := make(chan struct{})
 	go func() {
 		defer close(downReqsDone)
+		defer startGate.end()
 		for req := range downChReqs {
 			if !isAllowedDownstreamSessionReq(req.Type) {
 				if req.WantReply {
@@ -900,15 +1129,16 @@ func bridgeSession(
 				}
 				continue
 			}
-			var ok bool
-			var err error
+			isStartReq := req.WantReply && isSessionStartReq(req.Type)
+			if isStartReq {
+				startGate.begin()
+			}
+			ok, err := upCh.SendRequest(req.Type, req.WantReply, req.Payload)
 			if req.WantReply {
-				reqMu.Lock()
-				ok, err = upCh.SendRequest(req.Type, true, req.Payload)
 				_ = req.Reply(err == nil && ok, nil)
-				reqMu.Unlock()
-			} else {
-				ok, err = upCh.SendRequest(req.Type, false, req.Payload)
+			}
+			if isStartReq {
+				startGate.end()
 			}
 			if rec != nil && err == nil && (!req.WantReply || ok) {
 				recordWindowSizeFromReq(rec, req)
@@ -929,27 +1159,34 @@ func bridgeSession(
 				}
 				continue
 			}
-			if !req.WantReply {
-				reqMu.Lock()
-				_, _ = downCh.SendRequest(req.Type, false, req.Payload)
-				reqMu.Unlock()
-				continue
+			if req.Type == "exit-status" || req.Type == "exit-signal" {
+				startGate.wait()
 			}
-			ok, err := downCh.SendRequest(req.Type, true, req.Payload)
-			_ = req.Reply(err == nil && ok, nil)
+			ok, err := downCh.SendRequest(req.Type, req.WantReply, req.Payload)
+			if req.WantReply {
+				_ = req.Reply(err == nil && ok, nil)
+			}
 		}
 	}()
 
-	// Wait for all upstream output AND upstream requests (including exit-status/exit-signal)
-	// before closing the downstream channel so exit status is never truncated.
-	<-outDone
+	// Wait for all upstream stdout/stderr, flush CloseWrite after any in-flight
+	// exec/shell/subsystem reply lands, then wait for exit-status/exit-signal.
+	outWG.Wait()
+	if rec != nil {
+		_ = rec.Close()
+	}
+	startGate.wait()
+	_ = downCh.CloseWrite()
 	<-upReqsDone
-	reqMu.Lock()
+	startGate.wait()
 	closeDown()
-	reqMu.Unlock()
 	closeUp()
 	<-downReqsDone
 	stdinWG.Wait()
+}
+
+func isSessionStartReq(reqType string) bool {
+	return reqType == "exec" || reqType == "shell" || reqType == "subsystem"
 }
 
 func isAllowedDownstreamSessionReq(reqType string) bool {
@@ -983,7 +1220,7 @@ func recordWindowSizeFromReq(rec *SessionRecorder, req *ssh.Request) {
 			Modes  string
 		}
 		if err := ssh.Unmarshal(req.Payload, &pty); err == nil {
-			rec.SetWindowSize(int(pty.Cols), int(pty.Rows))
+			rec.SetWindowSize(int(min(pty.Cols, maxTermDim)), int(min(pty.Rows, maxTermDim)))
 		}
 	case "window-change":
 		var win struct {
@@ -993,7 +1230,91 @@ func recordWindowSizeFromReq(rec *SessionRecorder, req *ssh.Request) {
 			Height uint32
 		}
 		if err := ssh.Unmarshal(req.Payload, &win); err == nil {
-			rec.SetWindowSize(int(win.Cols), int(win.Rows))
+			rec.SetWindowSize(int(min(win.Cols, maxTermDim)), int(min(win.Rows, maxTermDim)))
 		}
 	}
+}
+
+func acquireIOBuf(size int) (*[]byte, *sync.Pool) {
+	switch size {
+	case smallIOBufSize:
+		return smallIOBufPool.Get().(*[]byte), &smallIOBufPool
+	case mediumIOBufSize:
+		return mediumIOBufPool.Get().(*[]byte), &mediumIOBufPool
+	default:
+		return bulkIOBufPool.Get().(*[]byte), &bulkIOBufPool
+	}
+}
+
+// copyAdaptive copies from src to dst using a small pooled buffer for idle and
+// interactive traffic (1 KiB stdin/stderr, 4 KiB stdout), automatically promoting
+// to a pooled 32 KiB buffer on sustained bulk transfers and demoting when idle.
+func copyAdaptive(dst io.Writer, src io.Reader, initSize int) error {
+	bufPtr, pool := acquireIOBuf(initSize)
+	defer func() {
+		pool.Put(bufPtr)
+	}()
+
+	isBulk := initSize >= bulkIOBufSize
+	fullStreak := 0
+	smallStreak := 0
+
+	for {
+		buf := *bufPtr
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			if err := writeAll(dst, buf[:n]); err != nil {
+				return err
+			}
+			if !isBulk {
+				if n == len(buf) {
+					fullStreak++
+					if fullStreak >= promoteFullReads {
+						pool.Put(bufPtr)
+						bufPtr, pool = acquireIOBuf(bulkIOBufSize)
+						isBulk = true
+						fullStreak = 0
+						smallStreak = 0
+					}
+				} else {
+					fullStreak = 0
+				}
+			} else {
+				if n < demoteReadThreshold {
+					smallStreak++
+					if smallStreak >= demoteSmallReads {
+						pool.Put(bufPtr)
+						bufPtr, pool = acquireIOBuf(initSize)
+						isBulk = false
+						smallStreak = 0
+						fullStreak = 0
+					}
+				} else {
+					smallStreak = 0
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return nil
+			}
+			return readErr
+		}
+	}
+}
+
+func writeAll(dst io.Writer, p []byte) error {
+	for len(p) > 0 {
+		nw, err := dst.Write(p)
+		if nw > 0 {
+			p = p[nw:]
+		}
+		if err != nil {
+			return err
+		}
+		if nw == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
 }

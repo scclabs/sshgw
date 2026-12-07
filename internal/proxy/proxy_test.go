@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,9 +33,12 @@ import (
 )
 
 const (
-	testListenAddr  = "127.0.0.1:0"
-	testUserAlice   = "alice"
-	testBackendUser = "root"
+	testListenAddr   = "127.0.0.1:0"
+	testLoopbackIP   = "127.0.0.1"
+	testLoopbackCIDR = "127.0.0.0/8"
+	testUserAlice    = "alice"
+	testBackendUser  = "root"
+	testCmdEchoIO    = "echo-io"
 )
 
 // --- Key generation helpers ---
@@ -255,7 +259,7 @@ func (b *mockSSHBackend) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request)
 
 func (b *mockSSHBackend) runExec(ch ssh.Channel, cmd string) {
 	switch cmd {
-	case "echo-io":
+	case testCmdEchoIO:
 		in, _ := io.ReadAll(ch)
 		_, _ = ch.Write(append([]byte("out:"), in...))
 		_, _ = ch.Stderr().Write([]byte("err:warn\n"))
@@ -496,7 +500,7 @@ func TestProxyEndToEnd_AuthAndExecAndHalfClose(t *testing.T) {
 			if err != nil {
 				t.Fatalf("StdinPipe: %v", err)
 			}
-			if err := sess.Start("echo-io"); err != nil {
+			if err := sess.Start(testCmdEchoIO); err != nil {
 				t.Fatalf("Start echo-io: %v", err)
 			}
 			if _, err := stdin.Write([]byte("hello-halfclose")); err != nil {
@@ -693,7 +697,7 @@ func TestProxySecurity_ChannelAndForwardingHardening(t *testing.T) {
 	ok, _, err := client.SendRequest("tcpip-forward", true, ssh.Marshal(struct {
 		Addr string
 		Port uint32
-	}{"127.0.0.1", 9999}))
+	}{testLoopbackIP, 9999}))
 	if err != nil || ok {
 		t.Fatalf("expected tcpip-forward rejected, got ok=%v err=%v", ok, err)
 	}
@@ -863,7 +867,7 @@ func TestProxyAccessControl_ThreeLayerCIDRAndProxyProtocol(t *testing.T) {
 	srv := startTestProxy(t, env, func(c *ServerConfig) {
 		c.ProxyProtocol = ProxyProtocolConfig{
 			Enabled:           true,
-			AllowedPrefixes:   []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
+			AllowedPrefixes:   []netip.Prefix{netip.MustParsePrefix(testLoopbackCIDR)},
 			ReadHeaderTimeout: 300 * time.Millisecond,
 		}
 	})
@@ -940,16 +944,16 @@ func TestRateLimiterAndFailToBan_BoundedMemoryAndIPv6Grouping(t *testing.T) {
 
 	t.Run("rate_limiter_ipv6_and_smart_eviction", func(t *testing.T) {
 		rl := NewRateLimiter(clock)
-		rl.Configure(&sshgateway.ParsedRateLimit{
+		rl.Configure(&sshgateway.CompiledRateLimit{
 			MaxConnections: 2,
 			WindowSeconds:  60,
 			MaxTrackedIPs:  4,
-			IgnoreCIDRs:    []netip.Prefix{netip.MustParsePrefix("10.10.0.0/16")},
+			IgnoreCIDRs:    sshgateway.NewCIDRSet([]netip.Prefix{netip.MustParsePrefix("10.10.0.0/16")}),
 		})
 
 		// Loopback and IgnoreCIDRs always exempt.
 		for range 5 {
-			if !rl.Allow(netip.MustParseAddr("127.0.0.1")) {
+			if !rl.Allow(netip.MustParseAddr(testLoopbackIP)) {
 				t.Fatal("loopback must be exempt")
 			}
 			if !rl.Allow(netip.MustParseAddr("10.10.5.5")) {
@@ -971,8 +975,8 @@ func TestRateLimiterAndFailToBan_BoundedMemoryAndIPv6Grouping(t *testing.T) {
 		for i := 1; i <= 10; i++ {
 			_ = rl.Allow(netip.AddrFrom4([4]byte{198, 51, 100, byte(i)}))
 		}
-		if len(rl.buckets) > 4 {
-			t.Fatalf("bucket table exceeded cap: %d", len(rl.buckets))
+		if rl.Len() > 4 {
+			t.Fatalf("bucket table exceeded cap: %d", rl.Len())
 		}
 		if rl.Allow(v6a) {
 			t.Fatal("throttled IPv6 /64 should have been preserved during 1-shot scanner eviction")
@@ -1016,11 +1020,24 @@ func TestRateLimiterAndFailToBan_BoundedMemoryAndIPv6Grouping(t *testing.T) {
 		for i := 1; i <= 10; i++ {
 			f.RecordFailure(netip.AddrFrom4([4]byte{203, 0, 113, byte(i)}))
 		}
-		if len(f.entries) > 4 {
-			t.Fatalf("failtoban entries exceeded cap: %d", len(f.entries))
+		if f.Len() > 4 {
+			t.Fatalf("failtoban entries exceeded cap: %d", f.Len())
 		}
 		if f.Allow(v6a) {
 			t.Fatal("banned IPv6 /64 should be preserved during eviction of non-banned entries")
+		}
+
+		// RecordSuccess must NOT unban an already-banned IP, but MUST reset non-banned failure streaks.
+		f.RecordSuccess(v6a)
+		if f.Allow(v6a) {
+			t.Fatal("RecordSuccess must not clear an active ban")
+		}
+		goodIP := netip.MustParseAddr("198.51.100.88")
+		f.RecordFailure(goodIP)
+		f.RecordSuccess(goodIP)
+		f.RecordFailure(goodIP)
+		if !f.Allow(goodIP) {
+			t.Fatal("RecordSuccess should have reset non-banned failure counter")
 		}
 
 		// Expiry unbans.
@@ -1121,8 +1138,10 @@ func TestStoreHotReload_MultiShardGraceWindowAndKeyRotation(t *testing.T) {
 		t.Fatalf("write shard1: %v", err)
 	}
 	srv.Store().ReloadConfig()
-	if snap := srv.Store().Snapshot(); snap == nil || snap.ShardCount != 2 || snap.Users["bob"] == nil {
-		t.Fatalf("expected 2-shard snapshot with bob, got %+v", snap)
+	if snap := srv.Store().Snapshot(); snap == nil || snap.ShardCount != 2 {
+		t.Fatalf("expected 2-shard snapshot, got %+v", snap)
+	} else if r, ok := snap.LookupUser("bob"); !ok || r == nil {
+		t.Fatalf("expected bob in 2-shard snapshot, got %+v", snap)
 	}
 
 	// Verify bob works end-to-end.
@@ -1490,7 +1509,7 @@ func TestProxyMetrics_LowCardinality(t *testing.T) {
 			t.Fatalf("expected metric %q in /metrics output:\n%s", metric, text)
 		}
 	}
-	if strings.Contains(text, "127.0.0.1") {
+	if strings.Contains(text, testLoopbackIP) {
 		t.Fatalf("metrics output must not contain client IP labels:\n%s", text)
 	}
 }
@@ -1519,7 +1538,7 @@ func TestProxyEndToEnd_FailToBanAndHostKeyReload(t *testing.T) {
 		c.SecretPollInterval = time.Hour
 		c.ProxyProtocol = ProxyProtocolConfig{
 			Enabled:           true,
-			AllowedPrefixes:   []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
+			AllowedPrefixes:   []netip.Prefix{netip.MustParsePrefix(testLoopbackCIDR)},
 			ReadHeaderTimeout: 300 * time.Millisecond,
 		}
 		c.FailToBan = FailToBanConfig{
@@ -1567,4 +1586,690 @@ func TestProxyEndToEnd_FailToBanAndHostKeyReload(t *testing.T) {
 		t.Fatalf("expected connection with rotated gateway host key to succeed: %v", err)
 	}
 	_ = cli.Close()
+}
+
+type hookSigner struct {
+	ssh.Signer
+	onSign func()
+}
+
+func (h hookSigner) Sign(r io.Reader, data []byte) (*ssh.Signature, error) {
+	if h.onSign != nil {
+		h.onSign()
+	}
+	return h.Signer.Sign(r, data)
+}
+
+func TestProxyAuth_MultiKeyAndMidHandshakeRevocation(t *testing.T) {
+	env := newTestEnv(t)
+	backendHost := genEd25519Key(t)
+	backend := startMockBackend(t, env.identity.pub, backendHost.signer)
+	aliceKey := genEd25519Key(t)
+	wrongKey := genEd25519Key(t)
+
+	writeAlice := func() {
+		env.writeSingleShard(t, sshgateway.Plan{
+			Routes: []sshgateway.RouteEntry{{
+				Usernames:   []string{testUserAlice},
+				Backend:     backend.Addr(),
+				BackendUser: testBackendUser,
+				WireKeysB64: []string{aliceKey.wireB64},
+				HostKeyLine: backendHost.pubLine,
+			}},
+		})
+	}
+	writeAlice()
+
+	srv := startTestProxy(t, env, func(c *ServerConfig) {
+		c.ConfigPollInterval = time.Hour
+		c.SecretPollInterval = time.Hour
+		c.ProxyProtocol = ProxyProtocolConfig{
+			Enabled:           true,
+			AllowedPrefixes:   []netip.Prefix{netip.MustParsePrefix(testLoopbackCIDR)},
+			ReadHeaderTimeout: 300 * time.Millisecond,
+		}
+		c.FailToBan = FailToBanConfig{
+			Enabled:     true,
+			MaxFailures: 2,
+			BanDuration: time.Minute,
+		}
+	})
+
+	// 1. Multi-key offer (wrongKey then aliceKey) succeeds and resets FailToBan streak.
+	hdr := []byte("PROXY TCP4 198.51.100.31 10.0.0.1 46001 2222\r\n")
+	if c, err := dialWithProxyHeader(srv.Addr(), testUserAlice, env.gwHostKey.pub, wrongKey.signer, hdr); err == nil {
+		_ = c.Close()
+		t.Fatal("expected wrongKey to fail")
+	}
+	raw, err := net.DialTimeout("tcp", srv.Addr(), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial tcp: %v", err)
+	}
+	if _, err := raw.Write(hdr); err != nil {
+		_ = raw.Close()
+		t.Fatalf("write proxy header: %v", err)
+	}
+	cConn, chans, reqs, err := ssh.NewClientConn(raw, srv.Addr(), &ssh.ClientConfig{
+		User:            testUserAlice,
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(wrongKey.signer, aliceKey.signer)},
+		HostKeyCallback: ssh.FixedHostKey(env.gwHostKey.pub),
+		Timeout:         3 * time.Second,
+	})
+	if err != nil {
+		_ = raw.Close()
+		t.Fatalf("multi-key auth failed: %v", err)
+	}
+	_ = ssh.NewClient(cConn, chans, reqs).Close()
+
+	// Another single wrongKey attempt must NOT trigger ban because previous success reset failure count.
+	if c, err := dialWithProxyHeader(srv.Addr(), testUserAlice, env.gwHostKey.pub, wrongKey.signer, hdr); err == nil {
+		_ = c.Close()
+		t.Fatal("expected second wrongKey to fail")
+	}
+	if c, err := dialWithProxyHeader(srv.Addr(), testUserAlice, env.gwHostKey.pub, aliceKey.signer, hdr); err != nil {
+		t.Fatalf("expected IP not banned after success reset, got: %v", err)
+	} else {
+		_ = c.Close()
+	}
+
+	// 2. Mid-handshake revocation: aliceKey passes initial publickey probe, then alice is removed
+	//    before signing -> post-auth re-verification must reject fail-closed despite x/crypto/ssh pubKeyCache.
+	var revoked atomic.Bool
+	revokingSigner := hookSigner{
+		Signer: aliceKey.signer,
+		onSign: func() {
+			revoked.Store(true)
+			env.writeSingleShard(t, sshgateway.Plan{})
+			srv.Store().ReloadConfig()
+		},
+	}
+	hdrRevoke := []byte("PROXY TCP4 198.51.100.32 10.0.0.1 46002 2222\r\n")
+	if cli, err := dialWithProxyHeader(srv.Addr(), testUserAlice, env.gwHostKey.pub, revokingSigner, hdrRevoke); err == nil {
+		defer func() { _ = cli.Close() }()
+		if _, sessErr := cli.NewSession(); sessErr == nil {
+			t.Fatal("expected mid-handshake revoked user to fail post-auth re-verification")
+		}
+	}
+	if !revoked.Load() {
+		t.Fatal("expected hookSigner.Sign to be invoked during public-key auth")
+	}
+}
+
+func TestGuards_DynamicShardingAtSmallCap(t *testing.T) {
+	// Verify dynamic power-of-two sharding keeps >= 16 slots/shard at small MaxTrackedIPs.
+	for _, tc := range []struct {
+		maxIPs int
+		want   int
+	}{
+		{4, 1},
+		{16, 1},
+		{32, 2},
+		{64, 4},
+		{128, 8},
+		{512, 32},
+		{1024, 64},
+		{8192, 64},
+	} {
+		if got := guardShardCount(tc.maxIPs); got != tc.want {
+			t.Fatalf("guardShardCount(%d) = %d, want %d", tc.maxIPs, got, tc.want)
+		}
+	}
+
+	now := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+
+	// At CRD minimum MaxTrackedIPs=64 (4 shards x 16 slots), throttled/banned IPs must survive
+	// a burst of 1-shot scanner IPs without direct-mapped birthday-collision eviction.
+	rl64 := NewRateLimiter(func() time.Time { return now })
+	rl64.Configure(&sshgateway.CompiledRateLimit{
+		MaxConnections: 2,
+		WindowSeconds:  60,
+		MaxTrackedIPs:  64,
+	})
+	attacker := netip.MustParseAddr("198.51.100.200")
+	if !rl64.Allow(attacker) {
+		t.Fatal("1st connection from attacker should be allowed")
+	}
+	if !rl64.Allow(attacker) {
+		t.Fatal("2nd connection from attacker should be allowed")
+	}
+	if rl64.Allow(attacker) {
+		t.Fatal("attacker should be throttled after 2 connections")
+	}
+	for i := range 30 {
+		_ = rl64.Allow(netip.AddrFrom4([4]byte{198, 51, 100, byte(i + 1)}))
+	}
+	if rl64.Len() > 64 {
+		t.Fatalf("RateLimiter(64) exceeded cap: %d", rl64.Len())
+	}
+	if rl64.Allow(attacker) {
+		t.Fatal("throttled attacker was prematurely evicted at MaxTrackedIPs=64")
+	}
+
+	ftb64 := NewFailToBan(FailToBanConfig{
+		Enabled:       true,
+		MaxFailures:   2,
+		BanDuration:   10 * time.Minute,
+		MaxTrackedIPs: 64,
+	}, quietLogger(), func() time.Time { return now })
+	ftb64.RecordFailure(attacker)
+	ftb64.RecordFailure(attacker)
+	if ftb64.Allow(attacker) {
+		t.Fatal("attacker should be banned")
+	}
+	for i := range 30 {
+		ftb64.RecordFailure(netip.AddrFrom4([4]byte{203, 0, 113, byte(i + 1)}))
+	}
+	if ftb64.Len() > 64 {
+		t.Fatalf("FailToBan(64) exceeded cap: %d", ftb64.Len())
+	}
+	if ftb64.Allow(attacker) {
+		t.Fatal("banned attacker was prematurely evicted at MaxTrackedIPs=64")
+	}
+}
+
+func TestGuards_SaturatedRateLimitEvictionAndUnauthPerIP(t *testing.T) {
+	now := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	rl := NewRateLimiter(func() time.Time { return now })
+	rl.Configure(&sshgateway.CompiledRateLimit{
+		MaxConnections: 2,
+		WindowSeconds:  60,
+		MaxTrackedIPs:  128,
+	})
+	// Saturate every shard with throttled entries, then flood additional IPs.
+	for i := range 256 {
+		ip := netip.AddrFrom4([4]byte{198, 18, byte(i >> 8), byte(i)})
+		_ = rl.Allow(ip)
+		_ = rl.Allow(ip)
+		_ = rl.Allow(ip)
+	}
+	for i := range 256 {
+		_ = rl.Allow(netip.AddrFrom4([4]byte{198, 19, byte(i >> 8), byte(i)}))
+	}
+	if rl.Len() > 128 {
+		t.Fatalf("saturated RateLimiter exceeded MaxTrackedIPs=128: got %d", rl.Len())
+	}
+
+	ul := NewUnauthLimiter(2)
+	ipA := netip.MustParseAddr("198.51.100.40")
+	ipB := netip.MustParseAddr("198.51.100.41")
+	v6A := netip.MustParseAddr("2001:db8:42:1::1")
+	v6B := netip.MustParseAddr("2001:db8:42:1::99")
+	loop := netip.MustParseAddr(testLoopbackIP)
+
+	for range 5 {
+		if !ul.Acquire(loop) {
+			t.Fatal("loopback must be exempt from UnauthLimiter")
+		}
+	}
+	if !ul.Acquire(ipA) {
+		t.Fatal("1st acquire for ipA should succeed")
+	}
+	if !ul.Acquire(ipA) {
+		t.Fatal("2nd acquire for ipA should succeed")
+	}
+	if ul.Acquire(ipA) {
+		t.Fatal("3rd concurrent acquire for ipA should be rejected")
+	}
+	if !ul.Acquire(ipB) {
+		t.Fatal("distinct ipB should not be blocked by ipA")
+	}
+	ul.Release(ipA)
+	if !ul.Acquire(ipA) {
+		t.Fatal("acquire after Release should succeed")
+	}
+	if !ul.Acquire(v6A) || !ul.Acquire(v6B) || ul.Acquire(v6A) {
+		t.Fatal("IPv6 addresses in same /64 must share UnauthLimiter bucket")
+	}
+}
+
+func TestProxyProtocol_StrictFailClosedAndPipelines(t *testing.T) {
+	cfg := ProxyProtocolConfig{
+		Enabled:           true,
+		AllowedPrefixes:   []netip.Prefix{netip.MustParsePrefix(testLoopbackCIDR)},
+		ReadHeaderTimeout: 300 * time.Millisecond,
+	}
+	runUnwrap := func(payload []byte) (net.Conn, []byte, error) {
+		cli, srv := net.Pipe()
+		release := make(chan struct{})
+		writerDone := make(chan struct{})
+		go func() {
+			defer close(writerDone)
+			_, _ = cli.Write(payload)
+			<-release
+			_ = cli.Close()
+		}()
+		wrappedPeer := &remoteAddrConn{
+			Conn:       srv,
+			remoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321},
+		}
+		unwrapped, err := unwrapProxyProtocol(wrappedPeer, cfg)
+		if err != nil {
+			_ = srv.Close()
+			close(release)
+			<-writerDone
+			return nil, nil, err
+		}
+		close(release)
+		tail, _ := io.ReadAll(unwrapped)
+		_ = unwrapped.Close()
+		<-writerDone
+		return unwrapped, tail, nil
+	}
+
+	// Build rejected v2 headers: LOCAL (0x20), AF_UNSPEC (0x00), DGRAM (0x12), oversized extLen (4097).
+	makeV2 := func(verCmd, famProto byte, extLen uint16, body []byte) []byte {
+		var buf bytes.Buffer
+		buf.Write(proxyV2Sig)
+		buf.WriteByte(verCmd)
+		buf.WriteByte(famProto)
+		var lb [2]byte
+		binary.BigEndian.PutUint16(lb[:], extLen)
+		buf.Write(lb[:])
+		buf.Write(body)
+		return buf.Bytes()
+	}
+
+	rejected := []struct {
+		name string
+		raw  []byte
+	}{
+		{"v1_unknown", []byte("PROXY UNKNOWN\r\n")},
+		{"v1_bare_cr", []byte("PROXY TCP4 10.0.0.1\r 10.0.0.2 1234 22\r\n")},
+		{"v1_lf_only", []byte("PROXY TCP4 10.0.0.1 10.0.0.2 1234 22\n")},
+		{"v2_local", makeV2(0x20, 0x00, 0, nil)},
+		{"v2_af_unspec", makeV2(0x21, 0x00, 0, nil)},
+		{"v2_dgram_non_stream", makeV2(0x21, 0x12, 12, make([]byte, 12))},
+		{"v2_oversized_extlen", makeV2(0x21, 0x11, proxyV2MaxExtLen+1, nil)},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			if c, _, err := runUnwrap(tc.raw); err == nil {
+				t.Fatalf("expected %s rejected fail-closed, got addr=%v", tc.name, c.RemoteAddr())
+			}
+		})
+	}
+
+	// v2 IPv4 with trailing 16-byte TLV + pipelined SSH banner must drain TLV and preserve banner.
+	var addrAndTLV bytes.Buffer
+	addrAndTLV.Write([]byte{203, 0, 113, 77, 10, 0, 0, 1})
+	addrAndTLV.Write([]byte{0x9c, 0x40, 0x08, 0xae}) // ports 40000 -> 2222
+	addrAndTLV.Write(bytes.Repeat([]byte{0xEE}, 16))
+	pipelined := append(makeV2(0x21, 0x11, 28, addrAndTLV.Bytes()), []byte("SSH-2.0-client\r\n")...)
+	c, tail, err := runUnwrap(pipelined)
+	if err != nil {
+		t.Fatalf("v2 with TLV + pipeline failed: %v", err)
+	}
+	if ip, ok := extractRemoteAddrIP(c.RemoteAddr()); !ok || ip.String() != "203.0.113.77" {
+		t.Fatalf("extracted IP = %v, want 203.0.113.77", ip)
+	}
+	if string(tail) != "SSH-2.0-client\r\n" {
+		t.Fatalf("pipelined tail = %q, want SSH-2.0-client\\r\\n", string(tail))
+	}
+
+	// v2 IPv6 carrying IPv4-mapped address must unmap cleanly to IPv4.
+	v4Mapped := netip.MustParseAddr("::ffff:198.51.100.7").As16()
+	c6, _, err := runUnwrap(buildProxyV2HeaderIPv6(v4Mapped, 41234))
+	if err != nil {
+		t.Fatalf("v2 4-in-6 failed: %v", err)
+	}
+	if ip, ok := extractRemoteAddrIP(c6.RemoteAddr()); !ok || !ip.Is4() || ip.String() != "198.51.100.7" {
+		t.Fatalf("4-in-6 unmapped IP = %v (is4=%v), want 198.51.100.7", ip, ip.Is4())
+	}
+}
+
+type failingAuditWriter struct {
+	failAfter int
+	writes    int
+	err       error
+}
+
+func (w *failingAuditWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes > w.failAfter {
+		return 0, w.err
+	}
+	return len(p), nil
+}
+
+func (w *failingAuditWriter) Close() error { return nil }
+
+type bufWriteCloser struct {
+	bytes.Buffer
+}
+
+func (*bufWriteCloser) Close() error { return nil }
+
+func TestProxySecurity_SessionHardeningAndAuditFailClosed(t *testing.T) {
+	env := newTestEnv(t)
+	backendHost := genEd25519Key(t)
+	backend := startMockBackend(t, env.identity.pub, backendHost.signer)
+	aliceKey := genEd25519Key(t)
+
+	env.writeSingleShard(t, sshgateway.Plan{
+		Routes: []sshgateway.RouteEntry{{
+			Usernames:   []string{testUserAlice},
+			Backend:     backend.Addr(),
+			BackendUser: testBackendUser,
+			WireKeysB64: []string{aliceKey.wireB64},
+			HostKeyLine: backendHost.pubLine,
+		}},
+	})
+
+	auditDir := filepath.Join(t.TempDir(), "stderr-audit")
+	srv := startTestProxy(t, env, func(c *ServerConfig) {
+		c.Audit = AuditConfig{
+			Enabled:          true,
+			Dir:              auditDir,
+			Format:           AuditFormatAsciicast,
+			UsernameAsSubdir: true,
+		}
+	})
+
+	client, err := dialProxyClient(t, srv.Addr(), testUserAlice, env.gwHostKey.pub, ssh.PublicKeys(aliceKey.signer))
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// 1. Non-empty ExtraData on session channel open must be rejected with ssh.Prohibited.
+	if _, _, err := client.OpenChannel(sshChannelSession, []byte("extra")); err == nil {
+		t.Fatal("expected session open with non-empty ExtraData to be rejected")
+	} else if openErr, ok := errors.AsType[*ssh.OpenChannelError](err); !ok || openErr.Reason != ssh.Prohibited {
+		t.Fatalf("expected ssh.Prohibited, got %v", err)
+	}
+
+	// 2. Run echo-io to verify stderr is ALSO captured in asciicast audit logs with non-negative timestamps.
+	sess, err := client.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	stdin, err := sess.StdinPipe()
+	if err != nil {
+		t.Fatalf("StdinPipe: %v", err)
+	}
+	if err := sess.Start(testCmdEchoIO); err != nil {
+		t.Fatalf("Start echo-io: %v", err)
+	}
+	_, _ = stdin.Write([]byte("hi"))
+	_ = stdin.Close()
+	if err := sess.Wait(); err != nil {
+		t.Fatalf("Wait echo-io: %v", err)
+	}
+
+	// 3. no-more-sessions@openssh.com rejects non-empty payload, accepts empty payload,
+	//    and then locally blocks all subsequent session channel opens.
+	if ok, _, err := client.SendRequest(sshReqNoMoreSessions, true, []byte("bad")); err != nil || ok {
+		t.Fatalf("no-more-sessions with payload = (ok=%v, err=%v), want ok=false", ok, err)
+	}
+	if ok, _, err := client.SendRequest(sshReqNoMoreSessions, true, nil); err != nil || !ok {
+		t.Fatalf("no-more-sessions empty payload = (ok=%v, err=%v), want ok=true", ok, err)
+	}
+	if _, _, err := client.OpenChannel(sshChannelSession, nil); err == nil {
+		t.Fatal("expected session channel after no-more-sessions to be rejected")
+	}
+
+	_ = client.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	matches, err := filepath.Glob(filepath.Join(auditDir, testUserAlice, "*.cast"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 .cast file, got %v (err=%v)", matches, err)
+	}
+	raw, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatalf("read cast: %v", err)
+	}
+	if !strings.Contains(string(raw), "out:hi") || !strings.Contains(string(raw), "err:warn") {
+		t.Fatalf("expected both stdout and stderr in cast file:\n%s", string(raw))
+	}
+}
+
+func TestSessionRecorder_FailClosedAndIndependentUTF8Tails(t *testing.T) {
+	// 1. Deterministic ENOSPC fail-closed recorder & auditFirstWriter unit check.
+	var errCount atomic.Int32
+	fw := &failingAuditWriter{failAfter: 1, err: errors.New("no space left on device")}
+	rec, err := newSessionRecorder(AuditFormatAsciicast, fw, time.Now(), func(error) {
+		errCount.Add(1)
+	})
+	if err != nil {
+		t.Fatalf("newSessionRecorder: %v", err)
+	}
+	rec.SetWindowSize(999999, 888888)
+	if rec.width != maxTermDim || rec.height != maxTermDim {
+		t.Fatalf("window dims not clamped: %dx%d", rec.width, rec.height)
+	}
+	var downstream bytes.Buffer
+	afw := &auditFirstWriter{dst: &downstream, rec: rec}
+	if _, err := afw.Write([]byte("secret-output")); err == nil {
+		t.Fatal("expected auditFirstWriter to fail closed on ENOSPC")
+	}
+	if downstream.Len() != 0 {
+		t.Fatalf("downstream received %d un-audited bytes after audit write failure", downstream.Len())
+	}
+	if rec.WriteError() == nil || errCount.Load() != 1 {
+		t.Fatalf("expected WriteError set and callback fired once, count=%d err=%v", errCount.Load(), rec.WriteError())
+	}
+
+	// 2. Independent stdout/stderr UTF-8 pending tails must not splice interleaved split runes.
+	var utf8Buf bufWriteCloser
+	utf8Rec, err := newSessionRecorder(AuditFormatAsciicast, &utf8Buf, time.Now(), nil)
+	if err != nil {
+		t.Fatalf("newSessionRecorder(utf8): %v", err)
+	}
+	ni := []byte("你")
+	hao := []byte("好")
+	if _, err := utf8Rec.Write(ni[:1]); err != nil {
+		t.Fatalf("stdout part 1: %v", err)
+	}
+	if _, err := utf8Rec.WriteStderr(hao[:2]); err != nil {
+		t.Fatalf("stderr part 1: %v", err)
+	}
+	if _, err := utf8Rec.Write(ni[1:]); err != nil {
+		t.Fatalf("stdout part 2: %v", err)
+	}
+	if _, err := utf8Rec.WriteStderr(hao[2:]); err != nil {
+		t.Fatalf("stderr part 2: %v", err)
+	}
+	if err := utf8Rec.Close(); err != nil {
+		t.Fatalf("close utf8Rec: %v", err)
+	}
+	castText := utf8Buf.String()
+	if !strings.Contains(castText, "你") || !strings.Contains(castText, "好") || strings.Contains(castText, `\ufffd`) {
+		t.Fatalf("interleaved stdout/stderr UTF-8 was spliced:\n%s", castText)
+	}
+}
+
+func TestStoreHardening_PubSkipCrossShardDupSecretGraceAndReadyz(t *testing.T) {
+	env := newTestEnv(t)
+	backendHost := genEd25519Key(t)
+	backend := startMockBackend(t, env.identity.pub, backendHost.signer)
+	aliceKey := genEd25519Key(t)
+
+	// Place a companion .pub file alongside the private host key -> ReloadHostKeys must skip it cleanly.
+	if err := os.WriteFile(filepath.Join(env.hostKeyDir, "ssh_host_ed25519_key.pub"),
+		[]byte(env.gwHostKey.pubLine+"\n"), 0o600); err != nil {
+		t.Fatalf("write .pub hostkey: %v", err)
+	}
+
+	env.writeSingleShard(t, sshgateway.Plan{
+		Routes: []sshgateway.RouteEntry{{
+			Usernames:   []string{testUserAlice},
+			Backend:     backend.Addr(),
+			BackendUser: testBackendUser,
+			WireKeysB64: []string{aliceKey.wireB64},
+			HostKeyLine: backendHost.pubLine,
+		}},
+	})
+
+	now := time.Now()
+	var nowMu sync.Mutex
+	srv := startTestProxy(t, env, func(c *ServerConfig) {
+		c.ConfigPollInterval = time.Hour
+		c.SecretPollInterval = time.Hour
+		c.ShardSyncGrace = 2 * time.Second
+		c.SecretSyncGrace = 2 * time.Second
+	})
+	srv.Store().cfg.Now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	srv.Store().ReloadHostKeys()
+	if ready, reason := srv.Ready(); !ready {
+		t.Fatalf("expected Ready=true with companion .pub file, got false: %s", reason)
+	}
+
+	// Cross-shard duplicate username across routes-00.dat and routes-01.dat must fail closed after ShardSyncGrace.
+	dupRoute := []sshgateway.RouteEntry{{
+		Usernames:   []string{testUserAlice},
+		Backend:     backend.Addr(),
+		BackendUser: testBackendUser,
+		WireKeysB64: []string{aliceKey.wireB64},
+		HostKeyLine: backendHost.pubLine,
+	}}
+	s0, err := sshgateway.MarshalShard(0, 2, sshgateway.ShardOptions{}, dupRoute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, err := sshgateway.MarshalShard(1, 2, sshgateway.ShardOptions{}, dupRoute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(env.configDir, sshgateway.RouteShardFileName(0)), s0, 0o600)
+	_ = os.WriteFile(filepath.Join(env.configDir, sshgateway.RouteShardFileName(1)), s1, 0o600)
+	srv.Store().ReloadConfig()
+	nowMu.Lock()
+	now = now.Add(3 * time.Second)
+	nowMu.Unlock()
+	srv.Store().ReloadConfig()
+	if srv.Store().Snapshot() != nil {
+		t.Fatal("expected cross-shard duplicate username to fail closed after grace window")
+	}
+
+	// Restore valid single shard, then remove identity key -> LKG preserved within SecretSyncGrace,
+	// fails closed after grace expiry, and /readyz body must NOT leak internal filesystem paths.
+	_ = os.Remove(filepath.Join(env.configDir, sshgateway.RouteShardFileName(1)))
+	env.writeSingleShard(t, sshgateway.Plan{Routes: dupRoute})
+	srv.Store().ReloadConfig()
+	if ready, reason := srv.Ready(); !ready {
+		t.Fatalf("expected recovery to Ready=true, got: %s", reason)
+	}
+
+	if err := os.Remove(env.idKeyPath); err != nil {
+		t.Fatal(err)
+	}
+	srv.Store().ReloadIdentity()
+	if ready, reason := srv.Ready(); !ready {
+		t.Fatalf("expected identity LKG preserved during SecretSyncGrace, got: %s", reason)
+	}
+	nowMu.Lock()
+	now = now.Add(3 * time.Second)
+	nowMu.Unlock()
+	srv.Store().ReloadIdentity()
+	if ready, _ := srv.Ready(); ready {
+		t.Fatal("expected Ready=false after SecretSyncGrace expired")
+	}
+
+	resp, err := http.Get("http://" + srv.ProbeAddr() + "/readyz")
+	if err != nil {
+		t.Fatalf("GET /readyz: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz status = %d, want 503", resp.StatusCode)
+	}
+	if strings.TrimSpace(string(body)) != "not ready" || strings.Contains(string(body), env.idKeyPath) {
+		t.Fatalf("/readyz body = %q, want static \"not ready\" without internal paths", string(body))
+	}
+
+	// Oversized identity key (> MaxPrivateKeyPEMBytes) must fail closed immediately without grace.
+	if err := os.WriteFile(env.idKeyPath, env.identity.privPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv.Store().ReloadIdentity()
+	if ready, reason := srv.Ready(); !ready {
+		t.Fatalf("expected identity reload recovery, got: %s", reason)
+	}
+	oversized := bytes.Repeat([]byte("A"), sshgateway.MaxPrivateKeyPEMBytes+16)
+	if err := os.WriteFile(env.idKeyPath, oversized, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv.Store().ReloadIdentity()
+	if ready, _ := srv.Ready(); ready {
+		t.Fatal("expected oversized identity key to fail closed immediately")
+	}
+}
+
+func TestProxyShutdown_CancelsInFlightUpstreamDial(t *testing.T) {
+	env := newTestEnv(t)
+	aliceKey := genEd25519Key(t)
+	backendHost := genEd25519Key(t)
+
+	// Blackhole TCP listener accepts connections and never sends an SSH banner.
+	blackhole, err := net.Listen("tcp", testListenAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := make(chan struct{}, 1)
+	var bhMu sync.Mutex
+	var bhConns []net.Conn
+	go func() {
+		for {
+			c, acceptErr := blackhole.Accept()
+			if acceptErr != nil {
+				return
+			}
+			bhMu.Lock()
+			bhConns = append(bhConns, c)
+			bhMu.Unlock()
+			select {
+			case accepted <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		_ = blackhole.Close()
+		bhMu.Lock()
+		for _, c := range bhConns {
+			_ = c.Close()
+		}
+		bhMu.Unlock()
+	})
+
+	env.writeSingleShard(t, sshgateway.Plan{
+		Routes: []sshgateway.RouteEntry{{
+			Usernames:   []string{testUserAlice},
+			Backend:     blackhole.Addr().String(),
+			BackendUser: testBackendUser,
+			WireKeysB64: []string{aliceKey.wireB64},
+			HostKeyLine: backendHost.pubLine,
+		}},
+	})
+
+	srv := startTestProxy(t, env, func(c *ServerConfig) {
+		c.UpstreamDialTimeout = 30 * time.Second
+		c.ShutdownDrainTimeout = 5 * time.Second
+	})
+
+	cli, err := dialProxyClient(t, srv.Addr(), testUserAlice, env.gwHostKey.pub, ssh.PublicKeys(aliceKey.signer))
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	select {
+	case <-accepted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for proxy to dial blackhole upstream")
+	}
+
+	start := time.Now()
+	shutCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_ = srv.Shutdown(shutCtx)
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("Shutdown blocked %s on blackholed upstream dial, want rapid hard cancellation", elapsed)
+	}
 }

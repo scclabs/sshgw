@@ -36,12 +36,8 @@ import (
 	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
 
-// The route specs use their own project namespace: the project reconciler owns
-// the namespaces of the projects it reconciles, and this one is not a project.
-const (
-	sshProject = "ssh"
-	sshNS      = "project-" + sshProject
-)
+// sshNS is the dedicated namespace used by the SSHRoute controller specs.
+const sshNS = "route-tests"
 
 // createSSHService creates a Service exposing sshd on port 22 in sshNS.
 func createSSHService(name string) *corev1.Service {
@@ -149,7 +145,7 @@ var _ = Describe("SSH route controller", Ordered, func() {
 			matched = routeEntriesAdmitting(entries, "route-alice")
 			return matched
 		}, timeout, interval).Should(HaveLen(1))
-		Expect(matched[0].Backend).To(Equal("route-agent.project-ssh.svc:22"))
+		Expect(matched[0].Backend).To(Equal("route-agent." + sshNS + ".svc:22"))
 		Expect(matched[0].BackendUser).To(Equal(testBackendUser))
 		Expect(matched[0].Usernames).To(Equal([]string{"route-alice"}))
 		Expect(matched[0].WireKeysB64).To(Equal([]string{wireKeyB64Of(keys)}))

@@ -1,7 +1,12 @@
-{{- if and .Values.metrics.enabled .Values.metrics.secure }}
+{{- if and (include "sshgw.managerEnabled" .) .Values.metrics.enabled .Values.metrics.secure }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "sshgw.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
   name: {{ include "sshgw.resourceName" (dict "suffix" "metrics-auth-role" "context" $) }}
 rules:
 - apiGroups:

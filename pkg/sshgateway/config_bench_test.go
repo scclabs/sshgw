@@ -1,7 +1,9 @@
 package sshgateway
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"net/netip"
 	"testing"
 	"time"
 )
@@ -108,6 +110,92 @@ func BenchmarkMarshalAndParseSharded_10000Routes(b *testing.B) {
 			if _, parseErr := ParseShard(s.Data, s.Index); parseErr != nil {
 				b.Fatal(parseErr)
 			}
+		}
+	}
+}
+
+func BenchmarkCompileSharded_10000Routes(b *testing.B) {
+	routes := benchRoutes(b, 10000, false)
+	plan := Build(routes)
+	shards, err := MarshalSharded(plan, DefaultMaxShardBytes)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		for _, s := range shards {
+			if _, parseErr := CompileShard(s.Data, s.Index); parseErr != nil {
+				b.Fatal(parseErr)
+			}
+		}
+	}
+}
+
+func BenchmarkEstimateRouteEntriesBytes_10000Routes(b *testing.B) {
+	routes := benchRoutes(b, 10000, false)
+	plan := Build(routes)
+	opts := ShardOptions{
+		GatewayAllowedCIDRs: []string{testAllowCIDR},
+		GatewayDeniedCIDRs:  []string{testDenyCIDR16},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if n := EstimateRouteEntriesBytes(plan.Routes, opts); n <= 0 {
+			b.Fatalf("unexpected byte estimate %d", n)
+		}
+	}
+}
+
+func BenchmarkCIDRSetContains_64(b *testing.B) {
+	benchCIDRSetContains(b, 64)
+}
+
+func BenchmarkCIDRSetContains_1000(b *testing.B) {
+	benchCIDRSetContains(b, 1000)
+}
+
+func benchCIDRSetContains(b *testing.B, count int) {
+	b.Helper()
+	pfxs := make([]netip.Prefix, count)
+	for i := range count {
+		pfxs[i] = netip.MustParsePrefix(fmt.Sprintf("10.%d.%d.0/24", (i*2)/256, (i*2)%256))
+	}
+	set := NewCIDRSet(pfxs)
+	hit := netip.MustParseAddr(fmt.Sprintf("10.%d.%d.42", ((count-1)*2)/256, ((count-1)*2)%256))
+	miss := netip.MustParseAddr("192.0.2.1")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if !set.Contains(hit) || set.Contains(miss) {
+			b.Fatal("unexpected CIDRSet result")
+		}
+	}
+}
+
+func BenchmarkKeySetContains_Inline4(b *testing.B) {
+	benchKeySetContains(b, 4)
+}
+
+func BenchmarkKeySetContains_Map64(b *testing.B) {
+	benchKeySetContains(b, 64)
+}
+
+func benchKeySetContains(b *testing.B, count int) {
+	b.Helper()
+	digests := make([][32]byte, count)
+	for i := range count {
+		digests[i] = sha256.Sum256(fmt.Appendf(nil, "bench-key-%d", i))
+	}
+	ks := NewKeySetFromDigests(digests)
+	target := digests[count-1]
+	miss := sha256.Sum256([]byte("bench-key-missing"))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if !ks.ContainsDigest(target) || ks.ContainsDigest(miss) {
+			b.Fatal("unexpected KeySet result")
 		}
 	}
 }

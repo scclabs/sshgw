@@ -15,7 +15,7 @@
 
 ```bash
 make fmt vet && make test && make lint
-make helm-lint
+make verify-crd-sync && make helm-lint
 ```
 
 `make test-e2e` 只面向独立 Kind 集群，禁止指向共享开发或生产集群。

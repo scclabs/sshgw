@@ -53,13 +53,20 @@ repository already carries an @digest).
 {{- end }}
 
 {{/*
+Whether the controller manager and its RBAC/Service/NetworkPolicy are enabled.
+*/}}
+{{- define "sshgw.managerEnabled" -}}
+{{- if or (not (hasKey .Values.manager "enabled")) (.Values.manager.enabled) -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/*
 Resolved gateway proxy container image. Defaults to the manager image because
 the same single binary provides both the controller and the native proxy engine.
-Ignores legacy sshpiper image defaults that may be carried over by
-`helm upgrade --reuse-values` from pre-native releases.
 */}}
 {{- define "sshgw.gatewayImage" -}}
-{{- if and .Values.gateway.image (not (contains "sshpiper" (lower .Values.gateway.image))) -}}
+{{- if .Values.gateway.image -}}
 {{- .Values.gateway.image -}}
 {{- else -}}
 {{- include "sshgw.managerImage" . -}}

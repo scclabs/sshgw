@@ -214,31 +214,99 @@ type preparedRule struct {
 	allowedCIDRs   []string
 	deniedCIDRs    []string
 	accessPolicies []AccessPolicy
-	estBytes       int
+	policyKeys     []string
 }
 
-func prepareRoute(route Route, claimed map[string]bool) ([]preparedRule, Problem, bool, bool) {
+type buildCache struct {
+	cidr1 map[string][]string
+	cidr2 map[[2]string][]string
+}
+
+func newBuildCache() *buildCache {
+	return &buildCache{
+		cidr1: make(map[string][]string, 32),
+		cidr2: make(map[[2]string][]string, 32),
+	}
+}
+
+func parseCIDRListCached(raw []string, bc *buildCache) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if bc != nil {
+		switch len(raw) {
+		case 1:
+			if cached, ok := bc.cidr1[raw[0]]; ok {
+				return cached, nil
+			}
+			parsed, err := ParseCIDRList(raw)
+			if err != nil {
+				return nil, err
+			}
+			bc.cidr1[raw[0]] = parsed
+			return parsed, nil
+		case 2:
+			k := [2]string{raw[0], raw[1]}
+			if cached, ok := bc.cidr2[k]; ok {
+				return cached, nil
+			}
+			parsed, err := ParseCIDRList(raw)
+			if err != nil {
+				return nil, err
+			}
+			bc.cidr2[k] = parsed
+			return parsed, nil
+		}
+	}
+	return ParseCIDRList(raw)
+}
+
+func prepareRoute(
+	route Route,
+	claimed map[string]bool,
+	bc *buildCache,
+) (single preparedRule, multi []preparedRule, count int, prob Problem, bad, canReserve bool) {
 	if route.Disabled {
-		return nil, Problem{Reason: ReasonDisabled, Message: "the route is disabled"}, true, true
+		return preparedRule{}, nil, 0,
+			Problem{Reason: ReasonDisabled, Message: "the route is disabled"},
+			true, disabledRouteCanReserve(route, claimed, bc)
 	}
 	if route.Expired {
 		msg := "the route has expired"
 		if !route.ExpiredAt.IsZero() {
 			msg = fmt.Sprintf("the route expired at %s", route.ExpiredAt.UTC().Format(time.RFC3339))
 		}
-		return nil, Problem{Reason: ReasonExpired, Message: msg}, true, false
+		return preparedRule{}, nil, 0, Problem{Reason: ReasonExpired, Message: msg}, true, false
 	}
 	if route.ReserveOnly {
-		return nil, Problem{Reason: ReasonDisabled, Message: "the route is reserved"}, true, true
+		return preparedRule{}, nil, 0,
+			Problem{Reason: ReasonDisabled, Message: "the route is reserved"}, true, true
 	}
 	if len(route.Rules) == 0 {
-		return nil, Problem{Reason: ReasonInvalid, Message: "the route has no rules"}, true, false
+		return preparedRule{}, nil, 0,
+			Problem{Reason: ReasonInvalid, Message: "the route has no rules"}, true, false
 	}
 
-	var seen map[string]bool
-	if len(route.Rules) > 1 || len(route.Rules[0].Usernames) > 1 {
-		seen = make(map[string]bool, len(route.Rules))
+	// Fast path: single active rule avoids allocating a []preparedRule slice.
+	if len(route.Rules) == 1 {
+		r := route.Rules[0]
+		if r.Disabled {
+			return preparedRule{}, nil, 0,
+				Problem{Reason: ReasonDisabled, Message: "all rules in the route are disabled"},
+				true, disabledRouteCanReserve(route, claimed, bc)
+		}
+		var seen map[string]bool
+		if len(r.Usernames) > 1 {
+			seen = make(map[string]bool, len(r.Usernames))
+		}
+		pr, p, ruleBad, ruleReserve := prepareRule(r, claimed, seen, bc)
+		if ruleBad {
+			return preparedRule{}, nil, 0, p, true, ruleReserve
+		}
+		return pr, nil, 1, Problem{}, false, false
 	}
+
+	seen := make(map[string]bool, len(route.Rules))
 	prepared := make([]preparedRule, 0, len(route.Rules))
 	var firstProb Problem
 	hasBad := false
@@ -250,13 +318,13 @@ func prepareRoute(route Route, claimed map[string]bool) ([]preparedRule, Problem
 			continue
 		}
 		activeCount++
-		pr, p, bad, canReserve := prepareRule(route.Rules[i], claimed, seen)
-		if bad {
+		pr, p, ruleBad, ruleReserve := prepareRule(route.Rules[i], claimed, seen, bc)
+		if ruleBad {
 			if !hasBad {
 				firstProb = p
 				hasBad = true
 			}
-			if !canReserve {
+			if !ruleReserve {
 				reservable = false
 			}
 			continue
@@ -266,12 +334,14 @@ func prepareRoute(route Route, claimed map[string]bool) ([]preparedRule, Problem
 		}
 	}
 	if activeCount == 0 {
-		return nil, Problem{Reason: ReasonDisabled, Message: "all rules in the route are disabled"}, true, true
+		return preparedRule{}, nil, 0,
+			Problem{Reason: ReasonDisabled, Message: "all rules in the route are disabled"},
+			true, disabledRouteCanReserve(route, claimed, bc)
 	}
 	if hasBad {
-		return nil, firstProb, true, reservable
+		return preparedRule{}, nil, 0, firstProb, true, reservable
 	}
-	return prepared, Problem{}, false, false
+	return preparedRule{}, prepared, len(prepared), Problem{}, false, false
 }
 
 func checkRuleRefs(rule Rule) (Problem, bool, bool) {
@@ -314,18 +384,25 @@ func checkRuleRefs(rule Rule) (Problem, bool, bool) {
 	return Problem{}, false, false
 }
 
-func prepareRule(rule Rule, claimed, seen map[string]bool) (preparedRule, Problem, bool, bool) {
+func prepareRule(
+	rule Rule,
+	claimed, seen map[string]bool,
+	bc *buildCache,
+) (preparedRule, Problem, bool, bool) {
 	refProb, refBad, refReservable := checkRuleRefs(rule)
 	wireB64, keysetSig, wireBytes, keyProb, keyBad := prepareRuleAuthorizedKeys(
 		rule.AuthorizedKeys, rule.AuthorizedKeySets,
 	)
 	if refBad {
 		// Even when a reference is transiently missing, never reserve usernames if
-		// the rule also has non-reservable local validation errors.
+		// the rule also has non-reservable local validation errors (including
+		// malformed inline authorizedKeys paired with a missing authorizedKeysFrom).
+		keysOKForReserve := !keyBad ||
+			(rule.AuthKeysSourceError != "" && len(rule.AuthorizedKeys) == 0 && len(rule.AuthorizedKeySets) == 0)
 		canReserve := refReservable &&
 			rule.AuthKeysParseError == "" &&
-			(!keyBad || rule.AuthKeysSourceError != "") &&
-			ruleLocalFieldsValid(rule, claimed, seen)
+			keysOKForReserve &&
+			ruleLocalFieldsValid(rule, claimed, seen, bc)
 		return preparedRule{}, refProb, true, canReserve
 	}
 	if keyBad {
@@ -337,21 +414,21 @@ func prepareRule(rule Rule, claimed, seen map[string]bool) (preparedRule, Proble
 			Message: "rule must match at least one username",
 		}, true, false
 	}
-	cleanAllowed, err := ParseCIDRList(rule.AllowedCIDRs)
+	cleanAllowed, err := parseCIDRListCached(rule.AllowedCIDRs, bc)
 	if err != nil {
 		return preparedRule{}, Problem{
 			Reason:  ReasonInvalidCIDR,
 			Message: fmt.Sprintf("source CIDR ACL: %v", err),
 		}, true, false
 	}
-	cleanDenied, err := ParseCIDRList(rule.DeniedCIDRs)
+	cleanDenied, err := parseCIDRListCached(rule.DeniedCIDRs, bc)
 	if err != nil {
 		return preparedRule{}, Problem{
 			Reason:  ReasonInvalidCIDR,
 			Message: fmt.Sprintf("source CIDR ACL: %v", err),
 		}, true, false
 	}
-	cleanPolicies, err := prepareAccessPolicies(rule.AccessPolicies)
+	cleanPolicies, policyKeys, err := prepareAccessPolicies(rule.AccessPolicies, bc)
 	if err != nil {
 		return preparedRule{}, Problem{
 			Reason:  ReasonInvalidCIDR,
@@ -384,7 +461,8 @@ func prepareRule(rule Rule, claimed, seen map[string]bool) (preparedRule, Proble
 
 	hkLine := AuthorizedKeyLine(rule.HostKey)
 	estBytes := estimateSingleRuleBytes(
-		rule.Usernames, rule.Backend, rule.BackendUser, wireBytes, len(hkLine), cleanAllowed, cleanDenied, cleanPolicies,
+		rule.Usernames, rule.Backend, rule.BackendUser,
+		wireBytes, len(hkLine), cleanAllowed, cleanDenied, policyKeys,
 	)
 	if estBytes > MaxRuleBytes {
 		return preparedRule{}, Problem{
@@ -400,18 +478,21 @@ func prepareRule(rule Rule, claimed, seen map[string]bool) (preparedRule, Proble
 		allowedCIDRs:   cleanAllowed,
 		deniedCIDRs:    cleanDenied,
 		accessPolicies: cleanPolicies,
-		estBytes:       estBytes,
+		policyKeys:     policyKeys,
 	}, Problem{}, false, false
 }
 
-func ruleLocalFieldsValid(rule Rule, claimed, seen map[string]bool) bool {
+func ruleLocalFieldsValid(rule Rule, claimed, seen map[string]bool, bc *buildCache) bool {
 	if len(rule.Usernames) == 0 || !IsValidUsername(rule.BackendUser) {
 		return false
 	}
-	if _, err := ParseCIDRList(rule.AllowedCIDRs); err != nil {
+	if _, err := parseCIDRListCached(rule.AllowedCIDRs, bc); err != nil {
 		return false
 	}
-	if _, err := ParseCIDRList(rule.DeniedCIDRs); err != nil {
+	if _, err := parseCIDRListCached(rule.DeniedCIDRs, bc); err != nil {
+		return false
+	}
+	if _, _, err := prepareAccessPolicies(rule.AccessPolicies, bc); err != nil {
 		return false
 	}
 	for _, u := range rule.Usernames {
@@ -425,12 +506,41 @@ func ruleLocalFieldsValid(rule Rule, claimed, seen map[string]bool) bool {
 	return true
 }
 
+func disabledRuleCanReserve(rule Rule, claimed, seen map[string]bool, bc *buildCache) bool {
+	if rule.RefNotPermitted || rule.HostKeyInlineInvalid ||
+		rule.AuthKeysSourceError != "" || rule.AuthKeysParseError != "" {
+		return false
+	}
+	if rule.Backend == "" && rule.BackendRef == "" {
+		return false
+	}
+	if rule.Backend != "" && !isValidBackendAddr(rule.Backend) {
+		return false
+	}
+	if _, _, _, _, keyBad := prepareRuleAuthorizedKeys(rule.AuthorizedKeys, rule.AuthorizedKeySets); keyBad {
+		return false
+	}
+	return ruleLocalFieldsValid(rule, claimed, seen, bc)
+}
+
+func disabledRouteCanReserve(route Route, claimed map[string]bool, bc *buildCache) bool {
+	if len(route.Rules) == 0 {
+		return false
+	}
+	seen := make(map[string]bool, len(route.Rules))
+	for i := range route.Rules {
+		if !disabledRuleCanReserve(route.Rules[i], claimed, seen, bc) {
+			return false
+		}
+	}
+	return true
+}
+
 func estimateSingleRuleBytes(
 	usernames []string,
 	backend, backendUser string,
 	wireBytes, hostKeyLen int,
-	allowCIDRs, denyCIDRs []string,
-	policies []AccessPolicy,
+	allowCIDRs, denyCIDRs, policyKeys []string,
 ) int {
 	n := 48 + len(backend) + len(backendUser) + wireBytes + hostKeyLen
 	for _, u := range usernames {
@@ -442,39 +552,42 @@ func estimateSingleRuleBytes(
 	for _, c := range denyCIDRs {
 		n += len(c) + 1
 	}
-	for i := range policies {
-		n += 16 + len(accessPolicyKey(policies[i]))
+	for _, pk := range policyKeys {
+		n += 16 + len(pk)
 	}
 	return n
 }
 
-func prepareAccessPolicies(in []AccessPolicy) ([]AccessPolicy, error) {
+func prepareAccessPolicies(in []AccessPolicy, bc *buildCache) ([]AccessPolicy, []string, error) {
 	if len(in) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	out := make([]AccessPolicy, 0, len(in))
+	keys := make([]string, 0, len(in))
 	for i := range in {
-		allow, err := ParseCIDRList(in[i].AllowedCIDRs)
+		allow, err := parseCIDRListCached(in[i].AllowedCIDRs, bc)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		deny, err := ParseCIDRList(in[i].DeniedCIDRs)
+		deny, err := parseCIDRListCached(in[i].DeniedCIDRs, bc)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !in[i].AllowListMode && len(allow) == 0 && len(deny) == 0 {
 			continue
 		}
-		out = append(out, AccessPolicy{
+		pol := AccessPolicy{
 			AllowListMode: in[i].AllowListMode,
 			AllowedCIDRs:  allow,
 			DeniedCIDRs:   deny,
-		})
+		}
+		out = append(out, pol)
+		keys = append(keys, accessPolicyKey(pol))
 	}
 	if len(out) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
-	return out, nil
+	return out, keys, nil
 }
 
 func prepareRuleAuthorizedKeys(
@@ -487,7 +600,7 @@ func prepareRuleAuthorizedKeys(
 			Message: msgAuthorizedKeyRequired,
 		}, true
 	}
-	// Fast path: single inline key.
+	// Fast path: single inline key reuses the cached immutable 1-element slice.
 	if len(rawKeys) == 1 && len(keySets) == 0 {
 		ck, err := normalizeAuthorizedKeyCached(rawKeys[0])
 		if err != nil {
@@ -496,7 +609,7 @@ func prepareRuleAuthorizedKeys(
 				Message: fmt.Sprintf("authorized key: %v", err),
 			}, true
 		}
-		return []string{ck.wireKeyB64}, ck.wireKeyB64, len(ck.wireKeyB64), Problem{}, false
+		return ck.singleWireKeys, ck.wireKeyB64, len(ck.wireKeyB64), Problem{}, false
 	}
 	// Fast path: single pre-validated AuthorizedKeySet.
 	if len(rawKeys) == 0 && len(keySets) == 1 {
@@ -586,23 +699,23 @@ func tooManyKeysProblem() Problem {
 // reference grants, backends, host keys, authorized keys, CIDRs, usernames,
 // intra-route username uniqueness, and per-rule size budget).
 func ValidateRoute(route Route) (Problem, bool) {
-	_, p, bad, _ := prepareRoute(route, nil)
+	_, _, _, p, bad, _ := prepareRoute(route, nil, nil)
 	return p, bad
 }
 
-func reserveRouteUsernames(route Route, claimed map[string]bool) {
-	for i := range route.Rules {
-		for _, u := range route.Rules[i].Usernames {
-			if IsValidUsername(u) {
-				claimed[u] = true
+func reserveRouteUsernames(route Route, claimed map[string]bool, bc *buildCache) {
+	if route.ReserveOnly || route.Disabled {
+		for i := range route.Rules {
+			for _, u := range route.Rules[i].Usernames {
+				if IsValidUsername(u) {
+					claimed[u] = true
+				}
 			}
 		}
+		return
 	}
-}
-
-func reserveDisabledRuleUsernames(route Route, claimed map[string]bool) {
 	for i := range route.Rules {
-		if !route.Rules[i].Disabled {
+		if route.Rules[i].Disabled {
 			continue
 		}
 		for _, u := range route.Rules[i].Usernames {
@@ -611,13 +724,46 @@ func reserveDisabledRuleUsernames(route Route, claimed map[string]bool) {
 			}
 		}
 	}
+	reserveDisabledRuleUsernames(route, claimed, bc)
+}
+
+func reserveDisabledRuleUsernames(route Route, claimed map[string]bool, bc *buildCache) {
+	hasDisabled := false
+	for i := range route.Rules {
+		if route.Rules[i].Disabled {
+			hasDisabled = true
+			break
+		}
+	}
+	if !hasDisabled {
+		return
+	}
+	seen := make(map[string]bool, len(route.Rules))
+	for i := range route.Rules {
+		if !route.Rules[i].Disabled {
+			for _, u := range route.Rules[i].Usernames {
+				seen[u] = true
+			}
+		}
+	}
+	for i := range route.Rules {
+		if !route.Rules[i].Disabled {
+			continue
+		}
+		if !disabledRuleCanReserve(route.Rules[i], claimed, seen, bc) {
+			continue
+		}
+		for _, u := range route.Rules[i].Usernames {
+			claimed[u] = true
+		}
+	}
 }
 
 // Build plans the routing table of a gateway from its routes. A route is served
 // only if all its active rules are valid: any problem rejects the whole route.
-// Older disabled or transiently unresolved routes (with no unauthorized or
-// invalid rules) still reserve their syntactically valid usernames against
-// hijacking by newer routes; expired routes release them.
+// Older disabled or transiently unresolved routes (with valid local fields and
+// no unauthorized references) still reserve their usernames against hijacking
+// by newer routes; expired routes release them.
 func Build(routes []Route) Plan {
 	if len(routes) == 0 {
 		return Plan{
@@ -643,24 +789,54 @@ func Build(routes []Route) Plan {
 	seenKeySets := make(map[string]struct{}, 64)
 	seenHostKeys := make(map[string]struct{}, 64)
 	seenPolicies := make(map[string]struct{}, 16)
+	bc := newBuildCache()
+	allUsernames := make([]string, 0, len(ordered))
 	totalEstBytes := 96 // shard 0 revision + gateway header line
+
+	appendPrepared := func(pr preparedRule) {
+		for _, u := range pr.rule.Usernames {
+			claimed[u] = true
+		}
+		seenKeySets[pr.keysetSig] = struct{}{}
+		seenHostKeys[pr.hostKeyLine] = struct{}{}
+		for _, pk := range pr.policyKeys {
+			seenPolicies[pk] = struct{}{}
+		}
+		uStart := len(allUsernames)
+		allUsernames = append(allUsernames, pr.rule.Usernames...)
+		uEnd := len(allUsernames)
+		plan.Routes = append(plan.Routes, RouteEntry{
+			Usernames:      allUsernames[uStart:uEnd:uEnd],
+			Backend:        pr.rule.Backend,
+			BackendUser:    pr.rule.BackendUser,
+			WireKeysB64:    pr.wireKeysB64,
+			HostKeyLine:    pr.hostKeyLine,
+			AllowedCIDRs:   pr.allowedCIDRs,
+			DeniedCIDRs:    pr.deniedCIDRs,
+			AccessPolicies: pr.accessPolicies,
+		})
+	}
 
 	for i := range ordered {
 		route := ordered[i]
-		prepared, p, bad, canReserve := prepareRoute(route, claimed)
+		single, multi, count, p, bad, canReserve := prepareRoute(route, claimed, bc)
 		if bad {
 			plan.Problems[key(route)] = p
 			if !route.Expired && canReserve {
-				reserveRouteUsernames(route, claimed)
+				reserveRouteUsernames(route, claimed, bc)
 			}
 			continue
 		}
-		if len(prepared) == 0 {
+		if count == 0 {
 			continue
 		}
-		routeEst := 0
-		for j := range prepared {
-			routeEst += estimateRouteDeltaBytes(prepared[j], seenKeySets, seenHostKeys, seenPolicies)
+		var routeEst int
+		if len(multi) == 0 {
+			routeEst = estimateRouteDeltaBytes(single, seenKeySets, seenHostKeys, seenPolicies)
+		} else {
+			for j := range multi {
+				routeEst += estimateRouteDeltaBytes(multi[j], seenKeySets, seenHostKeys, seenPolicies)
+			}
 		}
 		if totalEstBytes+routeEst > MaxTotalConfigBytes {
 			plan.Problems[key(route)] = Problem{
@@ -674,29 +850,15 @@ func Build(routes []Route) Plan {
 		}
 		totalEstBytes += routeEst
 		plan.AcceptedRoutes++
-		for j := range prepared {
-			pr := prepared[j]
-			for _, u := range pr.rule.Usernames {
-				claimed[u] = true
+		if len(multi) == 0 {
+			appendPrepared(single)
+		} else {
+			for j := range multi {
+				appendPrepared(multi[j])
 			}
-			seenKeySets[pr.keysetSig] = struct{}{}
-			seenHostKeys[pr.hostKeyLine] = struct{}{}
-			for k := range pr.accessPolicies {
-				seenPolicies[accessPolicyKey(pr.accessPolicies[k])] = struct{}{}
-			}
-			plan.Routes = append(plan.Routes, RouteEntry{
-				Usernames:      slices.Clone(pr.rule.Usernames),
-				Backend:        pr.rule.Backend,
-				BackendUser:    pr.rule.BackendUser,
-				WireKeysB64:    pr.wireKeysB64,
-				HostKeyLine:    pr.hostKeyLine,
-				AllowedCIDRs:   pr.allowedCIDRs,
-				DeniedCIDRs:    pr.deniedCIDRs,
-				AccessPolicies: pr.accessPolicies,
-			})
 		}
 		if !route.Expired {
-			reserveDisabledRuleUsernames(route, claimed)
+			reserveDisabledRuleUsernames(route, claimed, bc)
 		}
 	}
 
@@ -748,9 +910,8 @@ func estimateRouteDeltaBytes(
 	if _, ok := seenHostKeys[pr.hostKeyLine]; !ok {
 		n += 10 + len(pr.hostKeyLine)
 	}
-	for i := range pr.accessPolicies {
+	for _, pk := range pr.policyKeys {
 		n += 4
-		pk := accessPolicyKey(pr.accessPolicies[i])
 		if _, ok := seenPolicies[pk]; !ok {
 			n += 12 + len(pk)
 		}

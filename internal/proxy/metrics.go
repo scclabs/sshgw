@@ -7,6 +7,35 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
+const (
+	connResultDraining            = "draining"
+	connResultMaxConnections      = "max_connections"
+	connResultMaxUnauth           = "max_unauth_connections"
+	connResultMaxUnauthPerIP      = "max_unauth_per_ip"
+	connResultProxyProtoRejected  = "proxy_protocol_rejected"
+	connResultInvalidRemoteAddr   = "invalid_remote_addr"
+	connResultNotReady            = "not_ready"
+	connResultGatewayCIDRDenied   = "gateway_cidr_denied"
+	connResultFailToBanDenied     = "failtoban_denied"
+	connResultRateLimited         = "rate_limited"
+	connResultAccepted            = "accepted"
+	authResultSuccess             = "success"
+	authResultCertRejected        = "cert_rejected"
+	authResultConfigNotReady      = "config_not_ready"
+	authResultGatewayCIDRDenied   = "gateway_cidr_denied"
+	authResultRouteNotFound       = "route_not_found"
+	authResultPolicyDenied        = "policy_denied"
+	authResultRouteCIDRDenied     = "route_cidr_denied"
+	authResultKeyMismatch         = "key_mismatch"
+	authResultHandshakeError      = "handshake_error"
+	upstreamReasonIdentityMissing = "identity_missing"
+	upstreamReasonHostKeyMissing  = "hostkey_missing"
+	upstreamReasonDialFailed      = "dial_failed"
+	upstreamReasonHandshakeFailed = "handshake_failed"
+	upstreamReasonHostKeyMismatch = "hostkey_mismatch"
+	upstreamReasonAuthFailed      = "auth_failed"
+)
+
 // Metrics holds strictly low-cardinality Prometheus metrics for the native
 // sshgw proxy engine (never labeling by client IP or ephemeral port).
 type Metrics struct {
@@ -21,7 +50,38 @@ type Metrics struct {
 	ConfigRoutes       prometheus.Gauge
 	ConfigShards       prometheus.Gauge
 	ConfigReloadErrors prometheus.Counter
+	AuditWriteErrors   prometheus.Counter
 	HandshakeDuration  prometheus.Histogram
+
+	// Pre-bound Counter handles avoid CounterVec map/mutex lookups on the hot path.
+	connDraining           prometheus.Counter
+	connMaxConnections     prometheus.Counter
+	connMaxUnauth          prometheus.Counter
+	connMaxUnauthPerIP     prometheus.Counter
+	connProxyProtoRejected prometheus.Counter
+	connInvalidRemoteAddr  prometheus.Counter
+	connNotReady           prometheus.Counter
+	connGatewayCIDRDenied  prometheus.Counter
+	connFailToBanDenied    prometheus.Counter
+	connRateLimited        prometheus.Counter
+	connAccepted           prometheus.Counter
+
+	authSuccess           prometheus.Counter
+	authCertRejected      prometheus.Counter
+	authConfigNotReady    prometheus.Counter
+	authGatewayCIDRDenied prometheus.Counter
+	authRouteNotFound     prometheus.Counter
+	authPolicyDenied      prometheus.Counter
+	authRouteCIDRDenied   prometheus.Counter
+	authKeyMismatch       prometheus.Counter
+	authHandshakeError    prometheus.Counter
+
+	upstreamIdentityMissing prometheus.Counter
+	upstreamHostKeyMissing  prometheus.Counter
+	upstreamDialFailed      prometheus.Counter
+	upstreamHandshakeFailed prometheus.Counter
+	upstreamHostKeyMismatch prometheus.Counter
+	upstreamAuthFailed      prometheus.Counter
 }
 
 // NewMetrics creates a standalone Prometheus registry and registers all proxy metrics.
@@ -65,6 +125,10 @@ func NewMetrics() *Metrics {
 			Name: "sshgw_proxy_config_reload_errors_total",
 			Help: "Total route shard reload failures or transient sync skew detections.",
 		}),
+		AuditWriteErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "sshgw_proxy_audit_write_errors_total",
+			Help: "Total session audit recording write errors triggering fail-closed termination.",
+		}),
 		HandshakeDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "sshgw_proxy_handshake_duration_seconds",
 			Help:    "Duration in seconds of downstream SSH handshake and public-key authentication.",
@@ -81,9 +145,84 @@ func NewMetrics() *Metrics {
 		m.ConfigRoutes,
 		m.ConfigShards,
 		m.ConfigReloadErrors,
+		m.AuditWriteErrors,
 		m.HandshakeDuration,
 	)
+
+	m.connDraining = m.ConnectionsTotal.WithLabelValues(connResultDraining)
+	m.connMaxConnections = m.ConnectionsTotal.WithLabelValues(connResultMaxConnections)
+	m.connMaxUnauth = m.ConnectionsTotal.WithLabelValues(connResultMaxUnauth)
+	m.connMaxUnauthPerIP = m.ConnectionsTotal.WithLabelValues(connResultMaxUnauthPerIP)
+	m.connProxyProtoRejected = m.ConnectionsTotal.WithLabelValues(connResultProxyProtoRejected)
+	m.connInvalidRemoteAddr = m.ConnectionsTotal.WithLabelValues(connResultInvalidRemoteAddr)
+	m.connNotReady = m.ConnectionsTotal.WithLabelValues(connResultNotReady)
+	m.connGatewayCIDRDenied = m.ConnectionsTotal.WithLabelValues(connResultGatewayCIDRDenied)
+	m.connFailToBanDenied = m.ConnectionsTotal.WithLabelValues(connResultFailToBanDenied)
+	m.connRateLimited = m.ConnectionsTotal.WithLabelValues(connResultRateLimited)
+	m.connAccepted = m.ConnectionsTotal.WithLabelValues(connResultAccepted)
+
+	m.authSuccess = m.AuthTotal.WithLabelValues(authResultSuccess)
+	m.authCertRejected = m.AuthTotal.WithLabelValues(authResultCertRejected)
+	m.authConfigNotReady = m.AuthTotal.WithLabelValues(authResultConfigNotReady)
+	m.authGatewayCIDRDenied = m.AuthTotal.WithLabelValues(authResultGatewayCIDRDenied)
+	m.authRouteNotFound = m.AuthTotal.WithLabelValues(authResultRouteNotFound)
+	m.authPolicyDenied = m.AuthTotal.WithLabelValues(authResultPolicyDenied)
+	m.authRouteCIDRDenied = m.AuthTotal.WithLabelValues(authResultRouteCIDRDenied)
+	m.authKeyMismatch = m.AuthTotal.WithLabelValues(authResultKeyMismatch)
+	m.authHandshakeError = m.AuthTotal.WithLabelValues(authResultHandshakeError)
+
+	m.upstreamIdentityMissing = m.UpstreamErrors.WithLabelValues(upstreamReasonIdentityMissing)
+	m.upstreamHostKeyMissing = m.UpstreamErrors.WithLabelValues(upstreamReasonHostKeyMissing)
+	m.upstreamDialFailed = m.UpstreamErrors.WithLabelValues(upstreamReasonDialFailed)
+	m.upstreamHandshakeFailed = m.UpstreamErrors.WithLabelValues(upstreamReasonHandshakeFailed)
+	m.upstreamHostKeyMismatch = m.UpstreamErrors.WithLabelValues(upstreamReasonHostKeyMismatch)
+	m.upstreamAuthFailed = m.UpstreamErrors.WithLabelValues(upstreamReasonAuthFailed)
+
 	return m
+}
+
+func (m *Metrics) incAuth(reason string) {
+	switch reason {
+	case authResultSuccess:
+		m.authSuccess.Inc()
+	case authResultCertRejected:
+		m.authCertRejected.Inc()
+	case authResultConfigNotReady:
+		m.authConfigNotReady.Inc()
+	case authResultGatewayCIDRDenied:
+		m.authGatewayCIDRDenied.Inc()
+	case authResultRouteNotFound:
+		m.authRouteNotFound.Inc()
+	case authResultPolicyDenied:
+		m.authPolicyDenied.Inc()
+	case authResultRouteCIDRDenied:
+		m.authRouteCIDRDenied.Inc()
+	case authResultKeyMismatch:
+		m.authKeyMismatch.Inc()
+	case authResultHandshakeError:
+		m.authHandshakeError.Inc()
+	default:
+		m.AuthTotal.WithLabelValues(reason).Inc()
+	}
+}
+
+func (m *Metrics) incUpstreamError(reason string) {
+	switch reason {
+	case upstreamReasonIdentityMissing:
+		m.upstreamIdentityMissing.Inc()
+	case upstreamReasonHostKeyMissing:
+		m.upstreamHostKeyMissing.Inc()
+	case upstreamReasonDialFailed:
+		m.upstreamDialFailed.Inc()
+	case upstreamReasonHandshakeFailed:
+		m.upstreamHandshakeFailed.Inc()
+	case upstreamReasonHostKeyMismatch:
+		m.upstreamHostKeyMismatch.Inc()
+	case upstreamReasonAuthFailed:
+		m.upstreamAuthFailed.Inc()
+	default:
+		m.UpstreamErrors.WithLabelValues(reason).Inc()
+	}
 }
 
 // Handler returns the HTTP handler serving /metrics.
@@ -98,13 +237,13 @@ func newProbeMux(readyFn func() (bool, string)) *http.ServeMux {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
-		ok, reason := readyFn()
-		if ok {
+		if ok, _ := readyFn(); ok {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("ok\n"))
 			return
 		}
-		http.Error(w, reason, http.StatusServiceUnavailable)
+		// Never expose raw internal filesystem paths or error details over unauthenticated HTTP.
+		http.Error(w, "not ready", http.StatusServiceUnavailable)
 	})
 	return mux
 }

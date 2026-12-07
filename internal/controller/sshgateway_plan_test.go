@@ -38,8 +38,8 @@ func TestAdmits(t *testing.T) {
 		want     bool
 	}{
 		{"default admits the gateway namespace", v1.SSHListener{Name: sshPortName}, configNamespace, true},
-		{"default refuses other namespaces", v1.SSHListener{Name: sshPortName}, "project-agents", false},
-		{"all admits any namespace", all, "project-agents", true},
+		{"default refuses other namespaces", v1.SSHListener{Name: sshPortName}, "tenant-agents", false},
+		{"all admits any namespace", all, "tenant-agents", true},
 		{"selector admits matching namespace", selListener, "ns-prod", true},
 		{"selector refuses non-matching namespace", selListener, "ns-dev", false},
 		{"selector refuses missing namespace", selListener, "ns-absent", false},

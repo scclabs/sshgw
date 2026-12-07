@@ -126,6 +126,7 @@ var _ = BeforeSuite(func() {
 			Client:           mgr.GetClient(),
 			Scheme:           mgr.GetScheme(),
 			GatewayNamespace: configNamespace,
+			StateCache:       stateCache,
 			Recorder:         recorder,
 		},
 		&SSHAccessPolicyReconciler{

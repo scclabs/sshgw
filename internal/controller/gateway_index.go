@@ -24,15 +24,22 @@ import (
 	"fmt"
 	"hash"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unsafe"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1 "github.com/scclabs/sshgw/api/v1alpha1"
 	"github.com/scclabs/sshgw/pkg/sshgateway"
@@ -47,6 +54,12 @@ const (
 	depKindConfigMap
 	depKindGrantNamespace
 	depKindAccessPolicyNamespace
+	depKindCount
+)
+
+const (
+	allDepKindsMask       uint8 = (1 << depKindCount) - 1
+	routeEventsBufferSize       = 1024
 )
 
 type depState struct {
@@ -62,8 +75,9 @@ type routeDep struct {
 }
 
 type cachedRouteEntry struct {
-	routeRV          string
+	routeUID         types.UID
 	routeGeneration  int64
+	routeRV          string
 	expired          bool
 	policyNextExpiry time.Time
 	admitted         bool
@@ -72,36 +86,150 @@ type cachedRouteEntry struct {
 	scanGen          uint64
 }
 
+// cachedShard retains only compact metadata (~170 bytes per shard) and NEVER
+// retains raw shard byte payloads across reconciles, saving up to 24 MiB/gateway
+// at 32 shards while preserving O(1) incremental change detection.
 type cachedShard struct {
-	hash [sha256.Size]byte
-	data []byte
+	inputHash  [sha256.Size]byte
+	configHash string
+	dataDigest string
+	sizeBytes  int
+}
+
+// plannedShard represents one sharded route-table ConfigMap entry. On a shard
+// cache hit, Data is nil and Materialize lazily marshals the shard only when
+// the cluster ConfigMap is missing or drifted.
+type plannedShard struct {
+	Index      int
+	FileName   string
+	ConfigHash string
+	DataDigest string
+	SizeBytes  int
+	Data       []byte
+	shardCount int
+	opts       sshgateway.ShardOptions
+	entries    []sshgateway.RouteEntry
+}
+
+func (p *plannedShard) Materialize() ([]byte, error) {
+	if p.Data != nil {
+		return p.Data, nil
+	}
+	data, err := sshgateway.MarshalShard(p.Index, p.shardCount, p.opts, p.entries)
+	if err != nil {
+		return nil, err
+	}
+	p.Data = data
+	return data, nil
+}
+
+type desiredSpecCacheKey struct {
+	uid        types.UID
+	generation int64
+}
+
+type desiredDeployCacheKey struct {
+	uid                 types.UID
+	generation          int64
+	image               string
+	hostKeySecret       string
+	hostKeyHash         string
+	extraHostKeyDataKey string
+}
+
+type desiredNetPolCacheKey struct {
+	uid          types.UID
+	generation   int64
+	backendNSKey string
 }
 
 type gatewayCachedState struct {
-	mu          sync.Mutex
-	listenerSig string
-	routes      map[types.NamespacedName]cachedRouteEntry
-	scanGen     uint64
-	lastPlan    gatewayPlanResult
-	hasLastPlan bool
+	mu            sync.Mutex
+	listenerSig   string
+	routes        map[types.NamespacedName]cachedRouteEntry
+	scanGen       uint64
+	lastPlan      gatewayPlanResult
+	hasLastPlan   bool
+	hasLastEpochs bool
+	lastEpochs    [depKindCount]uint64
 
-	shardCount int
-	shards     []cachedShard
+	shardCount        int
+	shards            []cachedShard
+	shardsClean       bool
+	appliedShardCount int
+
+	configTooLarge map[types.NamespacedName]sshgateway.Problem
+
+	svcKey           desiredSpecCacheKey
+	cachedSvc        *corev1.Service
+	metricsSvcKey    desiredSpecCacheKey
+	cachedMetricsSvc *corev1.Service
+	pdbKey           desiredSpecCacheKey
+	cachedPDB        *policyv1.PodDisruptionBudget
+	deployKey        desiredDeployCacheKey
+	cachedDeploy     *appsv1.Deployment
+	netPolKey        desiredNetPolCacheKey
+	cachedNetPol     *networkingv1.NetworkPolicy
 }
 
-// GatewayStateCache caches per-gateway resolved route state and hash-partitioned
-// marshaled route shards across reconciles so single-route updates avoid
-// re-resolving unchanged routes and re-marshaling unaffected config shards.
+// GatewayStateCache caches per-gateway resolved route state, zero-retention
+// shard metadata, desired gateway resource snapshots, and watch-driven
+// dependency epochs across reconciles so single-route updates avoid
+// re-resolving unchanged routes, re-checking untouched dependencies, and
+// re-marshaling unaffected config shards.
 type GatewayStateCache struct {
-	mu       sync.Mutex
-	gateways map[string]*gatewayCachedState
+	mu                 sync.Mutex
+	gateways           map[string]*gatewayCachedState
+	watchEpochsEnabled atomic.Bool
+	depEpochs          [depKindCount]atomic.Uint64
+	routeEvents        chan event.GenericEvent
 }
 
 // NewGatewayStateCache returns an empty GatewayStateCache safe for concurrent use.
 func NewGatewayStateCache() *GatewayStateCache {
 	return &GatewayStateCache{
-		gateways: make(map[string]*gatewayCachedState),
+		gateways:    make(map[string]*gatewayCachedState),
+		routeEvents: make(chan event.GenericEvent, routeEventsBufferSize),
 	}
+}
+
+// EnableWatchEpochs enables watch-driven dependency epoch filtering so
+// planSSHGatewayWithCache skips per-route dependency lookups for resource kinds
+// whose watches have not fired since the previous gateway reconcile.
+func (c *GatewayStateCache) EnableWatchEpochs() {
+	if c != nil {
+		c.watchEpochsEnabled.Store(true)
+	}
+}
+
+// BumpEpoch advances the monotonic change counter for dep kind. Callers MUST
+// invoke BumpEpoch in watch handlers before enqueuing gateway reconciles.
+func (c *GatewayStateCache) BumpEpoch(kind routeDepKind) {
+	if c == nil || kind == 0 || kind >= depKindCount {
+		return
+	}
+	c.depEpochs[kind].Add(1)
+}
+
+func (c *GatewayStateCache) snapshotEpochs() [depKindCount]uint64 {
+	var snap [depKindCount]uint64
+	for k := routeDepKind(1); k < depKindCount; k++ {
+		snap[k] = c.depEpochs[k].Load()
+	}
+	return snap
+}
+
+func depChangedMask(watchEnabled, hasLast bool, snap, last [depKindCount]uint64) uint8 {
+	if !watchEnabled || !hasLast {
+		return allDepKindsMask
+	}
+	var mask uint8
+	for k := routeDepKind(1); k < depKindCount; k++ {
+		if snap[k] != last[k] {
+			mask |= 1 << k
+		}
+	}
+	return mask
 }
 
 func (c *GatewayStateCache) getOrCreateGateway(gwName string) *gatewayCachedState {
@@ -117,32 +245,309 @@ func (c *GatewayStateCache) getOrCreateGateway(gwName string) *gatewayCachedStat
 	return st
 }
 
-// InvalidateGateway drops all cached route plans and marshaled config shards
-// for gwName (e.g. on gateway deletion or class handoff).
+func (c *GatewayStateCache) getGateway(gwName string) *gatewayCachedState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gateways[gwName]
+}
+
+// InvalidateGateway drops all cached route plans, shard metadata, desired
+// resource snapshots, and ConfigTooLarge status for gwName (e.g. on gateway
+// deletion, rejection, or class handoff).
 func (c *GatewayStateCache) InvalidateGateway(gwName string) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
+	st := c.gateways[gwName]
 	delete(c.gateways, gwName)
 	c.mu.Unlock()
+
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	var cleared []types.NamespacedName
+	if len(st.configTooLarge) > 0 {
+		cleared = make([]types.NamespacedName, 0, len(st.configTooLarge))
+		for k := range st.configTooLarge {
+			cleared = append(cleared, k)
+		}
+		st.configTooLarge = nil
+	}
+	st.mu.Unlock()
+	c.emitRouteEvents(cleared)
 }
 
-// MarshalShardsCached hash-partitions plan.Routes into a power-of-two number
-// of compact route shards ("routes-00.dat" .. "routes-31.dat"),
-// re-marshaling only buckets whose content hash changed since the previous
-// reconcile. It applies 2x shrink hysteresis so minor fluctuations near a shard
-// boundary do not oscillate shard counts.
-func (c *GatewayStateCache) MarshalShardsCached(
+// MarkShardsDirty forces the next reconcileConfigShards pass for gwName to
+// scan gateway ConfigMaps for orphan shard cleanup.
+func (c *GatewayStateCache) MarkShardsDirty(gwName string) {
+	if c == nil || gwName == "" {
+		return
+	}
+	st := c.getGateway(gwName)
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	st.shardsClean = false
+	st.mu.Unlock()
+}
+
+// MarkShardsApplied records that gwName's orphan shard ConfigMaps were verified
+// clean at shardCount shards.
+func (c *GatewayStateCache) MarkShardsApplied(gwName string, shardCount int) {
+	if c == nil || gwName == "" {
+		return
+	}
+	st := c.getOrCreateGateway(gwName)
+	st.mu.Lock()
+	st.shardsClean = true
+	st.appliedShardCount = shardCount
+	st.mu.Unlock()
+}
+
+// CanSkipOrphanShardList reports whether gwName's shard ConfigMaps are known
+// clean and shardCount matches the last verified cleanup count.
+func (c *GatewayStateCache) CanSkipOrphanShardList(gwName string, shardCount int) bool {
+	if c == nil || gwName == "" {
+		return false
+	}
+	st := c.getGateway(gwName)
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	ok := st.shardsClean && shardCount == st.appliedShardCount
+	st.mu.Unlock()
+	return ok
+}
+
+// RouteEvents returns the channel notified whenever a route enters or leaves
+// gateway-level ConfigTooLarge rejection so SSHRouteReconciler syncs status.
+func (c *GatewayStateCache) RouteEvents() <-chan event.GenericEvent {
+	if c == nil {
+		return nil
+	}
+	return c.routeEvents
+}
+
+// ConfigTooLargeProblem returns any active gateway-level MaxTotalConfigBytes
+// overflow problem recorded for routeKey on gwName.
+func (c *GatewayStateCache) ConfigTooLargeProblem(gwName string, routeKey types.NamespacedName) (sshgateway.Problem, bool) {
+	if c == nil {
+		return sshgateway.Problem{}, false
+	}
+	st := c.getGateway(gwName)
+	if st == nil {
+		return sshgateway.Problem{}, false
+	}
+	st.mu.Lock()
+	p, ok := st.configTooLarge[routeKey]
+	st.mu.Unlock()
+	return p, ok
+}
+
+// SetConfigTooLarge updates the set of routes rejected for ConfigTooLarge on
+// gwName and notifies SSHRouteReconciler for routes whose state changed.
+func (c *GatewayStateCache) SetConfigTooLarge(gwName string, problems map[string]sshgateway.Problem) {
+	if c == nil {
+		return
+	}
+	st := c.getOrCreateGateway(gwName)
+	st.mu.Lock()
+	changed := updateConfigTooLargeLocked(st, problems)
+	st.mu.Unlock()
+	c.emitRouteEvents(changed)
+}
+
+func updateConfigTooLargeLocked(
+	st *gatewayCachedState,
+	problems map[string]sshgateway.Problem,
+) []types.NamespacedName {
+	var next map[types.NamespacedName]sshgateway.Problem
+	for k, p := range problems {
+		if p.Reason != sshgateway.ReasonConfigTooLarge {
+			continue
+		}
+		ns, name, ok := strings.Cut(k, "/")
+		if !ok || ns == "" || name == "" {
+			continue
+		}
+		if next == nil {
+			next = make(map[types.NamespacedName]sshgateway.Problem)
+		}
+		next[types.NamespacedName{Namespace: ns, Name: name}] = p
+	}
+	prev := st.configTooLarge
+	if len(prev) == 0 && len(next) == 0 {
+		return nil
+	}
+	var changed []types.NamespacedName
+	for k, p := range next {
+		if old, ok := prev[k]; !ok || old != p {
+			changed = append(changed, k)
+		}
+	}
+	for k := range prev {
+		if _, ok := next[k]; !ok {
+			changed = append(changed, k)
+		}
+	}
+	st.configTooLarge = next
+	return changed
+}
+
+func (c *GatewayStateCache) emitRouteEvents(keys []types.NamespacedName) {
+	if c == nil || c.routeEvents == nil || len(keys) == 0 {
+		return
+	}
+	for _, k := range keys {
+		ev := event.GenericEvent{
+			Object: &v1.SSHRoute{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: k.Namespace,
+					Name:      k.Name,
+				},
+			},
+		}
+		select {
+		case c.routeEvents <- ev:
+		default:
+		}
+	}
+}
+
+// desiredService returns a read-only cached desired Service for gw when
+// gw.Generation > 0, avoiding redundant Spec JSON hashing on route-only
+// reconciles. Callers MUST DeepCopy before mutating or applying.
+func (c *GatewayStateCache) desiredService(
+	gw *v1.SSHGateway,
+	build func() *corev1.Service,
+) *corev1.Service {
+	if c == nil || gw.Generation == 0 {
+		return build()
+	}
+	key := desiredSpecCacheKey{uid: gw.UID, generation: gw.Generation}
+	st := c.getOrCreateGateway(gw.Name)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.cachedSvc != nil && st.svcKey == key {
+		return st.cachedSvc
+	}
+	obj := build()
+	st.svcKey = key
+	st.cachedSvc = obj
+	return obj
+}
+
+func (c *GatewayStateCache) desiredMetricsService(
+	gw *v1.SSHGateway,
+	build func() *corev1.Service,
+) *corev1.Service {
+	if c == nil || gw.Generation == 0 {
+		return build()
+	}
+	key := desiredSpecCacheKey{uid: gw.UID, generation: gw.Generation}
+	st := c.getOrCreateGateway(gw.Name)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.cachedMetricsSvc != nil && st.metricsSvcKey == key {
+		return st.cachedMetricsSvc
+	}
+	obj := build()
+	st.metricsSvcKey = key
+	st.cachedMetricsSvc = obj
+	return obj
+}
+
+func (c *GatewayStateCache) desiredPDB(
+	gw *v1.SSHGateway,
+	build func() *policyv1.PodDisruptionBudget,
+) *policyv1.PodDisruptionBudget {
+	if c == nil || gw.Generation == 0 {
+		return build()
+	}
+	key := desiredSpecCacheKey{uid: gw.UID, generation: gw.Generation}
+	st := c.getOrCreateGateway(gw.Name)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.cachedPDB != nil && st.pdbKey == key {
+		return st.cachedPDB
+	}
+	obj := build()
+	st.pdbKey = key
+	st.cachedPDB = obj
+	return obj
+}
+
+func (c *GatewayStateCache) desiredDeployment(
+	gw *v1.SSHGateway,
+	image, hostKeySecret, hostKeyHash, extraHostKeyDataKey string,
+	build func() *appsv1.Deployment,
+) *appsv1.Deployment {
+	if c == nil || gw.Generation == 0 {
+		return build()
+	}
+	key := desiredDeployCacheKey{
+		uid:                 gw.UID,
+		generation:          gw.Generation,
+		image:               image,
+		hostKeySecret:       hostKeySecret,
+		hostKeyHash:         hostKeyHash,
+		extraHostKeyDataKey: extraHostKeyDataKey,
+	}
+	st := c.getOrCreateGateway(gw.Name)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.cachedDeploy != nil && st.deployKey == key {
+		return st.cachedDeploy
+	}
+	obj := build()
+	st.deployKey = key
+	st.cachedDeploy = obj
+	return obj
+}
+
+func (c *GatewayStateCache) desiredNetworkPolicy(
+	gw *v1.SSHGateway,
+	backendNamespaces []string,
+	build func() *networkingv1.NetworkPolicy,
+) *networkingv1.NetworkPolicy {
+	if c == nil || gw.Generation == 0 {
+		return build()
+	}
+	key := desiredNetPolCacheKey{
+		uid:          gw.UID,
+		generation:   gw.Generation,
+		backendNSKey: strings.Join(backendNamespaces, "\x00"),
+	}
+	st := c.getOrCreateGateway(gw.Name)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.cachedNetPol != nil && st.netPolKey == key {
+		return st.cachedNetPol
+	}
+	obj := build()
+	st.netPolKey = key
+	st.cachedNetPol = obj
+	return obj
+}
+
+// PlanShardsCached hash-partitions plan.Routes into a power-of-two number of
+// compact route shards ("routes-00.dat" .. "routes-31.dat"), re-marshaling only
+// buckets whose content hash changed since the previous reconcile and retaining
+// only compact shard metadata (zero raw payload bytes) in memory.
+func (c *GatewayStateCache) PlanShardsCached(
 	gwName string,
 	plan sshgateway.Plan,
 	maxShardBytes int,
-) ([]sshgateway.ConfigShard, error) {
+) ([]plannedShard, error) {
 	if maxShardBytes <= 0 {
 		maxShardBytes = sshgateway.DefaultMaxShardBytes
 	}
 	if c == nil {
-		return sshgateway.MarshalSharded(plan, maxShardBytes)
+		return planShardsUncached(plan, maxShardBytes)
 	}
 
 	gwState := c.getOrCreateGateway(gwName)
@@ -150,7 +555,6 @@ func (c *GatewayStateCache) MarshalShardsCached(
 	defer gwState.mu.Unlock()
 
 	hasher := sha256.New()
-	scratch := make([]byte, 1024)
 	opts := sshgateway.ShardOptions{
 		GatewayAllowedCIDRs: plan.GatewayAllowedCIDRs,
 		GatewayDeniedCIDRs:  plan.GatewayDeniedCIDRs,
@@ -158,15 +562,15 @@ func (c *GatewayStateCache) MarshalShardsCached(
 	}
 	entries := plan.Routes
 	if len(entries) == 0 {
-		return marshalEmptyShardCached(gwState, opts, maxShardBytes, hasher, scratch)
+		return planEmptyShardCached(gwState, opts, maxShardBytes, hasher)
 	}
 
 	totalEst := sshgateway.EstimateRouteEntriesBytes(entries, opts)
 	shardCount := chooseInitialShardCount(gwState.shardCount, totalEst, maxShardBytes)
 
 	for {
-		nextCached, out, overflow, err := marshalPartitionedShards(
-			plan, opts, shardCount, maxShardBytes, gwState.shardCount, gwState.shards, hasher, scratch,
+		nextCached, out, overflow, err := planPartitionedShards(
+			entries, opts, shardCount, maxShardBytes, gwState.shardCount, gwState.shards, hasher,
 		)
 		if err != nil {
 			return nil, err
@@ -186,20 +590,76 @@ func (c *GatewayStateCache) MarshalShardsCached(
 	}
 }
 
-func marshalEmptyShardCached(
+// MarshalShardsCached hash-partitions plan.Routes and returns materialized
+// ConfigShards for every bucket, delegating incremental cache management to
+// PlanShardsCached.
+func (c *GatewayStateCache) MarshalShardsCached(
+	gwName string,
+	plan sshgateway.Plan,
+	maxShardBytes int,
+) ([]sshgateway.ConfigShard, error) {
+	planned, err := c.PlanShardsCached(gwName, plan, maxShardBytes)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]sshgateway.ConfigShard, len(planned))
+	for i := range planned {
+		data, err := planned[i].Materialize()
+		if err != nil {
+			return nil, err
+		}
+		out[i] = sshgateway.ConfigShard{
+			Index:    planned[i].Index,
+			FileName: planned[i].FileName,
+			Data:     data,
+		}
+	}
+	return out, nil
+}
+
+func planShardsUncached(plan sshgateway.Plan, maxShardBytes int) ([]plannedShard, error) {
+	raw, err := sshgateway.MarshalSharded(plan, maxShardBytes)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]plannedShard, len(raw))
+	for i, s := range raw {
+		fileName := s.FileName
+		if fileName == "" {
+			fileName = sshgateway.RouteShardFileName(s.Index)
+		}
+		out[i] = plannedShard{
+			Index:      s.Index,
+			FileName:   fileName,
+			ConfigHash: hashSingleConfigMapEntry(fileName, s.Data),
+			DataDigest: configMapDataDigestBytes(s.Data),
+			SizeBytes:  len(s.Data),
+			Data:       s.Data,
+			shardCount: len(raw),
+		}
+	}
+	return out, nil
+}
+
+func planEmptyShardCached(
 	gwState *gatewayCachedState,
 	opts sshgateway.ShardOptions,
 	maxShardBytes int,
 	hasher hash.Hash,
-	scratch []byte,
-) ([]sshgateway.ConfigShard, error) {
-	dig := hashShard(hasher, scratch, 0, 1, opts, nil)
+) ([]plannedShard, error) {
+	fileName := sshgateway.RouteShardFileName(0)
+	dig := hashShard(hasher, 0, 1, opts, nil)
 	if gwState.shardCount == 1 && len(gwState.shards) == 1 &&
-		gwState.shards[0].hash == dig && len(gwState.shards[0].data) <= maxShardBytes {
-		return []sshgateway.ConfigShard{{
-			Index:    0,
-			FileName: sshgateway.RouteShardFileName(0),
-			Data:     gwState.shards[0].data,
+		gwState.shards[0].inputHash == dig && gwState.shards[0].sizeBytes <= maxShardBytes {
+		prev := gwState.shards[0]
+		return []plannedShard{{
+			Index:      0,
+			FileName:   fileName,
+			ConfigHash: prev.configHash,
+			DataDigest: prev.dataDigest,
+			SizeBytes:  prev.sizeBytes,
+			shardCount: 1,
+			opts:       opts,
 		}}, nil
 	}
 	data, err := sshgateway.MarshalShard(0, 1, opts, nil)
@@ -210,12 +670,23 @@ func marshalEmptyShardCached(
 		return nil, fmt.Errorf("%w: empty shard (%d bytes) exceeds %d-byte limit",
 			sshgateway.ErrConfigTooLarge, len(data), maxShardBytes)
 	}
+	meta := cachedShard{
+		inputHash:  dig,
+		configHash: hashSingleConfigMapEntry(fileName, data),
+		dataDigest: configMapDataDigestBytes(data),
+		sizeBytes:  len(data),
+	}
 	gwState.shardCount = 1
-	gwState.shards = []cachedShard{{hash: dig, data: data}}
-	return []sshgateway.ConfigShard{{
-		Index:    0,
-		FileName: sshgateway.RouteShardFileName(0),
-		Data:     data,
+	gwState.shards = []cachedShard{meta}
+	return []plannedShard{{
+		Index:      0,
+		FileName:   fileName,
+		ConfigHash: meta.configHash,
+		DataDigest: meta.dataDigest,
+		SizeBytes:  meta.sizeBytes,
+		Data:       data,
+		shardCount: 1,
+		opts:       opts,
 	}}, nil
 }
 
@@ -236,15 +707,13 @@ func chooseInitialShardCount(prevCount, totalEst, maxShardBytes int) int {
 	return shardCount
 }
 
-func marshalPartitionedShards(
-	plan sshgateway.Plan,
+func planPartitionedShards(
+	entries []sshgateway.RouteEntry,
 	opts sshgateway.ShardOptions,
 	shardCount, maxShardBytes, prevCount int,
 	prevShards []cachedShard,
 	hasher hash.Hash,
-	scratch []byte,
-) ([]cachedShard, []sshgateway.ConfigShard, bool, error) {
-	entries := plan.Routes
+) ([]cachedShard, []plannedShard, bool, error) {
 	buckets := make([][]sshgateway.RouteEntry, shardCount)
 	perBucketCap := max(len(entries)/shardCount+4, 4)
 	for i := range buckets {
@@ -257,20 +726,27 @@ func marshalPartitionedShards(
 
 	reusePrev := prevCount == shardCount && len(prevShards) == shardCount
 	nextCached := make([]cachedShard, shardCount)
-	out := make([]sshgateway.ConfigShard, shardCount)
+	out := make([]plannedShard, shardCount)
 
 	for i := range shardCount {
 		var shardOpts sshgateway.ShardOptions
 		if i == 0 {
 			shardOpts = opts
 		}
-		dig := hashShard(hasher, scratch, i, shardCount, shardOpts, buckets[i])
-		if reusePrev && prevShards[i].hash == dig && len(prevShards[i].data) <= maxShardBytes {
-			nextCached[i] = prevShards[i]
-			out[i] = sshgateway.ConfigShard{
-				Index:    i,
-				FileName: sshgateway.RouteShardFileName(i),
-				Data:     prevShards[i].data,
+		fileName := sshgateway.RouteShardFileName(i)
+		dig := hashShard(hasher, i, shardCount, shardOpts, buckets[i])
+		if reusePrev && prevShards[i].inputHash == dig && prevShards[i].sizeBytes <= maxShardBytes {
+			prev := prevShards[i]
+			nextCached[i] = prev
+			out[i] = plannedShard{
+				Index:      i,
+				FileName:   fileName,
+				ConfigHash: prev.configHash,
+				DataDigest: prev.dataDigest,
+				SizeBytes:  prev.sizeBytes,
+				shardCount: shardCount,
+				opts:       shardOpts,
+				entries:    buckets[i],
 			}
 			continue
 		}
@@ -281,57 +757,86 @@ func marshalPartitionedShards(
 		if len(data) > maxShardBytes {
 			return nil, nil, true, nil
 		}
-		nextCached[i] = cachedShard{hash: dig, data: data}
-		out[i] = sshgateway.ConfigShard{
-			Index:    i,
-			FileName: sshgateway.RouteShardFileName(i),
-			Data:     data,
+		meta := cachedShard{
+			inputHash:  dig,
+			configHash: hashSingleConfigMapEntry(fileName, data),
+			dataDigest: configMapDataDigestBytes(data),
+			sizeBytes:  len(data),
+		}
+		nextCached[i] = meta
+		out[i] = plannedShard{
+			Index:      i,
+			FileName:   fileName,
+			ConfigHash: meta.configHash,
+			DataDigest: meta.dataDigest,
+			SizeBytes:  meta.sizeBytes,
+			Data:       data,
+			shardCount: shardCount,
+			opts:       shardOpts,
+			entries:    buckets[i],
 		}
 	}
 	return nextCached, out, false, nil
 }
 
+// hashSingleConfigMapEntry computes the identical SHA-256 hex digest as
+// hashConfigMapData(map[string]string{key: string(val)}) without copying val
+// to a string or allocating a map.
+func hashSingleConfigMapEntry(key string, val []byte) string {
+	h := sha256.New()
+	var zero [1]byte
+	if len(key) > 0 {
+		_, _ = h.Write(unsafe.Slice(unsafe.StringData(key), len(key)))
+	}
+	_, _ = h.Write(zero[:])
+	_, _ = h.Write(val)
+	_, _ = h.Write(zero[:])
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return hex.EncodeToString(sum[:])
+}
+
 func hashShard(
 	hasher hash.Hash,
-	scratch []byte,
 	shardIndex, shardCount int,
 	opts sshgateway.ShardOptions,
 	entries []sshgateway.RouteEntry,
 ) [sha256.Size]byte {
+	var numBuf [8]byte
 	hasher.Reset()
-	writeHashUint64(hasher, scratch, uint64(shardIndex))
-	writeHashUint64(hasher, scratch, uint64(shardCount))
-	writeHashStringSlice(hasher, scratch, opts.GatewayAllowedCIDRs)
-	writeHashStringSlice(hasher, scratch, opts.GatewayDeniedCIDRs)
+	writeHashUint64(hasher, &numBuf, uint64(shardIndex))
+	writeHashUint64(hasher, &numBuf, uint64(shardCount))
+	writeHashStringSlice(hasher, &numBuf, opts.GatewayAllowedCIDRs)
+	writeHashStringSlice(hasher, &numBuf, opts.GatewayDeniedCIDRs)
 	if opts.GatewayRateLimit != nil && opts.GatewayRateLimit.MaxConnections > 0 {
-		writeHashUint64(hasher, scratch, 1)
-		writeHashUint64(hasher, scratch, uint64(opts.GatewayRateLimit.MaxConnections))
-		writeHashUint64(hasher, scratch, uint64(opts.GatewayRateLimit.WindowSeconds))
-		writeHashUint64(hasher, scratch, uint64(opts.GatewayRateLimit.MaxTrackedIPs))
-		writeHashStringSlice(hasher, scratch, opts.GatewayRateLimit.IgnoreCIDRs)
+		writeHashUint64(hasher, &numBuf, 1)
+		writeHashUint64(hasher, &numBuf, uint64(opts.GatewayRateLimit.MaxConnections))
+		writeHashUint64(hasher, &numBuf, uint64(opts.GatewayRateLimit.WindowSeconds))
+		writeHashUint64(hasher, &numBuf, uint64(opts.GatewayRateLimit.MaxTrackedIPs))
+		writeHashStringSlice(hasher, &numBuf, opts.GatewayRateLimit.IgnoreCIDRs)
 	} else {
-		writeHashUint64(hasher, scratch, 0)
+		writeHashUint64(hasher, &numBuf, 0)
 	}
-	writeHashUint64(hasher, scratch, uint64(len(entries)))
+	writeHashUint64(hasher, &numBuf, uint64(len(entries)))
 	for i := range entries {
 		e := &entries[i]
-		writeHashStringSlice(hasher, scratch, e.Usernames)
-		writeHashString(hasher, scratch, e.Backend)
-		writeHashString(hasher, scratch, e.BackendUser)
-		writeHashStringSlice(hasher, scratch, e.WireKeysB64)
-		writeHashString(hasher, scratch, e.HostKeyLine)
-		writeHashStringSlice(hasher, scratch, e.AllowedCIDRs)
-		writeHashStringSlice(hasher, scratch, e.DeniedCIDRs)
-		writeHashUint64(hasher, scratch, uint64(len(e.AccessPolicies)))
+		writeHashStringSlice(hasher, &numBuf, e.Usernames)
+		writeHashString(hasher, &numBuf, e.Backend)
+		writeHashString(hasher, &numBuf, e.BackendUser)
+		writeHashStringSlice(hasher, &numBuf, e.WireKeysB64)
+		writeHashString(hasher, &numBuf, e.HostKeyLine)
+		writeHashStringSlice(hasher, &numBuf, e.AllowedCIDRs)
+		writeHashStringSlice(hasher, &numBuf, e.DeniedCIDRs)
+		writeHashUint64(hasher, &numBuf, uint64(len(e.AccessPolicies)))
 		for j := range e.AccessPolicies {
 			p := &e.AccessPolicies[j]
 			if p.AllowListMode {
-				writeHashUint64(hasher, scratch, 1)
+				writeHashUint64(hasher, &numBuf, 1)
 			} else {
-				writeHashUint64(hasher, scratch, 0)
+				writeHashUint64(hasher, &numBuf, 0)
 			}
-			writeHashStringSlice(hasher, scratch, p.AllowedCIDRs)
-			writeHashStringSlice(hasher, scratch, p.DeniedCIDRs)
+			writeHashStringSlice(hasher, &numBuf, p.AllowedCIDRs)
+			writeHashStringSlice(hasher, &numBuf, p.DeniedCIDRs)
 		}
 	}
 	var out [sha256.Size]byte
@@ -339,25 +844,37 @@ func hashShard(
 	return out
 }
 
-func writeHashUint64(hasher hash.Hash, scratch []byte, v uint64) {
-	binary.LittleEndian.PutUint64(scratch[:8], v)
-	_, _ = hasher.Write(scratch[:8])
+func writeHashUint64(hasher hash.Hash, buf *[8]byte, v uint64) {
+	binary.LittleEndian.PutUint64(buf[:], v)
+	_, _ = hasher.Write(buf[:])
 }
 
-func writeHashString(hasher hash.Hash, scratch []byte, s string) {
-	writeHashUint64(hasher, scratch, uint64(len(s)))
-	for len(s) > 0 {
-		n := copy(scratch, s)
-		_, _ = hasher.Write(scratch[:n])
-		s = s[n:]
+func writeHashString(hasher hash.Hash, buf *[8]byte, s string) {
+	writeHashUint64(hasher, buf, uint64(len(s)))
+	if len(s) > 0 {
+		_, _ = hasher.Write(unsafe.Slice(unsafe.StringData(s), len(s)))
 	}
 }
 
-func writeHashStringSlice(hasher hash.Hash, scratch []byte, items []string) {
-	writeHashUint64(hasher, scratch, uint64(len(items)))
+func writeHashStringSlice(hasher hash.Hash, buf *[8]byte, items []string) {
+	writeHashUint64(hasher, buf, uint64(len(items)))
 	for _, s := range items {
-		writeHashString(hasher, scratch, s)
+		writeHashString(hasher, buf, s)
 	}
+}
+
+func routeCacheable(route *v1.SSHRoute) bool {
+	return route.Generation > 0 || route.ResourceVersion != ""
+}
+
+func routeCacheEntryMatches(entry cachedRouteEntry, route *v1.SSHRoute) bool {
+	if entry.routeUID != route.UID {
+		return false
+	}
+	if route.Generation > 0 {
+		return entry.routeGeneration == route.Generation
+	}
+	return entry.routeGeneration == 0 && entry.routeRV != "" && entry.routeRV == route.ResourceVersion
 }
 
 func isNamespaceWatched(gatewayNamespace, watchNamespace, ns string) bool {
@@ -416,11 +933,18 @@ func (d *depLookupCache) checkDepsUnchanged(
 	c client.Reader,
 	gatewayNamespace, watchNamespace string,
 	deps []routeDep,
+	changedMask uint8,
 	grantCache map[string][]v1.SSHReferenceGrant,
 	policyCache map[string][]v1.SSHAccessPolicy,
 ) (bool, error) {
+	if changedMask == 0 || len(deps) == 0 {
+		return true, nil
+	}
 	for i := range deps {
 		dep := deps[i]
+		if changedMask&(1<<dep.kind) == 0 {
+			continue
+		}
 		var (
 			cur depState
 			err error
@@ -577,19 +1101,11 @@ func computeGrantNamespaceState(grants []v1.SSHReferenceGrant) depState {
 			// Empty ResourceVersion (e.g. unit-test fake objects) cannot be cached safely.
 			return depState{}
 		}
-		del := "0"
-		if !g.DeletionTimestamp.IsZero() {
-			del = "1"
-		}
-		entries = append(entries, g.Name+"\x00"+g.ResourceVersion+"\x00"+del)
+		entries = append(entries, formatNamespaceObjectVersion(
+			g.Name, g.UID, g.ResourceVersion, !g.DeletionTimestamp.IsZero(),
+		))
 	}
-	slices.Sort(entries)
-	h := sha256.New()
-	for _, e := range entries {
-		_, _ = h.Write([]byte(e))
-		_, _ = h.Write([]byte{'\n'})
-	}
-	return depState{rv: hex.EncodeToString(h.Sum(nil))}
+	return hashNamespaceObjectVersions(entries)
 }
 
 func (d *depLookupCache) accessPolicyNamespaceState(
@@ -630,22 +1146,46 @@ func computeAccessPolicyNamespaceState(policies []v1.SSHAccessPolicy) depState {
 	entries := make([]string, 0, len(policies))
 	for i := range policies {
 		p := &policies[i]
-		if p.ResourceVersion == "" {
+		var ver string
+		switch {
+		case p.Generation > 0:
+			// Key on Generation when available so status-only patches by
+			// SSHAccessPolicyReconciler never bust the gateway route cache.
+			ver = "g:" + strconv.FormatInt(p.Generation, 10)
+		case p.ResourceVersion != "":
+			ver = "r:" + p.ResourceVersion
+		default:
 			return depState{}
 		}
-		del := "0"
-		if !p.DeletionTimestamp.IsZero() {
-			del = "1"
-		}
-		entries = append(entries, p.Name+"\x00"+p.ResourceVersion+"\x00"+del)
+		entries = append(entries, formatNamespaceObjectVersion(
+			p.Name, p.UID, ver, !p.DeletionTimestamp.IsZero(),
+		))
 	}
+	return hashNamespaceObjectVersions(entries)
+}
+
+func formatNamespaceObjectVersion(name string, uid types.UID, ver string, deleting bool) string {
+	del := "0"
+	if deleting {
+		del = "1"
+	}
+	return name + "\x00" + string(uid) + "\x00" + ver + "\x00" + del
+}
+
+func hashNamespaceObjectVersions(entries []string) depState {
 	slices.Sort(entries)
 	h := sha256.New()
+	var nl [1]byte
+	nl[0] = '\n'
 	for _, e := range entries {
-		_, _ = h.Write([]byte(e))
-		_, _ = h.Write([]byte{'\n'})
+		if len(e) > 0 {
+			_, _ = h.Write(unsafe.Slice(unsafe.StringData(e), len(e)))
+		}
+		_, _ = h.Write(nl[:])
 	}
-	return depState{rv: hex.EncodeToString(h.Sum(nil))}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return depState{rv: hex.EncodeToString(sum[:])}
 }
 
 // routeDepRecorder collects unique dependencies touched while resolving one route.

@@ -33,7 +33,7 @@ Deployment sshgw-<gateway>  (sshgw-proxy: 原生 Go SSH 代理引擎, 纯公钥�
 | `SSHReferenceGrant` | 命名空间级 | `srg` | 置于目标后端 `Service` 所在命名空间，显式授权指定来源命名空间的 `SSHRoute` 跨命名空间引用特定或全部 `Service`，并可选限定允许的后端 `usernames` 与 `ports`。 |
 | `SSHAccessPolicy` | 命名空间级 | `sap` | 置于目标后端 `Service` 所在命名空间，对访问本命名空间全部或指定 `Service` 的连接（含跨命名空间路由）强制叠加来源 IP 白/黑名单，支持单条 CIDR `expiresAt` 自动回收与 `AllowList` 空表/异常 fail-closed。 |
 
-所有被服务的 `SSHGateway` 与共享后端身份密钥 `sshgw-identity` 均位于 `--gateway-namespace`（Chart 中为 `gateway.namespace`，留空则跟随 Release 命名空间；不可为空）。控制器针对每个网关按 `parentRefs` 增量规划路由表，网关与路由分别支持独立并发调谐（`--gateway-max-concurrent-reconciles` 默认 `4`，`--max-concurrent-reconciles` 默认 `8`）；在单命名空间隔离模式（`--watch-namespace` / Chart `rbac.namespaced=true`）下跳过集群级 `SSHGatewayClass` 与 `Namespace` Watch。
+所有被服务的 `SSHGateway` 与共享后端身份密钥 `sshgw-identity` 均位于 `--gateway-namespace`（Chart 中为 `gateway.namespace`，留空则跟随 Release 命名空间；不可为空）。控制器针对每个网关按 `parentRefs` 增量规划路由表，网关与路由分别支持独立并发调谐（`--gateway-max-concurrent-reconciles` 默认 `4`，`--max-concurrent-reconciles` 默认 `8`）；在单命名空间隔离模式（`--watch-namespace` / Chart `rbac.namespaced=true`）下，所有缓存限定在 `--watch-namespace` 与 `--gateway-namespace`，跳过集群级 `SSHGatewayClass` 与 `Namespace` Watch，仅接管**未设置 `spec.gatewayClassName`** 的网关，且不支持 `allowedRoutes.namespaces.from: Selector`。
 
 ## 控制器产出
 
@@ -54,19 +54,19 @@ Deployment sshgw-<gateway>  (sshgw-proxy: 原生 Go SSH 代理引擎, 纯公钥�
 网关 Pod 强制保持以下加固策略且不可关闭（控制器同时校验 `SecurityContext`、`Args`、`Command`、`Env`/`EnvFrom`、`Volumes`/`VolumeMounts` 与 `ReadinessProbe`/`LivenessProbe`，带外篡改会自动自愈）：
 
 - UID `65532` / GID `65532` / FSGroup `65532` 非 root 运行、`seccompProfile: RuntimeDefault`、只读根文件系统（仅 `/tmp` 使用 `16Mi` 内存 `emptyDir`）、丢弃全部 Linux capability、禁止提权、`automountServiceAccountToken: false`、`enableServiceLinks: false`、零环境变量注入（无需 `HOST_IP` Downward API）。
-- `bannerText` 中的 `$` 自动转义为 `$$`，防止 kubelet 展开环境变量；并发保护默认限制 `MaxConnections=4096` 与 `MaxUnauthConnections=512`，防范慢速握手与连接耗尽攻击。
-- **自研纯公钥原生 Go SSH 引擎（`internal/proxy`）**：基于官方 `golang.org/x/crypto/ssh` 直接实现，彻底去除外部 `sshpiper` 镜像、Lua VM 与插件进程间开销，严格执行以下安全边界：
-  - **连接准入层（TCP / PROXY protocol）**：启用 `proxyProtocol` 时严格 fail-closed 解析 HAProxy PROXY protocol v1/v2（仅接受来自 `allowedAddresses` 的头，超时或畸形头立即断连）；随后在 SSH 握手前强制执行网关级 `gw_deny`/`gw_allow` IPv4/IPv6/IPv4-mapped IPv6 CIDR 规则、IPv6 `/64` 聚合的有界内存单 IP 建连限流（`RateLimiter`，超上限优先保留已限流桶防驱逐绕过）及 `FailToBan` 封禁检查（仅自动豁免 `127.0.0.1/32`、`::1/128` 与显式 `ignoreIPs`）。
-  - **纯公钥认证层**：`ssh.ServerConfig` **仅注册 `PublicKeyCallback`**（不注册 `PasswordCallback`、`KeyboardInteractiveCallback`、`NoClientAuth`），并显式拒绝 `*ssh.Certificate`；按 **网关级 CIDR ∧ 目标后端命名空间 `SSHAccessPolicy`（支持 `NONE` fail-closed 哨兵） ∧ 路由级 CIDR** 执行严格交集校验（拒绝优先于允许），在无锁 `atomic.Pointer` 内存快照中完成 **O(1)** 用户名查找与原始 SSH wire 公钥二进制精确比对。
-  - **后端握手与严格通道白名单**：向后端 `sshd` 拨号时按目标路由固定公钥自动锁定 `HostKeyAlgorithms`（如 `ssh-ed25519` 或 `rsa-sha2-512,rsa-sha2-256,ssh-rsa`），彻底消除多主机密钥后端的算法协商错配；会话阶段实行 **严格 `session`-only 通道白名单**（拒绝 `direct-tcpip`、`forwarded-tcpip`、`x11`、`auth-agent@openssh.com`、`tcpip-forward`、`cancel-tcpip-forward` 等一切端口/Agent/X11 转发通道与全局请求），主动丢弃上游 OpenSSH `hostkeys-00@openssh.com` 全局请求防止后端主机密钥暴露给客户端；完整转发 `pty-req`/`shell`/`exec`/`subsystem`/`env`/`window-change`/`signal`/`break`/`exit-status`/`exit-signal`、`stderr` 与 `CloseWrite()` 半关闭语义，并对快退出命令严格串行化回复时序避免 `exit-status` 竞态丢失。
-  - **真正优雅退出与专用探针**：独立 HTTP 服务监听 `--probe-addr`（`/healthz` 与 `/readyz`），不再借用 SSH TCP 端口探活；收到 `SIGTERM`/`SIGINT` 后立即关闭监听器并将 `/readyz` 返回 `503`，存量 SSH 会话继续运行直至自然结束或达到 `--shutdown-drain-timeout`（`terminationGracePeriodSeconds - 10s`）。
+- `bannerText` 中的 `$` 自动转义为 `$$`，防止 kubelet 展开环境变量；并发保护默认限制 `MaxConnections=4096`、`MaxUnauthConnections=512`（含单 IP 未认证并发上限）、`MaxSessionsPerConn=16` 与 `MaxAuthTries=6`，防范慢速握手、单 IP 槽位占满与连接耗尽攻击。
+- **自研纯公钥原生 Go SSH 引擎（`internal/proxy`）**：基于官方 `golang.org/x/crypto/ssh` 直接实现，彻底去除外部代理镜像、Lua VM 与插件进程间开销，严格执行以下安全边界：
+  - **连接准入层（TCP / PROXY protocol）**：启用 `proxyProtocol` 时严格 fail-closed 解析 HAProxy PROXY protocol v1/v2（仅接受来自 `allowedAddresses` 的头，强制拒绝 v1 `UNKNOWN`、v2 `LOCAL`/`AF_UNSPEC` 与非 `STREAM` 传输类型，超时或畸形头立即断连；负载均衡器健康检查请使用独立 HTTP `/healthz`）；随后在 SSH 握手前强制执行编译为无指针有序不交区间集（`CIDRSet`，≤4 条内联快路径、大表 O(log N) 二分）的网关级 `gw_deny`/`gw_allow` IPv4/IPv6/IPv4-mapped IPv6 CIDR 规则，以及采用 64 分片无 GC 指针结构与 O(K) 有界驱逐的单 IP（IPv6 `/64` 聚合）建连限流（`RateLimiter`）与防爆破（`FailToBan`，仅自动豁免 `127.0.0.1/32`、`::1/128` 与显式 `ignoreIPs`，认证成功自动清零连续失败计数且不将网关侧 `config_not_ready`/优雅退出计为客户端失败）。
+  - **纯公钥认证层**：`ssh.ServerConfig` **仅注册 `PublicKeyCallback`**（不注册 `PasswordCallback`、`KeyboardInteractiveCallback`、`NoClientAuth`），并显式拒绝 `*ssh.Certificate`；按 **网关级 CIDR ∧ 目标后端命名空间 `SSHAccessPolicy`（支持 `NONE` fail-closed 哨兵） ∧ 路由级 CIDR** 执行严格交集校验（拒绝优先于允许），在无锁 `atomic.Pointer` 内存快照中完成 **O(1)** 用户名查找与紧凑无指针 SHA-256 `KeySet` 精确比对，并在认证完成后再次针对最新快照复核 `(user, keyHash, 三层 CIDR)` 以杜绝探测缓存混淆及握手期间吊销生效延迟。
+  - **后端握手与严格通道白名单**：向后端 `sshd` 拨号时按目标路由固定公钥自动锁定 `HostKeyAlgorithms`（如 `ssh-ed25519` 或 `rsa-sha2-512,rsa-sha2-256,ssh-rsa`），彻底消除多主机密钥后端的算法协商错配；会话阶段实行 **严格 `session`-only 通道白名单**（拒绝非空 `ExtraData` 及 `direct-tcpip`、`forwarded-tcpip`、`x11`、`auth-agent@openssh.com`、`tcpip-forward`、`cancel-tcpip-forward` 等一切端口/Agent/X11 转发通道与全局请求，并在本地直接执行 `no-more-sessions@openssh.com`），主动丢弃上游 OpenSSH `hostkeys-00@openssh.com` 与 `hostkeys-prove-00@openssh.com` 全局请求防止后端主机密钥泄漏给客户端；完整转发 `pty-req`/`shell`/`exec`/`subsystem`/`env`/`window-change`/`signal`/`break`/`xon-xoff`/`exit-status`/`exit-signal`/`eow@openssh.com`、`stderr` 与 `CloseWrite()` 半关闭语义，并对快退出命令严格串行化回复时序避免 `exit-status` 竞态丢失；开启会话录屏审计时同时采集 `stdout` 与 `stderr`，文件打开或写入失败（如磁盘满 `ENOSPC`）时严格 **fail-closed** 拒绝/中止会话。
+  - **真正优雅退出与专用探针**：独立 HTTP 服务监听 `--probe-addr`（`/healthz` 与 `/readyz`），不再借用 SSH TCP 端口探活；收到 `SIGTERM`/`SIGINT` 后立即关闭监听器并将 `/readyz` 返回 `503`，存量 SSH 会话继续运行直至自然结束或达到 `--shutdown-drain-timeout`（`terminationGracePeriodSeconds > 15` 时为 `gracePeriod - 10s`，`2..15` 时为 `gracePeriod - 1s`，`<= 1` 时为 `1s`）。
 
 ### 紧凑哈希分片与无锁零重启热更新
 
-- **紧凑分片编码（`routes-00..31.dat`）**：第 1 行为正文 64 位小写 SHA-256 修订哈希；分片 0 第 2 行为网关元数据 `G\t<shardCount>\t<gwAllowCSV>\t<gwDenyCSV>`，分片 `1..N-1` 第 2 行为分片校验头 `S\t<shardCount>\t<shardIndex>`；启用 `rateLimit` 时分片 0 紧随可选限流行 `L\t<maxConn>\t<windowSec>\t<maxTrackedIPs>\t<ignoreCSV>`；其后为分片内去重的 Base64 wire 公钥集表 `K\t<id>\t<b64WireKey1>,...`（较旧版 Hex 编码体积再降 ~33%）、规范主机公钥表 `H\t<id>\t<hostKeyLine>`、去重访问策略表 `P\t<id>\t<allowCSV|NONE>\t<denyCSV>` 与路由记录 `R\t<users>\t<host:port>\t<backendUser>\t<keysetID>\t<hostKeyID>\t<allowCIDRs>\t<denyCIDRs>[\t<policyIDsCSV>]`。
+- **紧凑分片编码（`routes-00..31.dat`）**：第 1 行为正文 64 位小写 SHA-256 修订哈希；分片 0 第 2 行为网关元数据 `G\t<shardCount>\t<gwAllowCSV>\t<gwDenyCSV>`，分片 `1..N-1` 第 2 行为分片校验头 `S\t<shardCount>\t<shardIndex>`；启用 `rateLimit` 时分片 0 紧随可选限流行 `L\t<maxConn>\t<windowSec>\t<maxTrackedIPs>\t<ignoreCSV>`；其后为分片内去重的 Base64 wire 公钥集表 `K\t<id>\t<b64WireKey1>,...`、规范主机公钥表 `H\t<id>\t<hostKeyLine>`、去重访问策略表 `P\t<id>\t<allowCSV|NONE>\t<denyCSV>`（以及可选后端/CIDR 去重表）与路由记录 `R\t<users>\t<host:port>\t<backendUser>\t<keysetID>\t<hostKeyID>\t<allowCIDRs>\t<denyCIDRs>[\t<policyIDsCSV>]`。
 - **确定性 2 的幂次哈希分片**：路由按每条规则的首个用户名计算 FNV-1a 哈希，分配到 `1, 2, 4, 8, 16, 32` 个桶之一（单分片上限 `768 KiB`，最多 32 分片）。编辑单条路由仅改写其所属的 1 个分片 `ConfigMap`，避免全量分片漂移与 32x etcd 写放大；数据面也仅增量重解析发生变化的单个分片。
-- **无锁热重载与 90s 多分片同步宽限窗**：Deployment 将分片 0（必选，映射 `routes-00.dat`）与分片 `1..31`（`optional: true`，映射 `routes-01.dat..routes-31.dat`）预先声明在 Projected Volume 中，挂载至 `/etc/sshgw/config`；分片数在 `1..32` 间增减时 **Deployment 模板完全不变，不会触发 Pod 重启**。代理进程每 2 秒检查各分片首行 SHA-256 修订哈希、`/etc/sshgw/hostkeys` 与 `/etc/sshgw/identity/ssh-privatekey`，通过 `atomic.Pointer` 无锁原子切换完整路由快照；当 kubelet 异步同步多个分片 ConfigMap 导致瞬时分片数不一致（sync skew）时，数据面保留最后一份完好快照（LKG）最长 90 秒等待同步对齐，超时仍不完整则 fail-closed 并标记 `/readyz` 为未就绪。
-- **单租户防 DoS 隔离**：单条规则设有 `64 KiB` 序列化上限（`MaxPipeBytes`），超限路由在规划阶段被单独拒绝为 `ConfigTooLarge`，不会拖垮共享网关；若整个网关仍超出 32 分片上限，网关保持 `Accepted=True` 以及当前在服的 `Ready`/`Addresses`/指纹，仅将 `Programmed` 置为 `False`（`ConfigTooLarge`）。
+- **无锁热重载与 90s 多分片同步宽限窗**：Deployment 将分片 0（必选，映射 `routes-00.dat`）与分片 `1..31`（`optional: true`，映射 `routes-01.dat..routes-31.dat`）预先声明在 Projected Volume 中，挂载至 `/etc/sshgw/config`；分片数在 `1..32` 间增减时 **Deployment 模板完全不变，不会触发 Pod 重启**。代理进程**每 1 秒**仅读取各分片前 65 字节 SHA-256 修订哈希（空转零全量读盘，仅在哈希变化时增量重解析受影响的单个分片并以 O(N/S) 无锁切换快照），并**每 2 秒**检查 `/etc/sshgw/hostkeys`（自动跳过 `.pub` 等非私钥文件）与 `/etc/sshgw/identity/ssh-privatekey`，通过 `atomic.Pointer` 无锁原子切换完整路由与密钥快照；当 kubelet 异步同步多个分片 ConfigMap 导致瞬时分片数不一致（sync skew）时，数据面保留最后一份完好快照（LKG）最长 90 秒等待同步对齐，超时仍不完整则 fail-closed 并标记 `/readyz` 为未就绪。
+- **单租户防 DoS 隔离**：单条规则设有 `64 KiB` 序列化上限（`MaxRuleBytes`），超限路由在规划阶段被单独拒绝为 `ConfigTooLarge`，不会拖垮共享网关；若整个网关仍超出 32 分片上限，网关保持 `Accepted=True` 以及当前在服的 `Ready`/`Addresses`/指纹，仅将 `Programmed` 置为 `False`（`ConfigTooLarge`）。
 
 ### 网关身份密钥 `sshgw-identity` 与信任边界
 
@@ -100,12 +100,12 @@ Deployment sshgw-<gateway>  (sshgw-proxy: 原生 Go SSH 代理引擎, 纯公钥�
 | `authorizedKeysFrom` 引用的同命名空间 `ConfigMap`/`Secret` 或指定 key 缺失 | `ResolvedRefs=False`，`AuthorizedKeysSourceNotFound`（`secretRef` 统一报错以防 Secret 存在性探测） |
 | 公钥内容非法（含 options、证书、DSA、RSA 不在 2048–8192 位、解析为空或单规则去重后超过 256 把） | `Accepted=False`，`InvalidAuthorizedKeys` |
 | `allowedCIDRs`/`deniedCIDRs` 非法 | `Accepted=False`，`InvalidCIDR` |
-| 单条规则序列化超过 `64 KiB`（`MaxPipeBytes`） | `Accepted=False`，`ConfigTooLarge` |
+| 单条规则序列化超过 `64 KiB`（`MaxRuleBytes`） | `Accepted=False`，`ConfigTooLarge` |
 | 后端地址或用户名语法非法 | `Accepted=False`，`Invalid` |
 | 用户名已被同网关内更早创建的路由占用，或同一路由跨规则重复声明 | `Accepted=False`，`UsernameConflict` |
 
 说明：
-- **防用户名抢占**：较早创建但处于 `disabled` 或瞬时引用未解析（`BackendNotFound`/`HostKeyNotFound`/`AuthorizedKeysSourceNotFound`）的路由仍会**保留其合法用户名占用权**（不下发 pipe），防止较晚创建的恶意或冲突路由在后端瞬断或停用维护期间劫持用户名。未经 `SSHReferenceGrant` 授权的跨命名空间路由（`RefNotPermitted`）不保留用户名，避免未授权抢占；正常路由在删除、修改用户名或达到 `expiresAt` 过期时间后释放用户名。
+- **防用户名抢占**：较早创建但处于 `disabled` 或瞬时引用未解析（`BackendNotFound`/`HostKeyNotFound`/`AuthorizedKeysSourceNotFound`）的路由，在本地字段合法且跨命名空间引用已获 `SSHReferenceGrant` 授权的前提下，仍会**保留其合法用户名占用权**（不下发路由条目），防止较晚创建的恶意或冲突路由在后端瞬断或停用维护期间劫持用户名。本地校验失败或未经 `SSHReferenceGrant` 授权的路由（`RefNotPermitted`）不保留用户名，避免恶意停用/无效路由抢占；正常路由在删除、修改用户名或达到 `expiresAt` 过期时间后释放用户名。
 - 配置 `spec.expiresAt` 且未过期时，父状态会写入 `Expired=False`（`NotExpired`）；控制器自动按最近未来过期时间设置 `RequeueAfter`（带 `int64` 溢出保护），到期后自动撤下路由并释放用户名。
 - 网关监听器的 `status.listeners[].attachedRoutes` 仅统计**已接受并生效**的路由数量。
 
@@ -113,9 +113,9 @@ Deployment sshgw-<gateway>  (sshgw-proxy: 原生 Go SSH 代理引擎, 纯公钥�
 
 为在大规模集群（万级路由、海量无关 Secret/ConfigMap）中保持低内存与亚毫秒级调谐：
 
-- **作用域隔离**：`Deployment`、`PodDisruptionBudget`、`NetworkPolicy` 仅缓存 `--gateway-namespace`；启用 `--watch-namespace`（单命名空间模式）时所有资源均限定在该命名空间，并关闭集群级 `SSHGatewayClass`/`Namespace` 缓存。
-- **ConfigMap Hash-in-Transform**：受管的网关分片 `ConfigMap`（`sshgw-*` 且带 `app.kubernetes.io/managed-by: sshgw` 标签；不干扰用户 `authorizedKeysFrom` ConfigMap）在 Informer `Transform` 阶段将数据值替换为 71 字节 `sha256:<hex>` 摘要，将控制面内存中的路由表占用从 24 MiB/网关压缩至 ~6 KiB/网关；写入分片时绕过 SSA 反射直接 upsert，并拒绝覆写非本网关归属的外部 `ConfigMap`。
-- **增量状态缓存（`GatewayStateCache`）与分片级缓存**：按路由及依赖 ResourceVersion/摘要（含目标后端命名空间的 `SSHAccessPolicy` 集合与最近 `expiresAt` 到期时间）缓存已解析的 `sshgateway.Route` 与分片序列化字节（`routes-00..31.dat`），单条路由变更仅重新序列化受影响的 1 个分片（O(N/S)）；临时 CIDR 到期时即使 `ResourceVersion` 未变也会自动失效缓存并触发重规划。
-- **64 分片 SHA-256 密钥缓存**：`pkg/sshgateway` 使用 64 分片有界缓存（上限 `65,536` 项，按 `[32]byte` 哈希键索引），避免保存 16 KiB 原始公钥字符串注释导致 OOM，满槽重建小 map 以释放 Go map 桶内存。
-- **对象裁剪与 `UnsafeDisableDeepCopy`**：集群范围仅缓存 `type=Opaque` 的 `Secret`，完整保留网关命名空间 Secret 的 Finalizers/数据键；外部 `authorizedKeysFrom` 源标注 `sshgw.scclabs.dev/authorized-keys: "true"` 时保留完整键值（≤256 KiB；超限或 PEM 私钥以哨兵标记保留从而准确报 `InvalidAuthorizedKeys` 而非被误判缺失），未标注对象则按 `BEGIN ... PRIVATE KEY` 与空格/制表符公钥前缀筛选。只读缓存类型（含 `Secret`、`SSHGateway`、`SSHRoute`、`SSHAccessPolicy`）启用 `UnsafeDisableDeepCopy`，并以单一合并 `Secret` Watch 降低事件分发开销。
+- **作用域隔离**：`Deployment`、`PodDisruptionBudget`、`NetworkPolicy` 仅缓存 `--gateway-namespace`；启用 `--watch-namespace`（单命名空间模式）时所有资源限定在 `--watch-namespace` 与 `--gateway-namespace`，并关闭集群级 `SSHGatewayClass`/`Namespace` 缓存（仅接管未指定 `spec.gatewayClassName` 的网关且不支持 `from: Selector`）。
+- **ConfigMap Hash-in-Transform**：受管的网关分片 `ConfigMap`（`sshgw-*` 且带 `app.kubernetes.io/managed-by: sshgw` 与 `sshgw.scclabs.dev/ssh-gateway` 标签；不干扰用户 `authorizedKeysFrom` ConfigMap）在 Informer `Transform` 阶段将数据值替换为 71 字节 `sha256:<hex>` 摘要，将控制面内存中的路由表占用从 24 MiB/网关压缩至 ~6 KiB/网关；写入分片时绕过 SSA 反射直接 upsert，并拒绝覆写非本网关归属的外部 `ConfigMap`。
+- **增量状态缓存（`GatewayStateCache`）与零驻留分片缓存**：按 `(UID, Generation)`（不受状态子资源回写影响）与 Watch 驱动的依赖纪元（含目标后端命名空间的 `SSHAccessPolicy` 集合与最近 `expiresAt` 到期时间）缓存已解析的 `sshgateway.Route`；分片缓存仅保留输入哈希、配置哈希、数据摘要与字节大小（零 24 MiB 原始分片字节驻留，仅 ~3 KiB/网关），单条路由变更仅重新序列化受影响的 1 个分片（O(N/S)）并直接按预计算摘要比对跳过未变分片写入；临时 CIDR 到期时自动失效缓存并触发重规划。
+- **64 分片 SHA-256 密钥缓存**：`pkg/sshgateway` 使用 64 分片有界缓存（按规范 `<type> <b64>` 摘要索引，避免重复注释占用与 16 KiB 原始公钥字符串留存），满槽重建小 map 以释放 Go map 桶内存。
+- **对象裁剪与 `UnsafeDisableDeepCopy`**：集群范围仅缓存 `type=Opaque` 的 `Secret`，完整保留网关命名空间 Secret 的 Finalizers/数据键；跨命名空间后端 `*-hostkey` Secret 受 `64 KiB` 上限约束并在 `Transform` 阶段即提取为 ~70B 公钥行（控制面堆中不驻留任何后端私钥 PEM）；外部 `authorizedKeysFrom` 源标注 `sshgw.scclabs.dev/authorized-keys: "true"` 时保留完整键值（≤256 KiB；超限或 PEM 私钥以哨兵标记保留从而准确报 `InvalidAuthorizedKeys` 而非被误判缺失），未标注对象则按 `BEGIN ... PRIVATE KEY` 与空格/制表符公钥前缀筛选。只读缓存类型（含 `Secret`、`SSHGateway`、`SSHRoute`、`SSHAccessPolicy`）启用 `UnsafeDisableDeepCopy`，并以单一合并 `Secret` Watch 降低事件分发开销。
 - **O(1) 冲突解析与精准索引**：在 `SSHRoute` 上维护 `backend`、`parent`、`username`、`backendNamespace`、`allBackendNamespaces`、`authKeysConfigMap`、`authKeysSecret` 七项 FieldIndex；`SSHRouteReconciler` 仅按 `username` 索引查询竞争路由完成 O(1) 冲突裁决，并在任意依赖变更时通过全量 BFS 同步入队多跳冲突兄弟路由以消除状态陈旧；`SSHAccessPolicy` 变更通过 `allBackendNamespaces` 索引 O(1) 精准唤醒受影响网关。

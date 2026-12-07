@@ -241,7 +241,7 @@ func buildIndexedBenchReader(b *testing.B) (*indexedBenchReader, *v1.SSHGateway,
 				Rules: []v1.SSHRouteRule{{
 					Matches:        []v1.SSHRouteMatch{{Username: fmt.Sprintf("user_%d", i)}},
 					AuthorizedKeys: []string{pub},
-					AllowedCIDRs:   []string{"10.0.0.0/8"},
+					AllowedCIDRs:   []string{testCIDR10},
 					BackendRefs:    []v1.SSHBackendRef{{Name: svcName, Port: 22, Username: testBackendUser}},
 				}},
 			},
@@ -381,9 +381,39 @@ func BenchmarkPlanSSHGatewayIncremental_10000Routes(b *testing.B) {
 	}
 }
 
-// BenchmarkMarshalShardsCached_10000Routes measures incremental Lua route shard
-// marshaling when 1 route out of 10,000 changes (re-marshaling only 1 of S shards).
+// BenchmarkPlanSSHGatewayIncremental_WithWatchEpochs_10000Routes measures
+// incremental re-planning when watch-driven dependency epochs are active
+// (matching production SetupWithManager) and 1 route out of 10,000 changes.
+func BenchmarkPlanSSHGatewayIncremental_WithWatchEpochs_10000Routes(b *testing.B) {
+	reader, gw, targetRoute, _ := buildIndexedBenchReader(b)
+	stateCache := NewGatewayStateCache()
+	stateCache.EnableWatchEpochs()
+	benchCtx := b.Context()
+	now := time.Now()
+
+	if res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache); err != nil ||
+		res.plan.AcceptedRoutes != 10000 {
+		b.Fatalf("warmup failed: accepted=%d err=%v", res.plan.AcceptedRoutes, err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	rev := 2
+	for b.Loop() {
+		targetRoute.ResourceVersion = fmt.Sprintf("%d", rev)
+		rev++
+		res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache)
+		if err != nil || res.plan.AcceptedRoutes != 10000 {
+			b.Fatalf("incremental plan failed: accepted=%d err=%v", res.plan.AcceptedRoutes, err)
+		}
+	}
+}
+
+// BenchmarkMarshalShardsCached_10000Routes measures zero-retention incremental
+// compact TSV shard planning when 1 route out of 10,000 changes across multiple
+// shards (re-marshaling only the single affected shard).
 func BenchmarkMarshalShardsCached_10000Routes(b *testing.B) {
+	const benchShardLimit = 64 * 1024
 	reader, gw, _, _ := buildIndexedBenchReader(b)
 	stateCache := NewGatewayStateCache()
 	benchCtx := b.Context()
@@ -393,7 +423,7 @@ func BenchmarkMarshalShardsCached_10000Routes(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	shards, err := stateCache.MarshalShardsCached(gw.Name, res.plan, sshgateway.DefaultMaxShardBytes)
+	shards, err := stateCache.PlanShardsCached(gw.Name, res.plan, benchShardLimit)
 	if err != nil || len(shards) < 2 {
 		b.Fatalf("warmup shards=%d err=%v", len(shards), err)
 	}
@@ -408,9 +438,11 @@ func BenchmarkMarshalShardsCached_10000Routes(b *testing.B) {
 		} else {
 			res.plan.Routes[0].Backend = "sshd-0-b.ns-0.svc:22"
 		}
-		if _, err := stateCache.MarshalShardsCached(gw.Name, res.plan, sshgateway.DefaultMaxShardBytes); err != nil {
-			b.Fatal(err)
+		planned, err := stateCache.PlanShardsCached(gw.Name, res.plan, benchShardLimit)
+		if err != nil || len(planned) < 2 {
+			b.Fatalf("planned shards=%d err=%v", len(planned), err)
 		}
+		benchSink = planned
 	}
 }
 
@@ -461,9 +493,9 @@ func BenchmarkResolveRouteConflict_10000Routes(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		prob, _, err := resolveRouteForGateway(benchCtx, reader, gw.Namespace, contender, gw, now, nil)
-		if err != nil || prob.Reason != sshgateway.ReasonUsernameConflict {
-			b.Fatalf("prob=%+v err=%v, want UsernameConflict", prob, err)
+		acceptProb, _, _, err := resolveRouteForGatewayDetailed(benchCtx, reader, gw.Namespace, "", contender, gw, now)
+		if err != nil || acceptProb.Reason != sshgateway.ReasonUsernameConflict {
+			b.Fatalf("prob=%+v err=%v, want UsernameConflict", acceptProb, err)
 		}
 	}
 }
@@ -565,9 +597,12 @@ func BenchmarkCacheTransform_ConfigMapHash(b *testing.B) {
 		shardKey := sshgateway.RouteShardFileName(0)
 		cm := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:        naming.SSHGatewayName(sshGatewayName),
-				Namespace:   configNamespace,
-				Labels:      map[string]string{naming.LabelManagedBy: naming.ManagedBy},
+				Name:      naming.SSHGatewayName(sshGatewayName),
+				Namespace: configNamespace,
+				Labels: map[string]string{
+					naming.LabelManagedBy:  naming.ManagedBy,
+					naming.LabelSSHGateway: sshGatewayName,
+				},
 				Annotations: map[string]string{naming.AnnotationConfigHash: "abc"},
 			},
 			Data: map[string]string{shardKey: payload},

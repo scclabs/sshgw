@@ -33,9 +33,11 @@ const (
 	// MaxPrivateKeyPEMBytes bounds PEM host keys read from cluster Secrets.
 	MaxPrivateKeyPEMBytes = 65536
 
-	keyCacheShards     = 64
-	keyCacheShardLimit = 1024 // 64 * 1024 = 65,536 total cached entries
-	keyCacheInitCap    = 64
+	keyCacheShards               = 64
+	authorizedKeyCacheShardLimit = 1024 // 64 * 1024 = 65,536 total cached entries
+	privateKeyCacheShardLimit    = 64   // 64 * 64 = 4,096 total cached entries
+	wireKeyCacheShardLimit       = 1024 // 64 * 1024 = 65,536 total validated digests
+	keyCacheInitCap              = 64
 )
 
 type cachedKeyMeta interface {
@@ -88,9 +90,10 @@ func wrapPublicKey(pub ssh.PublicKey) (ssh.PublicKey, string) {
 }
 
 type cachedPublicKey struct {
-	pub           ssh.PublicKey
-	canonicalLine string
-	wireKeyB64    string // standard base64 of pub.Marshal(), sliced from canonicalLine
+	pub            ssh.PublicKey
+	canonicalLine  string
+	wireKeyB64     string   // standard base64 of pub.Marshal(), sliced from canonicalLine
+	singleWireKeys []string // pre-allocated immutable 1-element slice sharing wireKeyB64
 }
 
 type keyCacheShard struct {
@@ -99,7 +102,8 @@ type keyCacheShard struct {
 }
 
 type shardedKeyCache struct {
-	shards [keyCacheShards]keyCacheShard
+	shardLimit int
+	shards     [keyCacheShards]keyCacheShard
 }
 
 func (c *shardedKeyCache) get(digest [32]byte) (cachedPublicKey, bool) {
@@ -111,9 +115,13 @@ func (c *shardedKeyCache) get(digest [32]byte) (cachedPublicKey, bool) {
 }
 
 func (c *shardedKeyCache) set(digest [32]byte, v cachedPublicKey) {
+	limit := c.shardLimit
+	if limit <= 0 {
+		limit = authorizedKeyCacheShardLimit
+	}
 	s := &c.shards[digest[0]&(keyCacheShards-1)]
 	s.mu.Lock()
-	if s.items == nil || len(s.items) >= keyCacheShardLimit {
+	if s.items == nil || len(s.items) >= limit {
 		// Replace the map so Go GC reclaims bucket backing storage.
 		s.items = make(map[[32]byte]cachedPublicKey, keyCacheInitCap)
 	}
@@ -121,13 +129,49 @@ func (c *shardedKeyCache) set(digest [32]byte, v cachedPublicKey) {
 	s.mu.Unlock()
 }
 
+type digestSetShard struct {
+	mu    sync.RWMutex
+	items map[[32]byte]struct{}
+}
+
+type shardedDigestSet struct {
+	shardLimit int
+	shards     [keyCacheShards]digestSetShard
+}
+
+func (c *shardedDigestSet) has(digest [32]byte) bool {
+	s := &c.shards[digest[0]&(keyCacheShards-1)]
+	s.mu.RLock()
+	_, ok := s.items[digest]
+	s.mu.RUnlock()
+	return ok
+}
+
+func (c *shardedDigestSet) add(digest [32]byte) {
+	limit := c.shardLimit
+	if limit <= 0 {
+		limit = wireKeyCacheShardLimit
+	}
+	s := &c.shards[digest[0]&(keyCacheShards-1)]
+	s.mu.Lock()
+	if s.items == nil || len(s.items) >= limit {
+		s.items = make(map[[32]byte]struct{}, keyCacheInitCap)
+	}
+	s.items[digest] = struct{}{}
+	s.mu.Unlock()
+}
+
 var (
-	// authorizedKeyCache stores validated public-key lines keyed by SHA-256
-	// digest (never retaining raw 16 KiB comment lines).
-	authorizedKeyCache shardedKeyCache
+	// authorizedKeyCache stores validated public keys keyed by canonical
+	// "<type> <b64>" SHA-256 digest (sharing one entry across comment variants).
+	authorizedKeyCache = shardedKeyCache{shardLimit: authorizedKeyCacheShardLimit}
 	// privateKeyCache stores public keys extracted from PEM private keys in a
-	// separate namespace so private PEMs can never satisfy public-key lookups.
-	privateKeyCache shardedKeyCache
+	// separate bounded namespace (4,096 entries) so private PEMs never satisfy
+	// public-key lookups.
+	privateKeyCache = shardedKeyCache{shardLimit: privateKeyCacheShardLimit}
+	// wireKeyValidCache stores SHA-256 digests of cryptographically validated
+	// raw SSH wire public keys for fast data-plane shard compilation.
+	wireKeyValidCache = shardedDigestSet{shardLimit: wireKeyCacheShardLimit}
 )
 
 // AuthorizedKeySet is an immutable, pre-validated set of canonical OpenSSH
@@ -168,6 +212,25 @@ func GenerateEd25519() (privatePEM []byte, authorizedKey string, err error) {
 	return pem.EncodeToMemory(block), marshalAuthorizedKeyLine(sshPub), nil
 }
 
+// ParsePrivateKey parses and validates an OpenSSH PEM private key in a single
+// pass, rejecting unsupported key types, certificates, DSA, and out-of-range RSA.
+func ParsePrivateKey(privatePEM []byte) (ssh.Signer, error) {
+	if len(privatePEM) == 0 {
+		return nil, errors.New("parse private key: empty PEM")
+	}
+	if len(privatePEM) > MaxPrivateKeyPEMBytes {
+		return nil, fmt.Errorf("parse private key: exceeds %d bytes", MaxPrivateKeyPEMBytes)
+	}
+	signer, err := ssh.ParsePrivateKey(privatePEM)
+	if err != nil {
+		return nil, fmt.Errorf("parse private key: %w", err)
+	}
+	if err := validatePublicKey(signer.PublicKey()); err != nil {
+		return nil, fmt.Errorf("parse private key: %w", err)
+	}
+	return signer, nil
+}
+
 // PublicKeyOf returns the public key of an OpenSSH PEM private key.
 func PublicKeyOf(privatePEM []byte) (ssh.PublicKey, error) {
 	if len(privatePEM) == 0 {
@@ -180,19 +243,17 @@ func PublicKeyOf(privatePEM []byte) (ssh.PublicKey, error) {
 	if cached, ok := privateKeyCache.get(digest); ok {
 		return cached.pub, nil
 	}
-	signer, err := ssh.ParsePrivateKey(privatePEM)
+	signer, err := ParsePrivateKey(privatePEM)
 	if err != nil {
-		return nil, fmt.Errorf("parse private key: %w", err)
+		return nil, err
 	}
-	pub := signer.PublicKey()
-	if err := validatePublicKey(pub); err != nil {
-		return nil, fmt.Errorf("parse private key: %w", err)
-	}
-	wrapped, canonical := wrapPublicKey(pub)
+	wrapped, canonical := wrapPublicKey(signer.PublicKey())
+	wireB64 := extractWireKeyB64(canonical)
 	privateKeyCache.set(digest, cachedPublicKey{
-		pub:           wrapped,
-		canonicalLine: canonical,
-		wireKeyB64:    extractWireKeyB64(canonical),
+		pub:            wrapped,
+		canonicalLine:  canonical,
+		wireKeyB64:     wireB64,
+		singleWireKeys: []string{wireB64},
 	})
 	return wrapped, nil
 }
@@ -222,7 +283,7 @@ func ParseHostKey(raw []byte) (ssh.PublicKey, error) {
 	if len(raw) > MaxPrivateKeyPEMBytes {
 		return nil, fmt.Errorf("parse host key: exceeds %d bytes", MaxPrivateKeyPEMBytes)
 	}
-	if bytes.Contains(raw, []byte("-----BEGIN ")) && bytes.Contains(raw, []byte("PRIVATE KEY-----")) {
+	if bytes.HasPrefix(bytes.TrimSpace(raw), []byte("-----BEGIN ")) {
 		return PublicKeyOf(raw)
 	}
 	return ParsePublicKey(string(raw))
@@ -310,6 +371,74 @@ func validatePublicKey(key ssh.PublicKey) error {
 	return nil
 }
 
+// validateWireKeyCached cryptographically validates raw SSH wire public-key
+// bytes (blocking certificates, DSA, unsupported types, and out-of-range RSA)
+// and caches verified SHA-256 digests in a bounded pointer-free cache.
+func validateWireKeyCached(raw []byte) ([32]byte, error) {
+	if len(raw) == 0 {
+		return [32]byte{}, errors.New("empty wire public key")
+	}
+	dig := sha256.Sum256(raw)
+	if wireKeyValidCache.has(dig) {
+		return dig, nil
+	}
+	pub, err := ssh.ParsePublicKey(raw)
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("parse wire public key: %w", err)
+	}
+	if err := validatePublicKey(pub); err != nil {
+		return [32]byte{}, err
+	}
+	wireKeyValidCache.add(dig)
+	return dig, nil
+}
+
+func extractCanonicalKeyFields(line string) (keyType, keyB64 string, ok bool) {
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	start := i
+	for i < len(line) && line[i] != ' ' && line[i] != '\t' {
+		i++
+	}
+	keyType = line[start:i]
+	if !isAllowedPublicKeyType(keyType) || i == len(line) {
+		return "", "", false
+	}
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	b64Start := i
+	for i < len(line) && line[i] != ' ' && line[i] != '\t' {
+		i++
+	}
+	keyB64 = line[b64Start:i]
+	if len(keyB64) == 0 {
+		return "", "", false
+	}
+	return keyType, keyB64, true
+}
+
+func hashCanonicalKey(keyType, keyB64 string) [32]byte {
+	n := len(keyType) + 1 + len(keyB64)
+	if n <= 2048 {
+		var buf [2048]byte
+		pos := copy(buf[:], keyType)
+		buf[pos] = ' '
+		pos++
+		pos += copy(buf[pos:], keyB64)
+		return sha256.Sum256(buf[:pos])
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte(keyType))
+	_, _ = h.Write([]byte{' '})
+	_, _ = h.Write([]byte(keyB64))
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
 func parseAndValidatePublicKey(line string) (ssh.PublicKey, error) {
 	if len(line) > MaxAuthorizedKeyLineBytes {
 		return nil, fmt.Errorf("key exceeds maximum length of %d bytes", MaxAuthorizedKeyLineBytes)
@@ -340,23 +469,36 @@ func normalizeAuthorizedKeyCached(line string) (cachedPublicKey, error) {
 	if len(line) > MaxAuthorizedKeyLineBytes {
 		return cachedPublicKey{}, fmt.Errorf("key exceeds maximum length of %d bytes", MaxAuthorizedKeyLineBytes)
 	}
-	digest := sha256.Sum256([]byte(line))
-	if cached, ok := authorizedKeyCache.get(digest); ok {
-		return cached, nil
+	if strings.ContainsAny(line, "\r\n") {
+		return cachedPublicKey{}, errors.New("a key must be a single line")
+	}
+	if hasDisallowedControlChars(line) {
+		return cachedPublicKey{}, errors.New("key contains invalid control characters")
+	}
+	keyType, keyB64, hasFields := extractCanonicalKeyFields(line)
+	var digest [32]byte
+	if hasFields {
+		digest = hashCanonicalKey(keyType, keyB64)
+		if cached, ok := authorizedKeyCache.get(digest); ok {
+			return cached, nil
+		}
 	}
 	key, err := parseAndValidatePublicKey(line)
 	if err != nil {
 		return cachedPublicKey{}, err
 	}
 	wrapped, canonical := wrapPublicKey(key)
+	wireB64 := extractWireKeyB64(canonical)
 	entry := cachedPublicKey{
-		pub:           wrapped,
-		canonicalLine: canonical,
-		wireKeyB64:    extractWireKeyB64(canonical),
+		pub:            wrapped,
+		canonicalLine:  canonical,
+		wireKeyB64:     wireB64,
+		singleWireKeys: []string{wireB64},
 	}
-	authorizedKeyCache.set(digest, entry)
-	if canonical != line {
-		authorizedKeyCache.set(sha256.Sum256([]byte(canonical)), entry)
+	if hasFields {
+		authorizedKeyCache.set(digest, entry)
+	} else {
+		authorizedKeyCache.set(hashCanonicalKey(key.Type(), wireB64), entry)
 	}
 	return entry, nil
 }
@@ -462,7 +604,13 @@ func canonicalizeCIDR(entry, trimmed string) (string, error) {
 		}
 		pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96)
 	}
-	return pfx.Masked().String(), nil
+	masked := pfx.Masked()
+	var buf [64]byte
+	canon := masked.AppendTo(buf[:0])
+	if string(canon) == trimmed {
+		return trimmed, nil
+	}
+	return string(canon), nil
 }
 
 func dedupeNormalizedList(raw []string, parse func(entry, trimmed string) (string, error)) ([]string, error) {

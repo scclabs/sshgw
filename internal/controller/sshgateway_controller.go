@@ -62,6 +62,7 @@ const (
 	defaultGatewayConcurrency = 4
 	maxGatewayNameLength      = 49
 	corruptSecretRequeueDelay = 30 * time.Second
+	defaultWatchCoalesceDelay = 50 * time.Millisecond
 )
 
 type invalidSecretKeyError struct {
@@ -91,8 +92,12 @@ type SSHGatewayReconciler struct {
 	GatewayImage string
 	// MaxConcurrentReconciles bounds parallel SSHGateway reconciles.
 	MaxConcurrentReconciles int
-	// StateCache caches incremental route plans and marshaled config shards
-	// across reconciles. Optional.
+	// CoalesceDelay debounces secondary watch events (routes, backends, grants,
+	// policies) so burst updates collapse into a single gateway reconcile.
+	// Defaults to 50ms when <= 0.
+	CoalesceDelay time.Duration
+	// StateCache caches incremental route plans and shard metadata across
+	// reconciles. Optional.
 	StateCache *GatewayStateCache
 	// Recorder emits Kubernetes Events on condition and lifecycle transitions.
 	Recorder events.EventRecorder
@@ -124,11 +129,11 @@ func (r *SSHGatewayReconciler) invalidateGatewayCache(gwName string) {
 	}
 }
 
-func (r *SSHGatewayReconciler) marshalShards(gwName string, plan sshgateway.Plan) ([]sshgateway.ConfigShard, error) {
+func (r *SSHGatewayReconciler) planShards(gwName string, plan sshgateway.Plan) ([]plannedShard, error) {
 	if r.StateCache != nil {
-		return r.StateCache.MarshalShardsCached(gwName, plan, sshgateway.DefaultMaxShardBytes)
+		return r.StateCache.PlanShardsCached(gwName, plan, sshgateway.DefaultMaxShardBytes)
 	}
-	return sshgateway.MarshalSharded(plan, sshgateway.DefaultMaxShardBytes)
+	return planShardsUncached(plan, sshgateway.DefaultMaxShardBytes)
 }
 
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgateways,verbs=get;list;watch
@@ -143,7 +148,8 @@ func (r *SSHGatewayReconciler) marshalShards(gwName string, plan sshgateway.Plan
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete,namespace=system
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete,namespace=system
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete,namespace=system
-// +kubebuilder:rbac:groups="",resources=services;secrets;configmaps,verbs=get;list;watch;create;update;patch;delete,namespace=system
+// +kubebuilder:rbac:groups="",resources=services;configmaps,verbs=get;list;watch;create;update;patch;delete,namespace=system
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch,namespace=system
 
 // Reconcile serves the SSHGateway in the gateway namespace and reconciles its
 // data-plane resources (Deployment, Services, sharded ConfigMaps, host key
@@ -278,7 +284,6 @@ func statusOwnedBySshgw(status v1.SSHGatewayStatus) bool {
 	}
 	for _, cond := range status.Conditions {
 		if strings.HasPrefix(cond.Message, "sshgw proxy ") ||
-			strings.HasPrefix(cond.Message, "sshpiper ") ||
 			strings.HasPrefix(cond.Message, "the SSHGateway ") {
 			return true
 		}
@@ -358,7 +363,7 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1.SSHGateway) (
 	plan.GatewayDeniedCIDRs = cfg.deniedCIDRs
 	plan.GatewayRateLimit = cfg.rateLimit
 
-	shards, err := r.marshalShards(gw.Name, plan)
+	shards, err := r.planShards(gw.Name, plan)
 	if err != nil {
 		if errors.Is(err, sshgateway.ErrConfigTooLarge) {
 			// Preserve Accepted=True and current serving state (Ready, Addresses,
@@ -373,8 +378,8 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1.SSHGateway) (
 		return 0, err
 	}
 	var totalConfigBytes int64
-	for _, s := range shards {
-		totalConfigBytes += int64(len(s.Data))
+	for i := range shards {
+		totalConfigBytes += int64(shards[i].SizeBytes)
 	}
 
 	svc, deploy, err := r.reconcileGatewayResources(
@@ -382,7 +387,9 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1.SSHGateway) (
 		planRes.backendNamespaces,
 	)
 	if err != nil {
-		r.markProgrammedFailure(gw, v1.SSHReasonInvalid, fmt.Sprintf("failed to reconcile gateway resources: %v", err))
+		if !apierrors.IsConflict(err) {
+			r.markProgrammedFailure(gw, v1.SSHReasonInvalid, fmt.Sprintf("failed to reconcile gateway resources: %v", err))
+		}
 		return 0, err
 	}
 
@@ -446,10 +453,12 @@ func (r *SSHGatewayReconciler) reconcileGatewayResources(
 	name string,
 	cfg validatedGatewayConfig,
 	hostKeySecret, hostKeyHash string,
-	shards []sshgateway.ConfigShard,
+	shards []plannedShard,
 	backendNamespaces []string,
 ) (*corev1.Service, *appsv1.Deployment, error) {
-	desiredSvc := proxyService(gw, name, cfg.listener.Port, cfg.sourceRanges)
+	desiredSvc := r.StateCache.desiredService(gw, func() *corev1.Service {
+		return proxyService(gw, name, cfg.listener.Port, cfg.sourceRanges)
+	})
 	svc, err := r.reconcileService(ctx, gw, desiredSvc)
 	if err != nil {
 		return nil, nil, err
@@ -458,14 +467,19 @@ func (r *SSHGatewayReconciler) reconcileGatewayResources(
 		return nil, nil, err
 	}
 	prevShards := gw.Status.ConfigShards
-	if err := r.reconcileConfigShards(ctx, gw, shards); err != nil {
+	if err := r.reconcilePlannedConfigShards(ctx, gw, shards); err != nil {
 		return nil, nil, err
 	}
 	if (prevShards > 1 || len(shards) > 1) && prevShards != int32(len(shards)) {
 		emitNormalEvent(r.Recorder, gw, "ConfigShardsChanged", eventActionReconcile,
 			fmt.Sprintf("Gateway config shards updated to %d", len(shards)))
 	}
-	desiredDeploy := proxyDeployment(gw, name, r.GatewayImage, cfg, hostKeySecret, hostKeyHash)
+	desiredDeploy := r.StateCache.desiredDeployment(
+		gw, r.GatewayImage, hostKeySecret, hostKeyHash, cfg.extraHostKeyDataKey,
+		func() *appsv1.Deployment {
+			return proxyDeployment(gw, name, r.GatewayImage, cfg, hostKeySecret, hostKeyHash)
+		},
+	)
 	deploy, err := r.reconcileDeployment(ctx, gw, desiredDeploy)
 	if err != nil {
 		return nil, nil, err
@@ -520,24 +534,7 @@ func (r *SSHGatewayReconciler) fetchGatewaySecret(
 	ctx context.Context,
 	key types.NamespacedName,
 ) (*corev1.Secret, bool, error) {
-	existing := &corev1.Secret{}
-	err := r.Get(ctx, key, existing)
-	if err == nil {
-		return existing, true, nil
-	}
-	if !apierrors.IsNotFound(err) {
-		return nil, false, err
-	}
-	if r.APIReader == nil {
-		return nil, false, nil
-	}
-	if liveErr := r.APIReader.Get(ctx, key, existing); liveErr != nil {
-		if apierrors.IsNotFound(liveErr) {
-			return nil, false, nil
-		}
-		return nil, false, liveErr
-	}
-	return existing, true, nil
+	return fetchSecretWithFallback(ctx, r.Client, r.APIReader, key)
 }
 
 // ensureHostKey returns the Secret holding the gateway SSH host key and its parsed
@@ -628,12 +625,32 @@ func (r *SSHGatewayReconciler) createHostKeySecret(
 	return sec, pub, true, nil
 }
 
+func checkHostKeySecretController(gw *v1.SSHGateway, sec *corev1.Secret) (externalOwner bool, err error) {
+	ctrlRef := metav1.GetControllerOf(sec)
+	if ctrlRef == nil || metav1.IsControlledBy(sec, gw) {
+		return false, nil
+	}
+	if ctrlRef.Kind == kindSSHGateway {
+		return false, &invalidSecretKeyError{
+			msg: fmt.Sprintf("host key Secret %q is owned by another SSHGateway %q", sec.Name, ctrlRef.Name),
+		}
+	}
+	return true, nil
+}
+
 func (r *SSHGatewayReconciler) syncHostKeySecretMetadata(
 	ctx context.Context,
 	gw *v1.SSHGateway,
 	key types.NamespacedName,
 	existing *corev1.Secret,
 ) (*corev1.Secret, error) {
+	if extOwner, err := checkHostKeySecretController(gw, existing); err != nil {
+		return nil, err
+	} else if extOwner {
+		// Externally managed Secret (e.g. ExternalSecrets): use the key as-is
+		// without hijacking its controllerReference or labels.
+		return existing, nil
+	}
 	requiredLabels := proxyLabels(gw)
 	needsOwner := !metav1.IsControlledBy(existing, gw)
 	needsLabels := false
@@ -654,6 +671,11 @@ func (r *SSHGatewayReconciler) syncHostKeySecretMetadata(
 		}
 		base = live
 	}
+	if extOwner, err := checkHostKeySecretController(gw, base); err != nil {
+		return nil, err
+	} else if extOwner {
+		return base, nil
+	}
 	updated := base.DeepCopy()
 	if updated.Labels == nil {
 		updated.Labels = make(map[string]string, len(requiredLabels))
@@ -671,7 +693,7 @@ func (r *SSHGatewayReconciler) syncHostKeySecretMetadata(
 }
 
 func isCorruptIdentityError(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "has invalid active key")
+	return errors.Is(err, ErrCorruptIdentity)
 }
 
 func computeHostKeyHash(primaryFP, extraFP string) string {
@@ -795,19 +817,7 @@ func isValidDNSName(h string) bool {
 // so derived Service names (e.g. sshgw-<name>-metrics, max 63 chars) always fit
 // Kubernetes DNS-1035 limits.
 func isValidGatewayName(name string) bool {
-	if len(name) == 0 || len(name) > maxGatewayNameLength {
-		return false
-	}
-	if !isLowerAlnum(name[0]) || !isLowerAlnum(name[len(name)-1]) {
-		return false
-	}
-	for i := 1; i < len(name)-1; i++ {
-		c := name[i]
-		if !isLowerAlnum(c) && c != '-' {
-			return false
-		}
-	}
-	return true
+	return isValidDNSLabel(name, maxGatewayNameLength)
 }
 
 func isASCIIAlnum(c byte) bool {
@@ -818,56 +828,188 @@ func isLowerAlnum(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
 }
 
+func enqueueWithDelay(
+	q workqueue.TypedRateLimitingInterface[reconcile.Request],
+	delay time.Duration,
+	reqs []reconcile.Request,
+) {
+	for _, req := range reqs {
+		if delay > 0 {
+			q.AddAfter(req, delay)
+		} else {
+			q.Add(req)
+		}
+	}
+}
+
+func coalescedObjectHandler(
+	stateCache *GatewayStateCache,
+	depKind routeDepKind,
+	delay time.Duration,
+	mapFn func(context.Context, client.Object) []reconcile.Request,
+) handler.EventHandler {
+	run := func(ctx context.Context, obj client.Object, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+		stateCache.BumpEpoch(depKind)
+		enqueueWithDelay(q, delay, mapFn(ctx, obj))
+	}
+	return handler.Funcs{
+		CreateFunc: func(ctx context.Context, ev event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			run(ctx, ev.Object, q)
+		},
+		UpdateFunc: func(ctx context.Context, ev event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			run(ctx, ev.ObjectNew, q)
+		},
+		DeleteFunc: func(ctx context.Context, ev event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			run(ctx, ev.Object, q)
+		},
+		GenericFunc: func(ctx context.Context, ev event.GenericEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			run(ctx, ev.Object, q)
+		},
+	}
+}
+
+func coalescedMultiObjectHandler(
+	stateCache *GatewayStateCache,
+	depKind routeDepKind,
+	delay time.Duration,
+	mapFn func(context.Context, ...client.Object) []reconcile.Request,
+) handler.EventHandler {
+	run := func(ctx context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request], objs ...client.Object) {
+		stateCache.BumpEpoch(depKind)
+		enqueueWithDelay(q, delay, mapFn(ctx, objs...))
+	}
+	return handler.Funcs{
+		CreateFunc: func(ctx context.Context, ev event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			run(ctx, q, ev.Object)
+		},
+		UpdateFunc: func(ctx context.Context, ev event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			run(ctx, q, ev.ObjectOld, ev.ObjectNew)
+		},
+		DeleteFunc: func(ctx context.Context, ev event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			run(ctx, q, ev.Object)
+		},
+		GenericFunc: func(ctx context.Context, ev event.GenericEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			run(ctx, q, ev.Object)
+		},
+	}
+}
+
+func isControlledBySSHGateway(gwNS string, obj client.Object) (types.NamespacedName, bool) {
+	if obj == nil || (gwNS != "" && obj.GetNamespace() != gwNS) {
+		return types.NamespacedName{}, false
+	}
+	ctrlRef := metav1.GetControllerOf(obj)
+	if ctrlRef == nil || ctrlRef.Kind != kindSSHGateway || ctrlRef.APIVersion != v1.GroupVersion.String() {
+		return types.NamespacedName{}, false
+	}
+	return types.NamespacedName{Namespace: obj.GetNamespace(), Name: ctrlRef.Name}, true
+}
+
+func ownedConfigMapHandler(gwNS string, stateCache *GatewayStateCache) handler.EventHandler {
+	return handler.Funcs{
+		CreateFunc: func(_ context.Context, ev event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if gwKey, ok := isControlledBySSHGateway(gwNS, ev.Object); ok {
+				stateCache.MarkShardsDirty(gwKey.Name)
+				q.Add(reconcile.Request{NamespacedName: gwKey})
+			}
+		},
+		UpdateFunc: func(_ context.Context, ev event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			metaChanged := ev.ObjectOld == nil || ev.ObjectNew == nil ||
+				!maps.Equal(ev.ObjectOld.GetLabels(), ev.ObjectNew.GetLabels()) ||
+				!equality.Semantic.DeepEqual(ev.ObjectOld.GetOwnerReferences(), ev.ObjectNew.GetOwnerReferences())
+			oldGW, oldOK := isControlledBySSHGateway(gwNS, ev.ObjectOld)
+			newGW, newOK := isControlledBySSHGateway(gwNS, ev.ObjectNew)
+			if oldOK {
+				if metaChanged {
+					stateCache.MarkShardsDirty(oldGW.Name)
+				}
+				q.Add(reconcile.Request{NamespacedName: oldGW})
+			}
+			if newOK && (!oldOK || newGW != oldGW) {
+				if metaChanged {
+					stateCache.MarkShardsDirty(newGW.Name)
+				}
+				q.Add(reconcile.Request{NamespacedName: newGW})
+			}
+		},
+		DeleteFunc: func(_ context.Context, ev event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if gwKey, ok := isControlledBySSHGateway(gwNS, ev.Object); ok {
+				stateCache.MarkShardsDirty(gwKey.Name)
+				q.Add(reconcile.Request{NamespacedName: gwKey})
+			}
+		},
+		GenericFunc: func(_ context.Context, ev event.GenericEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if gwKey, ok := isControlledBySSHGateway(gwNS, ev.Object); ok {
+				stateCache.MarkShardsDirty(gwKey.Name)
+				q.Add(reconcile.Request{NamespacedName: gwKey})
+			}
+		},
+	}
+}
+
+func gatewayNamespaceWatchHandler(
+	c client.Reader,
+	gwNS string,
+	stateCache *GatewayStateCache,
+	delay time.Duration,
+) handler.EventHandler {
+	return handler.Funcs{
+		CreateFunc: func(ctx context.Context, ev event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			stateCache.BumpEpoch(depKindNamespace)
+			enqueueWithDelay(q, delay, gatewayRequestsForNamespaceUpdate(ctx, c, gwNS, nil, ev.Object))
+		},
+		UpdateFunc: func(ctx context.Context, ev event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			stateCache.BumpEpoch(depKindNamespace)
+			enqueueWithDelay(q, delay, gatewayRequestsForNamespaceUpdate(ctx, c, gwNS, ev.ObjectOld, ev.ObjectNew))
+		},
+		DeleteFunc: func(ctx context.Context, ev event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			stateCache.BumpEpoch(depKindNamespace)
+			enqueueWithDelay(q, delay, gatewayRequestsForNamespaceUpdate(ctx, c, gwNS, ev.Object, nil))
+		},
+		GenericFunc: func(ctx context.Context, ev event.GenericEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			stateCache.BumpEpoch(depKindNamespace)
+			enqueueWithDelay(q, delay, gatewayRequestsForNamespaceUpdate(ctx, c, gwNS, nil, ev.Object))
+		},
+	}
+}
+
 // SetupWithManager watches the gateways, their owned resources, and targeted
 // dependencies (routes, classes, backend Services/Secrets, authorizedKeys
-// ConfigMaps/Secrets, SSHReferenceGrants, identity and extra host key Secrets,
-// and namespace labels).
+// ConfigMaps/Secrets, SSHReferenceGrants, SSHAccessPolicies, identity and extra
+// host key Secrets, and namespace labels).
 func (r *SSHGatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	concurrency := r.MaxConcurrentReconciles
 	if concurrency <= 0 {
 		concurrency = defaultGatewayConcurrency
 	}
+	delay := r.CoalesceDelay
+	if delay <= 0 {
+		delay = defaultWatchCoalesceDelay
+	}
+	r.StateCache.EnableWatchEpochs()
+
 	c := mgr.GetClient()
-	enqueue := func(q workqueue.TypedRateLimitingInterface[reconcile.Request], reqs []reconcile.Request) {
-		for _, req := range reqs {
-			q.Add(req)
-		}
-	}
-	routeHandler := handler.Funcs{
-		CreateFunc: func(_ context.Context, ev event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueue(q, gatewaysForRouteObjects(r.GatewayNamespace, ev.Object))
-		},
-		UpdateFunc: func(_ context.Context, ev event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueue(q, gatewaysForRouteObjects(r.GatewayNamespace, ev.ObjectOld, ev.ObjectNew))
-		},
-		DeleteFunc: func(_ context.Context, ev event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueue(q, gatewaysForRouteObjects(r.GatewayNamespace, ev.Object))
-		},
-		GenericFunc: func(_ context.Context, ev event.GenericEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueue(q, gatewaysForRouteObjects(r.GatewayNamespace, ev.Object))
-		},
-	}
-	forClass := func(ctx context.Context, obj client.Object) []reconcile.Request {
-		return gatewayRequestsForClass(ctx, c, r.GatewayNamespace, obj.GetName())
-	}
-	forService := func(ctx context.Context, obj client.Object) []reconcile.Request {
+	routeHandler := coalescedMultiObjectHandler(r.StateCache, 0, delay, func(_ context.Context, objs ...client.Object) []reconcile.Request {
+		return gatewaysForRouteObjects(r.GatewayNamespace, objs...)
+	})
+	serviceHandler := coalescedObjectHandler(r.StateCache, depKindService, delay, func(ctx context.Context, obj client.Object) []reconcile.Request {
 		return gatewaysForRoutes(r.GatewayNamespace, routesForBackend(ctx, c, obj))
-	}
-	forSecret := func(ctx context.Context, obj client.Object) []reconcile.Request {
+	})
+	secretHandler := coalescedObjectHandler(r.StateCache, depKindSecret, delay, func(ctx context.Context, obj client.Object) []reconcile.Request {
 		return gatewaySecretRequests(ctx, c, r.GatewayNamespace, obj)
-	}
-	forAuthKeysCM := func(ctx context.Context, obj client.Object) []reconcile.Request {
+	})
+	authKeysCMHandler := coalescedObjectHandler(r.StateCache, depKindConfigMap, delay, func(ctx context.Context, obj client.Object) []reconcile.Request {
 		return gatewaysForRoutes(r.GatewayNamespace, routesForAuthorizedKeysSource(ctx, c, obj))
-	}
-	forRefGrant := func(ctx context.Context, obj client.Object) []reconcile.Request {
-		return gatewaysForRoutes(r.GatewayNamespace, routesForReferenceGrant(ctx, c, obj))
-	}
-	forAccessPolicy := func(ctx context.Context, obj client.Object) []reconcile.Request {
-		return gatewaysForRoutes(r.GatewayNamespace, routesForAccessPolicy(ctx, c, obj))
-	}
-	forNamespace := func(ctx context.Context, _ client.Object) []reconcile.Request {
-		return gatewayRequestsForSelectorNamespaces(ctx, c, r.GatewayNamespace)
-	}
+	})
+	refGrantHandler := coalescedMultiObjectHandler(r.StateCache, depKindGrantNamespace, delay, func(ctx context.Context, objs ...client.Object) []reconcile.Request {
+		return gatewaysForRoutes(r.GatewayNamespace, routesForReferenceGrantObjects(ctx, c, objs...))
+	})
+	accessPolicyHandler := coalescedMultiObjectHandler(r.StateCache, depKindAccessPolicyNamespace, delay, func(ctx context.Context, objs ...client.Object) []reconcile.Request {
+		return gatewaysForRoutes(r.GatewayNamespace, routesForAccessPolicyObjects(ctx, c, objs...))
+	})
+	classHandler := coalescedObjectHandler(r.StateCache, 0, delay, func(ctx context.Context, obj client.Object) []reconcile.Request {
+		return gatewayRequestsForClass(ctx, c, r.GatewayNamespace, obj.GetName())
+	})
 
 	b := ctrl.NewControllerManagedBy(mgr).
 		Named("sshgateway").
@@ -876,26 +1018,27 @@ func (r *SSHGatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&appsv1.Deployment{}, builder.WithPredicates(gatewayOwnedDeploymentPredicate())).
 		Owns(&corev1.Service{}, builder.WithPredicates(gatewayOwnedServicePredicate())).
 		Owns(&corev1.Secret{}, builder.WithPredicates(gatewayOwnedSecretPredicate())).
-		Owns(&corev1.ConfigMap{}, builder.WithPredicates(gatewayOwnedConfigMapPredicate())).
+		Watches(&corev1.ConfigMap{}, ownedConfigMapHandler(r.GatewayNamespace, r.StateCache),
+			builder.WithPredicates(gatewayOwnedConfigMapPredicate())).
 		Owns(&policyv1.PodDisruptionBudget{}, builder.WithPredicates(gatewayOwnedPDBPredicate())).
 		Owns(&networkingv1.NetworkPolicy{}, builder.WithPredicates(gatewayOwnedNetworkPolicyPredicate())).
 		Watches(&v1.SSHRoute{}, routeHandler,
 			builder.WithPredicates(generationOrDeletionPredicate())).
-		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(forService),
+		Watches(&corev1.Service{}, serviceHandler,
 			builder.WithPredicates(serviceSpecChangedPredicate())).
-		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(forSecret),
+		Watches(&corev1.Secret{}, secretHandler,
 			builder.WithPredicates(gatewaySecretPredicate(r.GatewayNamespace))).
-		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(forAuthKeysCM),
+		Watches(&corev1.ConfigMap{}, authKeysCMHandler,
 			builder.WithPredicates(authorizedKeysConfigMapPredicate(r.GatewayNamespace))).
-		Watches(&v1.SSHReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(forRefGrant),
+		Watches(&v1.SSHReferenceGrant{}, refGrantHandler,
 			builder.WithPredicates(referenceGrantSpecChangedPredicate())).
-		Watches(&v1.SSHAccessPolicy{}, handler.EnqueueRequestsFromMapFunc(forAccessPolicy),
+		Watches(&v1.SSHAccessPolicy{}, accessPolicyHandler,
 			builder.WithPredicates(accessPolicySpecChangedPredicate()))
 	if r.WatchNamespace == "" {
 		b = b.
-			Watches(&v1.SSHGatewayClass{}, handler.EnqueueRequestsFromMapFunc(forClass),
+			Watches(&v1.SSHGatewayClass{}, classHandler,
 				builder.WithPredicates(generationOrDeletionPredicate())).
-			Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(forNamespace),
+			Watches(&corev1.Namespace{}, gatewayNamespaceWatchHandler(c, r.GatewayNamespace, r.StateCache, delay),
 				builder.WithPredicates(namespaceLabelsChangedPredicate()))
 	}
 	return b.Complete(r)

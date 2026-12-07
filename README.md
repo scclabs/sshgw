@@ -60,7 +60,7 @@ kubectl -n sshgw-system get configmap -l sshgw.scclabs.dev/ssh-gateway=main
 | 文档 | 内容 |
 | --- | --- |
 | [`docs/architecture.md`](docs/architecture.md) | 架构图、对象模型、自研原生 Go SSH 代理与三层 CIDR ACL、零重启增量分片、`sshgw-identity` 热重载与防抢占规则 |
-| [`docs/crd.md`](docs/crd.md) | 最小示例、`SSHGatewayClass` / `SSHGateway` / `SSHRoute` / `SSHReferenceGrant` 完整字段参考、CEL 校验与状态条件 |
+| [`docs/crd.md`](docs/crd.md) | 最小示例、`SSHGatewayClass` / `SSHGateway` / `SSHRoute` / `SSHReferenceGrant` / `SSHAccessPolicy` 完整字段参考、CEL 校验与状态条件 |
 | [`docs/deployment.md`](docs/deployment.md) | 前置依赖、Helm 安装、完整 Chart 参数、控制面/数据面 Prometheus 指标与控制器参数 |
 | [`docs/operations.md`](docs/operations.md) | 接入验证、指纹与事件排查、三阶段身份密钥/双主机密钥无损轮换、审计、规模调优与卸载清理 |
 | [`docs/development.md`](docs/development.md) | 目录结构、开发与基准测试命令、CI 校验、Kind 隔离 e2e 注意与发布流程 |

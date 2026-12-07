@@ -1,0 +1,30 @@
+{{- if and (include "sshgw.managerEnabled" .) .Values.manager.pdb .Values.manager.pdb.enabled }}
+{{- $hasMin := and (hasKey .Values.manager.pdb "minAvailable") (not (kindIs "invalid" .Values.manager.pdb.minAvailable)) }}
+{{- $hasMax := and (hasKey .Values.manager.pdb "maxUnavailable") (not (kindIs "invalid" .Values.manager.pdb.maxUnavailable)) }}
+{{- if and $hasMin $hasMax }}
+{{- fail "manager.pdb.minAvailable and manager.pdb.maxUnavailable are mutually exclusive" }}
+{{- end }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "sshgw.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: controller-manager
+  name: {{ include "sshgw.resourceName" (dict "suffix" "controller-manager" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  {{- if $hasMin }}
+  minAvailable: {{ .Values.manager.pdb.minAvailable }}
+  {{- else if $hasMax }}
+  maxUnavailable: {{ .Values.manager.pdb.maxUnavailable }}
+  {{- else }}
+  minAvailable: 1
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "sshgw.name" . }}
+      control-plane: controller-manager
+{{- end }}

@@ -3,11 +3,12 @@ package proxy
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -21,6 +22,7 @@ const (
 
 	defaultTermCols = 80
 	defaultTermRows = 24
+	maxTermDim      = 65535
 )
 
 // AuditConfig configures session screen recording contained under Dir via os.Root.
@@ -73,29 +75,71 @@ func (m *AuditManager) Close() error {
 	return m.root.Close()
 }
 
-// SessionRecorder captures one SSH session's terminal output and resize events.
+type utf8StreamTail struct {
+	buf [4]byte
+	n   int
+}
+
+// SessionRecorder captures one SSH session's terminal output (stdout & stderr)
+// and resize events using zero-reflection buffered encoding and monotonic timing.
 type SessionRecorder struct {
-	mu           sync.Mutex
-	format       string
-	file         *os.File
-	startedAt    time.Time
-	headerDone   bool
-	width        int
-	height       int
-	closed       bool
-	pendingBytes []byte
+	mu          sync.Mutex
+	format      string
+	file        io.WriteCloser
+	startedAt   time.Time // monotonic clock preserved (never .UTC() stripped)
+	headerDone  bool
+	width       int
+	height      int
+	closed      bool
+	writeErr    error
+	onWriteErr  func(error)
+	stdoutTail  utf8StreamTail
+	stderrTail  utf8StreamTail
+	encBuf      []byte
+	utf8Scratch []byte
+}
+
+func newSessionRecorder(format string, w io.WriteCloser, startedAt time.Time, onWriteErr func(error)) (*SessionRecorder, error) {
+	rec := &SessionRecorder{
+		format:     format,
+		file:       w,
+		startedAt:  startedAt,
+		width:      defaultTermCols,
+		height:     defaultTermRows,
+		onWriteErr: onWriteErr,
+		encBuf:     make([]byte, 0, 256),
+	}
+	if format == AuditFormatTypescript {
+		rec.encBuf = append(rec.encBuf[:0], "Script started on "...)
+		rec.encBuf = startedAt.UTC().AppendFormat(rec.encBuf, time.RFC3339)
+		rec.encBuf = append(rec.encBuf, '\n')
+		if _, err := w.Write(rec.encBuf); err != nil {
+			_ = w.Close()
+			return nil, fmt.Errorf("write typescript header: %w", err)
+		}
+		rec.headerDone = true
+	}
+	return rec, nil
 }
 
 // OpenSession creates a new recording file inside the contained os.Root.
 // Any failure returns an error so callers can fail closed.
 func (m *AuditManager) OpenSession(username string) (*SessionRecorder, error) {
+	return m.OpenSessionWithCallback(username, nil)
+}
+
+// OpenSessionWithCallback creates a new recording file inside the contained
+// os.Root and invokes onWriteErr (at most once) if a mid-session write fails.
+func (m *AuditManager) OpenSessionWithCallback(username string, onWriteErr func(error)) (*SessionRecorder, error) {
 	if m == nil || !m.cfg.Enabled {
 		return nil, nil
 	}
-	now := time.Now().UTC()
+	// Keep monotonic clock reading intact on startedAt so NTP steps cannot produce
+	// negative elapsed timestamps in asciicast recordings.
+	now := time.Now()
 	var suffix [6]byte
 	_, _ = rand.Read(suffix[:])
-	id := fmt.Sprintf("%d-%s", now.Unix(), hex.EncodeToString(suffix[:]))
+	id := fmt.Sprintf("%d-%s", now.UTC().Unix(), hex.EncodeToString(suffix[:]))
 
 	ext := ".cast"
 	if m.cfg.Format == AuditFormatTypescript {
@@ -119,130 +163,302 @@ func (m *AuditManager) OpenSession(username string) (*SessionRecorder, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create session recording file: %w", err)
 	}
-	rec := &SessionRecorder{
-		format:    m.cfg.Format,
-		file:      f,
-		startedAt: now,
-		width:     defaultTermCols,
-		height:    defaultTermRows,
+	return newSessionRecorder(m.cfg.Format, f, now, onWriteErr)
+}
+
+func clampTermDim(v int) int {
+	if v <= 0 {
+		return 0
 	}
-	if m.cfg.Format == AuditFormatTypescript {
-		_, _ = fmt.Fprintf(f, "Script started on %s\n", now.Format(time.RFC3339))
-		rec.headerDone = true
-	}
-	return rec, nil
+	return min(v, maxTermDim)
 }
 
 // SetWindowSize records initial PTY dimensions or an asciicast v2 resize event.
 func (r *SessionRecorder) SetWindowSize(cols, rows int) {
-	if r == nil || cols <= 0 || rows <= 0 {
+	if r == nil {
 		return
 	}
+	cols = clampTermDim(cols)
+	rows = clampTermDim(rows)
+	if cols <= 0 || rows <= 0 {
+		return
+	}
+
+	var failedErr error
+	var cb func(error)
+
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed {
+	if r.closed || r.writeErr != nil {
+		r.mu.Unlock()
 		return
 	}
 	r.width = cols
 	r.height = rows
 	if r.format != AuditFormatAsciicast {
+		r.mu.Unlock()
 		return
 	}
 	if !r.headerDone {
-		r.writeAsciicastHeaderLocked()
+		cb, failedErr = r.recordWriteErrLocked(r.writeAsciicastHeaderLocked())
+		r.mu.Unlock()
+		if failedErr != nil && cb != nil {
+			cb(failedErr)
+		}
 		return
 	}
-	elapsed := time.Since(r.startedAt).Seconds()
-	line, err := json.Marshal([]any{elapsed, "r", fmt.Sprintf("%dx%d", cols, rows)})
-	if err == nil {
-		_, _ = r.file.Write(append(line, '\n'))
+	elapsed := max(time.Since(r.startedAt).Seconds(), 0)
+	b := r.encBuf[:0]
+	b = append(b, '[')
+	b = strconv.AppendFloat(b, elapsed, 'f', 6, 64)
+	b = append(b, `,"r","`...)
+	b = strconv.AppendInt(b, int64(cols), 10)
+	b = append(b, 'x')
+	b = strconv.AppendInt(b, int64(rows), 10)
+	b = append(b, "\"]\n"...)
+	r.encBuf = b
+	_, err := r.file.Write(b)
+	cb, failedErr = r.recordWriteErrLocked(err)
+	r.mu.Unlock()
+
+	if failedErr != nil && cb != nil {
+		cb(failedErr)
 	}
 }
 
-// Write records downstream-bound terminal output bytes.
+// Write records downstream-bound stdout bytes. On underlying write failure it
+// records the error, invokes the fail-closed callback, and returns the error to
+// abort session I/O.
 func (r *SessionRecorder) Write(p []byte) (int, error) {
-	if r == nil || len(p) == 0 {
+	if r == nil {
 		return len(p), nil
 	}
+	return r.writeStream(p, &r.stdoutTail)
+}
+
+// WriteStderr records downstream-bound stderr bytes using an independent UTF-8
+// tail buffer so concurrent stdout and stderr writes never splice multi-byte runes.
+func (r *SessionRecorder) WriteStderr(p []byte) (int, error) {
+	if r == nil {
+		return len(p), nil
+	}
+	return r.writeStream(p, &r.stderrTail)
+}
+
+func (r *SessionRecorder) writeStream(p []byte, tail *utf8StreamTail) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.closed {
+		r.mu.Unlock()
 		return len(p), nil
 	}
+	if r.writeErr != nil {
+		err := r.writeErr
+		r.mu.Unlock()
+		return 0, err
+	}
+
+	var err error
 	if r.format == AuditFormatTypescript {
-		_, _ = r.file.Write(p)
-		return len(p), nil
+		_, err = r.file.Write(p)
+	} else {
+		err = r.writeAsciicastChunkLocked(p, tail)
 	}
-	if !r.headerDone {
-		r.writeAsciicastHeaderLocked()
+	cb, failedErr := r.recordWriteErrLocked(err)
+	r.mu.Unlock()
+
+	if failedErr != nil && cb != nil {
+		cb(failedErr)
 	}
-	// Preserve incomplete multi-byte UTF-8 trailing sequences across chunks.
-	buf := p
-	if len(r.pendingBytes) > 0 {
-		buf = append(r.pendingBytes, p...)
-		r.pendingBytes = nil
-	}
-	valid, rem := splitValidUTF8Tail(buf)
-	if len(rem) > 0 {
-		r.pendingBytes = append([]byte(nil), rem...)
-	}
-	if len(valid) > 0 {
-		r.writeAsciicastOutputLocked(string(valid))
+	if err != nil {
+		return 0, err
 	}
 	return len(p), nil
 }
 
-// Close flushes any pending bytes and closes the recording file.
-func (r *SessionRecorder) Close() error {
+// WriteError returns the first underlying write error encountered, if any.
+func (r *SessionRecorder) WriteError() error {
 	if r == nil {
 		return nil
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	err := r.writeErr
+	r.mu.Unlock()
+	return err
+}
+
+// Close flushes any pending UTF-8 tail bytes and closes the recording file.
+func (r *SessionRecorder) Close() error {
+	if r == nil {
+		return nil
+	}
+	var flushErr error
+	var failedErr error
+	var cb func(error)
+
+	r.mu.Lock()
 	if r.closed {
+		r.mu.Unlock()
 		return nil
 	}
 	r.closed = true
-	if r.format == AuditFormatAsciicast {
-		if !r.headerDone {
-			r.writeAsciicastHeaderLocked()
+	if r.writeErr == nil {
+		if r.format == AuditFormatAsciicast {
+			if !r.headerDone {
+				flushErr = r.writeAsciicastHeaderLocked()
+			}
+			if flushErr == nil && r.stdoutTail.n > 0 {
+				flushErr = r.writeAsciicastOutputLocked(r.stdoutTail.buf[:r.stdoutTail.n])
+				r.stdoutTail.n = 0
+			}
+			if flushErr == nil && r.stderrTail.n > 0 {
+				flushErr = r.writeAsciicastOutputLocked(r.stderrTail.buf[:r.stderrTail.n])
+				r.stderrTail.n = 0
+			}
+		} else {
+			b := r.encBuf[:0]
+			b = append(b, "\nScript done on "...)
+			b = time.Now().UTC().AppendFormat(b, time.RFC3339)
+			b = append(b, '\n')
+			r.encBuf = b
+			_, flushErr = r.file.Write(b)
 		}
-		if len(r.pendingBytes) > 0 {
-			r.writeAsciicastOutputLocked(string(r.pendingBytes))
-			r.pendingBytes = nil
-		}
-	} else {
-		_, _ = fmt.Fprintf(r.file, "\nScript done on %s\n", time.Now().UTC().Format(time.RFC3339))
+		cb, failedErr = r.recordWriteErrLocked(flushErr)
 	}
-	return r.file.Close()
+	closeErr := r.file.Close()
+	r.mu.Unlock()
+
+	if failedErr != nil && cb != nil {
+		cb(failedErr)
+	}
+	if flushErr != nil {
+		return flushErr
+	}
+	return closeErr
 }
 
-func (r *SessionRecorder) writeAsciicastHeaderLocked() {
+func (r *SessionRecorder) recordWriteErrLocked(err error) (func(error), error) {
+	if err == nil || r.writeErr != nil {
+		return nil, nil
+	}
+	r.writeErr = err
+	return r.onWriteErr, err
+}
+
+func (r *SessionRecorder) writeAsciicastHeaderLocked() error {
 	if r.headerDone {
-		return
+		return nil
 	}
-	hdr := struct {
-		Version   int   `json:"version"`
-		Width     int   `json:"width"`
-		Height    int   `json:"height"`
-		Timestamp int64 `json:"timestamp"`
-	}{
-		Version:   2,
-		Width:     r.width,
-		Height:    r.height,
-		Timestamp: r.startedAt.Unix(),
-	}
-	if line, err := json.Marshal(hdr); err == nil {
-		_, _ = r.file.Write(append(line, '\n'))
+	b := r.encBuf[:0]
+	b = append(b, `{"version":2,"width":`...)
+	b = strconv.AppendInt(b, int64(r.width), 10)
+	b = append(b, `,"height":`...)
+	b = strconv.AppendInt(b, int64(r.height), 10)
+	b = append(b, `,"timestamp":`...)
+	b = strconv.AppendInt(b, r.startedAt.UTC().Unix(), 10)
+	b = append(b, "}\n"...)
+	r.encBuf = b
+	if _, err := r.file.Write(b); err != nil {
+		return err
 	}
 	r.headerDone = true
+	return nil
 }
 
-func (r *SessionRecorder) writeAsciicastOutputLocked(text string) {
-	elapsed := time.Since(r.startedAt).Seconds()
-	if line, err := json.Marshal([]any{elapsed, "o", text}); err == nil {
-		_, _ = r.file.Write(append(line, '\n'))
+func (r *SessionRecorder) writeAsciicastChunkLocked(p []byte, tail *utf8StreamTail) error {
+	if !r.headerDone {
+		if err := r.writeAsciicastHeaderLocked(); err != nil {
+			return err
+		}
 	}
+	buf := p
+	if tail.n > 0 {
+		r.utf8Scratch = append(r.utf8Scratch[:0], tail.buf[:tail.n]...)
+		r.utf8Scratch = append(r.utf8Scratch, p...)
+		tail.n = 0
+		buf = r.utf8Scratch
+	}
+	valid, rem := splitValidUTF8Tail(buf)
+	if len(rem) > 0 {
+		tail.n = copy(tail.buf[:], rem)
+	}
+	if len(valid) > 0 {
+		return r.writeAsciicastOutputLocked(valid)
+	}
+	return nil
+}
+
+func (r *SessionRecorder) writeAsciicastOutputLocked(valid []byte) error {
+	elapsed := max(time.Since(r.startedAt).Seconds(), 0)
+	b := r.encBuf[:0]
+	b = append(b, '[')
+	b = strconv.AppendFloat(b, elapsed, 'f', 6, 64)
+	b = append(b, `,"o",`...)
+	b = appendJSONStringBytes(b, valid)
+	b = append(b, "]\n"...)
+	r.encBuf = b
+	_, err := r.file.Write(b)
+	return err
+}
+
+const lowerHexDigits = "0123456789abcdef"
+
+// appendJSONStringBytes encodes src as a valid RFC 8259 JSON string directly
+// into dst without reflection or intermediate string allocations.
+func appendJSONStringBytes(dst, src []byte) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(src); {
+		b := src[i]
+		if b < utf8.RuneSelf {
+			if b >= 0x20 && b != '"' && b != '\\' {
+				i++
+				continue
+			}
+			if start < i {
+				dst = append(dst, src[start:i]...)
+			}
+			switch b {
+			case '"':
+				dst = append(dst, `\"`...)
+			case '\\':
+				dst = append(dst, `\\`...)
+			case '\b':
+				dst = append(dst, `\b`...)
+			case '\f':
+				dst = append(dst, `\f`...)
+			case '\n':
+				dst = append(dst, `\n`...)
+			case '\r':
+				dst = append(dst, `\r`...)
+			case '\t':
+				dst = append(dst, `\t`...)
+			default:
+				dst = append(dst, `\u00`...)
+				dst = append(dst, lowerHexDigits[b>>4], lowerHexDigits[b&0x0F])
+			}
+			i++
+			start = i
+			continue
+		}
+		rn, size := utf8.DecodeRune(src[i:])
+		if rn == utf8.RuneError && size == 1 {
+			if start < i {
+				dst = append(dst, src[start:i]...)
+			}
+			dst = append(dst, `\ufffd`...)
+			i++
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(src) {
+		dst = append(dst, src[start:]...)
+	}
+	return append(dst, '"')
 }
 
 func splitValidUTF8Tail(b []byte) (valid, tail []byte) {

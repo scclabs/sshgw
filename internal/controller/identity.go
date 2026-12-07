@@ -52,6 +52,10 @@ const (
 	eventReasonIdentityRotationRejected = "IdentityKeyRotationRejected"
 )
 
+// ErrCorruptIdentity indicates that the sshgw-identity Secret exists but is
+// unusable (unexpected Secret type or missing/invalid active private key).
+var ErrCorruptIdentity = errors.New("corrupt identity secret")
+
 // identityMu serializes in-process sshgw-identity creation, backfill, and
 // annotation-driven rotation across concurrent SSHGateway reconciles.
 var identityMu sync.Mutex
@@ -103,10 +107,27 @@ func ensureSSHIdentity(
 	if !found {
 		return createSSHIdentity(ctx, c, apiReader, namespace)
 	}
+	return reconcileExistingIdentity(ctx, c, apiReader, key, existing)
+}
+
+func reconcileExistingIdentity(
+	ctx context.Context,
+	c client.Client,
+	apiReader client.Reader,
+	key types.NamespacedName,
+	existing *corev1.Secret,
+) (*IdentityResult, error) {
+	if err := validateIdentitySecretType(existing); err != nil {
+		return nil, err
+	}
 
 	if action := strings.TrimSpace(existing.Annotations[naming.AnnotationRotateIdentity]); action != "" {
+		var err error
 		existing, err = getLiveIdentitySecret(ctx, apiReader, key, existing)
 		if err != nil {
+			return nil, err
+		}
+		if err := validateIdentitySecretType(existing); err != nil {
 			return nil, err
 		}
 		if action = strings.TrimSpace(existing.Annotations[naming.AnnotationRotateIdentity]); action != "" {
@@ -121,6 +142,9 @@ func ensureSSHIdentity(
 	if needsIdentityBackfill(existing) {
 		existing, err = getLiveIdentitySecret(ctx, apiReader, key, existing)
 		if err != nil {
+			return nil, err
+		}
+		if err := validateIdentitySecretType(existing); err != nil {
 			return nil, err
 		}
 		active, err = activeIdentityPublicKey(existing)
@@ -142,14 +166,25 @@ func ensureSSHIdentity(
 	}, nil
 }
 
-func fetchIdentitySecret(
+func validateIdentitySecretType(sec *corev1.Secret) error {
+	if sec == nil {
+		return fmt.Errorf("%w: identity Secret %q is nil", ErrCorruptIdentity, naming.SSHIdentitySecretName)
+	}
+	if sec.Type != "" && sec.Type != corev1.SecretTypeOpaque {
+		return fmt.Errorf("%w: identity Secret %q must have type %q, got %q",
+			ErrCorruptIdentity, naming.SSHIdentitySecretName, corev1.SecretTypeOpaque, sec.Type)
+	}
+	return nil
+}
+
+func fetchSecretWithFallback(
 	ctx context.Context,
-	c client.Client,
+	r client.Reader,
 	apiReader client.Reader,
 	key types.NamespacedName,
 ) (*corev1.Secret, bool, error) {
 	existing := &corev1.Secret{}
-	err := c.Get(ctx, key, existing)
+	err := r.Get(ctx, key, existing)
 	if err == nil {
 		return existing, true, nil
 	}
@@ -166,6 +201,15 @@ func fetchIdentitySecret(
 		return nil, false, liveErr
 	}
 	return existing, true, nil
+}
+
+func fetchIdentitySecret(
+	ctx context.Context,
+	c client.Client,
+	apiReader client.Reader,
+	key types.NamespacedName,
+) (*corev1.Secret, bool, error) {
+	return fetchSecretWithFallback(ctx, c, apiReader, key)
 }
 
 func getLiveIdentitySecret(
@@ -217,7 +261,8 @@ func createSSHIdentity(
 	}
 	if err := c.Create(ctx, s); err != nil {
 		if apierrors.IsAlreadyExists(err) {
-			// Another reconcile created it first: its keys are the ones in use.
+			// Another reconcile created it first: run the same type, rotation,
+			// and public-key backfill checks against the live Secret.
 			reader := client.Reader(c)
 			if apiReader != nil {
 				reader = apiReader
@@ -227,15 +272,7 @@ func createSSHIdentity(
 			if getErr := reader.Get(ctx, key, existing); getErr != nil {
 				return nil, getErr
 			}
-			active, activeErr := activeIdentityPublicKey(existing)
-			if activeErr != nil {
-				return nil, invalidActiveIdentityKeyErr(activeErr)
-			}
-			return &IdentityResult{
-				Secret:          existing,
-				ActivePublicKey: active,
-				NextPublicKey:   nextIdentityPublicKey(existing),
-			}, nil
+			return reconcileExistingIdentity(ctx, c, apiReader, key, existing)
 		}
 		return nil, err
 	}
@@ -510,7 +547,7 @@ func patchIdentitySecret(ctx context.Context, c client.Client, existing, updated
 }
 
 func invalidActiveIdentityKeyErr(err error) error {
-	return fmt.Errorf("identity Secret %q has invalid active key: %w", naming.SSHIdentitySecretName, err)
+	return fmt.Errorf("%w: identity Secret %q has invalid active key: %w", ErrCorruptIdentity, naming.SSHIdentitySecretName, err)
 }
 
 func activeIdentityPublicKey(sec *corev1.Secret) (ssh.PublicKey, error) {
