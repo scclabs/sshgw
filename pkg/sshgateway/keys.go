@@ -491,10 +491,7 @@ func canonicalizeCIDR(entry, trimmed string) (string, error) {
 	return pfx.Masked().String(), nil
 }
 
-// ParseCIDRList validates a slice of CIDR blocks with netip.ParsePrefix,
-// unmaps IPv4-mapped IPv6 prefixes, and returns their canonical deduplicated
-// string representation.
-func ParseCIDRList(raw []string) ([]string, error) {
+func dedupeNormalizedList(raw []string, parse func(entry, trimmed string) (string, error)) ([]string, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -504,7 +501,7 @@ func ParseCIDRList(raw []string) ([]string, error) {
 		seen = make(map[string]struct{}, len(raw))
 	}
 	for _, entry := range raw {
-		canonical, err := canonicalizeCIDR(entry, strings.TrimSpace(entry))
+		canonical, err := parse(entry, strings.TrimSpace(entry))
 		if err != nil {
 			return nil, err
 		}
@@ -521,46 +518,52 @@ func ParseCIDRList(raw []string) ([]string, error) {
 	return out, nil
 }
 
+func parseUnmappedIPAddr(entry, trimmed string) (netip.Addr, error) {
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("invalid IP or CIDR %q: %w", entry, err)
+	}
+	if addr.Zone() != "" {
+		return netip.Addr{}, fmt.Errorf("invalid IP %q: IPv6 zone is not allowed", entry)
+	}
+	return addr.Unmap(), nil
+}
+
+// ParseCIDRList validates a slice of CIDR blocks with netip.ParsePrefix,
+// unmaps IPv4-mapped IPv6 prefixes, and returns their canonical deduplicated
+// string representation.
+func ParseCIDRList(raw []string) ([]string, error) {
+	return dedupeNormalizedList(raw, canonicalizeCIDR)
+}
+
 // ParseIPOrCIDRList validates a slice of IP addresses or CIDR blocks, unmaps
 // IPv4-mapped IPv6 addresses and prefixes, and returns their canonical
 // deduplicated string representation.
 func ParseIPOrCIDRList(raw []string) ([]string, error) {
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	out := make([]string, 0, len(raw))
-	var seen map[string]struct{}
-	if len(raw) > 4 {
-		seen = make(map[string]struct{}, len(raw))
-	}
-	for _, entry := range raw {
-		trimmed := strings.TrimSpace(entry)
-		var canonical string
+	return dedupeNormalizedList(raw, func(entry, trimmed string) (string, error) {
 		if strings.Contains(trimmed, "/") {
-			var err error
-			canonical, err = canonicalizeCIDR(entry, trimmed)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			addr, err := netip.ParseAddr(trimmed)
-			if err != nil {
-				return nil, fmt.Errorf("invalid IP or CIDR %q: %w", entry, err)
-			}
-			if addr.Zone() != "" {
-				return nil, fmt.Errorf("invalid IP %q: IPv6 zone is not allowed", entry)
-			}
-			canonical = addr.Unmap().String()
+			return canonicalizeCIDR(entry, trimmed)
 		}
-		if seen != nil {
-			if _, dup := seen[canonical]; dup {
-				continue
-			}
-			seen[canonical] = struct{}{}
-		} else if slices.Contains(out, canonical) {
-			continue
+		addr, err := parseUnmappedIPAddr(entry, trimmed)
+		if err != nil {
+			return "", err
 		}
-		out = append(out, canonical)
-	}
-	return out, nil
+		return addr.String(), nil
+	})
+}
+
+// ParseIPOrCIDRToCIDRList validates a slice of IP addresses or CIDR blocks,
+// unmaps IPv4-mapped IPv6 addresses and prefixes, promotes bare IPs to /32 or
+// /128 prefixes, and returns their canonical deduplicated CIDR strings.
+func ParseIPOrCIDRToCIDRList(raw []string) ([]string, error) {
+	return dedupeNormalizedList(raw, func(entry, trimmed string) (string, error) {
+		if strings.Contains(trimmed, "/") {
+			return canonicalizeCIDR(entry, trimmed)
+		}
+		addr, err := parseUnmappedIPAddr(entry, trimmed)
+		if err != nil {
+			return "", err
+		}
+		return netip.PrefixFrom(addr, addr.BitLen()).String(), nil
+	})
 }

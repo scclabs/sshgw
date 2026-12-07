@@ -9,6 +9,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -20,6 +23,8 @@ import (
 const (
 	testRouterConfigDir    = "/etc/sshgateway/config"
 	testRouterIdentityPath = "/etc/sshgateway/identity/ssh-privatekey"
+	testOfficeCIDR24       = "203.0.113.0/24"
+	testUserBob            = "bob"
 )
 
 func TestRouteShardFileNameAndShardKey(t *testing.T) {
@@ -32,7 +37,7 @@ func TestRouteShardFileNameAndShardKey(t *testing.T) {
 	if got := RouteShardFileName(31); got != "routes-31.dat" {
 		t.Fatalf("RouteShardFileName(31) = %q, want routes-31.dat", got)
 	}
-	if got := LuaShardKey(LuaRouteEntry{Usernames: []string{testUserAlice, "bob"}}); got != testUserAlice {
+	if got := LuaShardKey(LuaRouteEntry{Usernames: []string{testUserAlice, testUserBob}}); got != testUserAlice {
 		t.Fatalf("LuaShardKey() = %q, want %s", got, testUserAlice)
 	}
 	if got := LuaShardKey(LuaRouteEntry{}); got != "" {
@@ -83,7 +88,7 @@ func TestMarshalLuaShardEmptyAndDedup(t *testing.T) {
 			DeniedCIDRs:    []string{testDenyCIDR16},
 		},
 		{
-			Usernames:      []string{"bob"},
+			Usernames:      []string{testUserBob},
 			Backend:        testBackend,
 			BackendUser:    testBackendUser,
 			WireKeysHex:    []string{k1, k2},
@@ -431,4 +436,269 @@ func luaIdentTokens(s string) []string {
 		out = append(out, s[start:])
 	}
 	return out
+}
+
+func TestParseIPOrCIDRToCIDRList(t *testing.T) {
+	got, err := ParseIPOrCIDRToCIDRList([]string{
+		" 203.0.113.10 ",
+		"203.0.113.10/32",
+		"::ffff:203.0.113.10",
+		"10.0.1.5/16",
+		"2001:db8::1",
+		"2001:db8:0:0::1/128",
+	})
+	if err != nil {
+		t.Fatalf("ParseIPOrCIDRToCIDRList error = %v", err)
+	}
+	want := []string{"203.0.113.10/32", "10.0.0.0/16", "2001:db8::1/128"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for _, bad := range []string{"", "not-an-ip", "fe80::1%eth0", "10.0.0.1/33"} {
+		if _, err := ParseIPOrCIDRToCIDRList([]string{bad}); err == nil {
+			t.Errorf("ParseIPOrCIDRToCIDRList(%q) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestMarshalLuaShardWithPoliciesAndRateLimit(t *testing.T) {
+	k1 := "0000000b7373682d6564323535313900"
+	hk := "app.demo.svc ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAtest"
+	sharedPol := AccessPolicy{
+		AllowListMode: true,
+		AllowedCIDRs:  []string{testOfficeCIDR24},
+		DeniedCIDRs:   []string{"203.0.113.99/32"},
+	}
+	denyAllPol := AccessPolicy{AllowListMode: true}
+	denyOnlyPol := AccessPolicy{
+		AllowListMode: false,
+		DeniedCIDRs:   []string{"198.51.100.0/24"},
+	}
+
+	opts := LuaShardOptions{
+		GatewayAllowedCIDRs: []string{"0.0.0.0/0"},
+		GatewayDeniedCIDRs:  []string{"192.0.2.0/24"},
+		GatewayRateLimit: &RateLimit{
+			MaxConnections: 20,
+			WindowSeconds:  60,
+			MaxTrackedIPs:  0, // defaults to DefaultRateLimitMaxTrackedIPs
+			IgnoreCIDRs:    []string{"10.0.0.1", "10.1.0.0/16"},
+		},
+	}
+	entries := []LuaRouteEntry{
+		{
+			Usernames:      []string{testUserAlice},
+			Backend:        testBackend,
+			BackendUser:    testBackendUser,
+			WireKeysHex:    []string{k1},
+			KnownHostsLine: hk,
+			AccessPolicies: []AccessPolicy{sharedPol, denyOnlyPol},
+		},
+		{
+			Usernames:      []string{testUserBob},
+			Backend:        testBackend,
+			BackendUser:    testBackendUser,
+			WireKeysHex:    []string{k1},
+			KnownHostsLine: hk,
+			AccessPolicies: []AccessPolicy{sharedPol, denyAllPol},
+		},
+	}
+	raw, err := MarshalLuaShardWithOptions(0, 1, opts, entries)
+	if err != nil {
+		t.Fatalf("MarshalLuaShardWithOptions error = %v", err)
+	}
+	_, body, _ := strings.Cut(string(raw), "\n")
+	want := strings.Join([]string{
+		"G\t0.0.0.0/0\t192.0.2.0/24\t1",
+		"L\t20\t60\t8192\t10.0.0.1/32,10.1.0.0/16",
+		"K\t0\t" + k1,
+		"H\t0\t" + hk,
+		"P\t0\t" + testOfficeCIDR24 + "\t203.0.113.99/32",
+		"P\t1\t\t198.51.100.0/24",
+		"P\t2\tNONE\t",
+		"R\talice\tapp.demo.svc:22\tapp\t0\t0\t\t\t0,1",
+		"R\tbob\tapp.demo.svc:22\tapp\t0\t0\t\t\t0,2",
+		"",
+	}, "\n")
+	if body != want {
+		t.Fatalf("body =\n%s\nwant:\n%s", body, want)
+	}
+
+	// Reject invalid rate limit window and literal NONE CIDR.
+	if _, err := MarshalLuaShardWithOptions(0, 1, LuaShardOptions{
+		GatewayRateLimit: &RateLimit{MaxConnections: 5, WindowSeconds: 0},
+	}, nil); err == nil {
+		t.Fatal("expected error for windowSeconds=0")
+	}
+	badEntry := entries[0]
+	badEntry.AccessPolicies = []AccessPolicy{{AllowListMode: true, AllowedCIDRs: []string{"NONE"}}}
+	if _, err := MarshalLuaShardWithOptions(0, 1, LuaShardOptions{}, []LuaRouteEntry{badEntry}); err == nil {
+		t.Fatal("expected error for literal NONE in AllowedCIDRs")
+	}
+}
+
+func TestBuildWithAccessPolicies(t *testing.T) {
+	key := clientKey(t)
+	hk := hostKey(t)
+	plan := Build(testPrivateKey, []Route{
+		route("demo", "good", time.Unix(1, 0), Rule{
+			Usernames:      []string{testUserAlice},
+			AuthorizedKeys: []string{key},
+			Backend:        testBackend,
+			BackendUser:    testBackendUser,
+			HostKey:        hk,
+			AccessPolicies: []AccessPolicy{
+				{AllowListMode: true, AllowedCIDRs: []string{"203.0.113.5/24"}},
+				{AllowListMode: true}, // empty allowlist -> fail-closed NONE
+			},
+		}),
+		route("demo", "bad-pol", time.Unix(2, 0), Rule{
+			Usernames:      []string{testUserBob},
+			AuthorizedKeys: []string{key},
+			Backend:        testBackend,
+			BackendUser:    testBackendUser,
+			HostKey:        hk,
+			AccessPolicies: []AccessPolicy{
+				{AllowListMode: true, AllowedCIDRs: []string{"not-a-cidr"}},
+			},
+		}),
+	})
+	if len(plan.LuaRoutes) != 1 {
+		t.Fatalf("LuaRoutes = %d, want 1 (problems=%+v)", len(plan.LuaRoutes), plan.Problems)
+	}
+	pols := plan.LuaRoutes[0].AccessPolicies
+	if len(pols) != 2 || pols[0].AllowedCIDRs[0] != testOfficeCIDR24 ||
+		!pols[1].AllowListMode || len(pols[1].AllowedCIDRs) != 0 {
+		t.Fatalf("unexpected prepared policies: %+v", pols)
+	}
+	if p, ok := plan.Problems["demo/bad-pol"]; !ok || p.Reason != ReasonInvalidCIDR {
+		t.Fatalf("bad-pol problem = %+v, want %s", p, ReasonInvalidCIDR)
+	}
+}
+
+func TestRouterLuaRuntimeExecution(t *testing.T) {
+	luaBin, err := exec.LookPath("lua")
+	if err != nil {
+		t.Skip("lua interpreter not installed; skipping runtime execution test")
+	}
+
+	privPEM, pubLine, err := GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubKey, err := ParsePublicKey(pubLine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wireBytes := pubKey.Marshal()
+	wireHex := hex.EncodeToString(wireBytes)
+	hk := hostKey(t)
+
+	dir := t.TempDir()
+	idPath := filepath.Join(dir, "ssh-privatekey")
+	if err := os.WriteFile(idPath, privPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	plan := Plan{
+		GatewayAllowedCIDRs: []string{
+			testOfficeCIDR24, "198.51.100.0/24", "2001:db8::/32",
+			"10.0.0.0/8", "127.0.0.1/32", "::1/128",
+		},
+		GatewayDeniedCIDRs: []string{"203.0.113.250/32"},
+		GatewayRateLimit: &RateLimit{
+			MaxConnections: 2,
+			WindowSeconds:  60,
+			MaxTrackedIPs:  3,
+			IgnoreCIDRs:    []string{"10.99.0.0/16"},
+		},
+		LuaRoutes: []LuaRouteEntry{
+			{
+				Usernames:      []string{testUserAlice},
+				Backend:        "app.ns-a.svc:22",
+				BackendUser:    testBackendUser,
+				WireKeysHex:    []string{wireHex},
+				KnownHostsLine: "app.ns-a.svc " + AuthorizedKeyLine(hk),
+				AllowedCIDRs:   []string{"203.0.113.0/25"},
+				AccessPolicies: []AccessPolicy{{
+					AllowListMode: true,
+					AllowedCIDRs:  []string{testOfficeCIDR24},
+					DeniedCIDRs:   []string{"203.0.113.13/32"},
+				}},
+			},
+			{
+				Usernames:      []string{"locked"},
+				Backend:        "app.ns-locked.svc:22",
+				BackendUser:    testBackendUser,
+				WireKeysHex:    []string{wireHex},
+				KnownHostsLine: "app.ns-locked.svc " + AuthorizedKeyLine(hk),
+				AccessPolicies: []AccessPolicy{{AllowListMode: true}}, // NONE fail-closed
+			},
+		},
+	}
+	shards, err := MarshalLuaSharded(plan, DefaultMaxShardBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range shards {
+		if err := os.WriteFile(filepath.Join(dir, s.FileName), s.Data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	routerPath := filepath.Join(dir, RouterScriptFileName)
+	if err := os.WriteFile(routerPath, []byte(RouterLuaScript(dir, idPath)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	harness := fmt.Sprintf(`
+dofile(%q)
+local function hex2raw(h)
+  return (h:gsub("%%x%%x", function(b) return string.char(tonumber(b, 16)) end))
+end
+local key = hex2raw(%q)
+local errDeny = "sshgw router: source IP denied by gateway policy"
+local errNotAllow = "sshgw router: source IP not allowed by gateway policy"
+local errRL = "sshgw router: rate limit exceeded for source IP"
+
+assert(sshpiper_on_next_auth_methods({})[1] == "publickey")
+
+assert(sshpiper_on_new_connection({ sshpiper_remote_addr = "203.0.113.250:1111" }) == errDeny)
+assert(sshpiper_on_new_connection({ sshpiper_remote_addr = "1.2.3.4:1111" }) == errNotAllow)
+
+assert(sshpiper_on_new_connection({ sshpiper_remote_addr = "203.0.113.10:1001" }) == true)
+assert(sshpiper_on_new_connection({ sshpiper_remote_addr = "[::ffff:203.0.113.10]:1002" }) == true)
+assert(sshpiper_on_new_connection({ sshpiper_remote_addr = "203.0.113.10:1003" }) == errRL)
+
+for i = 1, 5 do
+  assert(sshpiper_on_new_connection({ sshpiper_remote_addr = "127.0.0.1:" .. tostring(2000 + i) }) == true)
+  assert(sshpiper_on_new_connection({ sshpiper_remote_addr = "[::1]:" .. tostring(2100 + i) }) == true)
+  assert(sshpiper_on_new_connection({ sshpiper_remote_addr = "10.88.0.5:" .. tostring(2200 + i) }) == true)
+  assert(sshpiper_on_new_connection({ sshpiper_remote_addr = "10.99.1.2:" .. tostring(2300 + i) }) == true)
+end
+
+assert(sshpiper_on_new_connection({ sshpiper_remote_addr = "[2001:db8::1]:3001" }) == true)
+assert(sshpiper_on_new_connection({ sshpiper_remote_addr = "[2001:0db8:0000:0000:0000:0000:0000:0001]:3002" }) == true)
+assert(sshpiper_on_new_connection({ sshpiper_remote_addr = "[2001:db8::1]:3003" }) == errRL)
+for i = 1, 10 do
+  assert(sshpiper_on_new_connection({ sshpiper_remote_addr = "198.51.100." .. tostring(i) .. ":4000" }) == true)
+end
+assert(sshpiper_on_new_connection({ sshpiper_remote_addr = "203.0.113.10:1004" }) == errRL)
+
+local res = sshpiper_on_publickey({ sshpiper_user = "alice", sshpiper_remote_addr = "203.0.113.10:5000" }, key)
+assert(res ~= nil and res.host == "app.ns-a.svc:22" and res.username == "app")
+
+assert(sshpiper_on_publickey({ sshpiper_user = "alice", sshpiper_remote_addr = "203.0.113.13:5001" }, key) == nil)
+assert(sshpiper_on_publickey({ sshpiper_user = "alice", sshpiper_remote_addr = "203.0.113.200:5002" }, key) == nil)
+assert(sshpiper_on_publickey({ sshpiper_user = "alice", sshpiper_remote_addr = "198.51.100.1:5003" }, key) == nil)
+assert(sshpiper_on_publickey({ sshpiper_user = "locked", sshpiper_remote_addr = "203.0.113.10:5004" }, key) == nil)
+
+print("LUA_OK")
+`, routerPath, wireHex)
+
+	cmd := exec.Command(luaBin, "-e", harness)
+	cmd.Env = append(os.Environ(), "HOST_IP=10.88.0.5")
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "LUA_OK") {
+		t.Fatalf("lua runtime test failed: err=%v out=\n%s", err, string(out))
+	}
 }

@@ -128,6 +128,10 @@ var _ = BeforeSuite(func() {
 			GatewayNamespace: configNamespace,
 			Recorder:         recorder,
 		},
+		&SSHAccessPolicyReconciler{
+			Client:   mgr.GetClient(),
+			Recorder: recorder,
+		},
 	} {
 		Expect(r.SetupWithManager(mgr)).To(Succeed())
 	}

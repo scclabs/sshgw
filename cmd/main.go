@@ -227,6 +227,13 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "sshroute")
 		os.Exit(1)
 	}
+	if err := (&controller.SSHAccessPolicyReconciler{
+		Client:   mgr.GetClient(),
+		Recorder: recorder,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "sshaccesspolicy")
+		os.Exit(1)
+	}
 	// +kubebuilder:scaffold:builder
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {

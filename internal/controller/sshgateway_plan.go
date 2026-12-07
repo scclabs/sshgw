@@ -460,6 +460,7 @@ func planSSHGatewayWithCache(
 		gatewayNamespace: gatewayNamespace,
 		watchNamespace:   watchNamespace,
 		gwNamespace:      gw.Namespace,
+		now:              now,
 		listener:         listener,
 		parsedSelector:   parsedSelector,
 		gwState:          gwState,
@@ -468,6 +469,7 @@ func planSSHGatewayWithCache(
 		nsCache:          make(map[string]admittedNS, 16),
 		backendCache:     make(map[string]resolvedBackend, min(len(routes.Items), 256)),
 		grantCache:       make(map[string][]v1.SSHReferenceGrant),
+		policyCache:      make(map[string][]v1.SSHAccessPolicy),
 		authKeysCache:    make(map[string]resolvedAuthKeys),
 	}
 	attached := make([]sshgateway.Route, 0, len(routes.Items))
@@ -480,14 +482,15 @@ func planSSHGatewayWithCache(
 			continue
 		}
 		expired, expiredAt, futureExp := routeExpiryState(route, now)
-		if !futureExp.IsZero() && (nextExpiry.IsZero() || futureExp.Before(nextExpiry)) {
-			nextExpiry = futureExp
-		}
+		nextExpiry = earlierNonZeroTime(nextExpiry, futureExp)
 
-		gwRoute, admitted, cacheHit, cached, routeErr := memo.resolveOrCacheGatewayRoute(ctx, route, expired, expiredAt)
+		gwRoute, polExpiry, admitted, cacheHit, cached, routeErr := memo.resolveOrCacheGatewayRoute(
+			ctx, route, expired, expiredAt,
+		)
 		if routeErr != nil {
 			return gatewayPlanResult{}, routeErr
 		}
+		nextExpiry = earlierNonZeroTime(nextExpiry, polExpiry)
 		if !cacheHit {
 			dirty = true
 		}
@@ -529,6 +532,7 @@ type routePlanMemo struct {
 	gatewayNamespace string
 	watchNamespace   string
 	gwNamespace      string
+	now              time.Time
 	listener         v1.SSHListener
 	parsedSelector   labels.Selector
 	gwState          *gatewayCachedState
@@ -537,6 +541,7 @@ type routePlanMemo struct {
 	nsCache          map[string]admittedNS
 	backendCache     map[string]resolvedBackend
 	grantCache       map[string][]v1.SSHReferenceGrant
+	policyCache      map[string][]v1.SSHAccessPolicy
 	authKeysCache    map[string]resolvedAuthKeys
 }
 
@@ -545,23 +550,24 @@ func (m *routePlanMemo) resolveOrCacheGatewayRoute(
 	route *v1.SSHRoute,
 	expired bool,
 	expiredAt time.Time,
-) (gwRoute sshgateway.Route, admitted, cacheHit, cached bool, err error) {
+) (gwRoute sshgateway.Route, policyNextExpiry time.Time, admitted, cacheHit, cached bool, err error) {
 	routeKey := client.ObjectKeyFromObject(route)
 	if m.gwState != nil && route.ResourceVersion != "" {
 		if entry, ok := m.gwState.routes[routeKey]; ok &&
 			entry.routeRV == route.ResourceVersion &&
 			entry.routeGeneration == route.Generation &&
-			entry.expired == expired {
+			entry.expired == expired &&
+			(entry.policyNextExpiry.IsZero() || m.now.Before(entry.policyNextExpiry)) {
 			unchanged, depErr := m.depCache.checkDepsUnchanged(
-				ctx, m.c, m.gatewayNamespace, m.watchNamespace, entry.deps, m.grantCache,
+				ctx, m.c, m.gatewayNamespace, m.watchNamespace, entry.deps, m.grantCache, m.policyCache,
 			)
 			if depErr != nil {
-				return sshgateway.Route{}, false, false, false, depErr
+				return sshgateway.Route{}, time.Time{}, false, false, false, depErr
 			}
 			if unchanged {
 				entry.scanGen = m.scanGen
 				m.gwState.routes[routeKey] = entry
-				return entry.gwRoute, entry.admitted, true, true, nil
+				return entry.gwRoute, entry.policyNextExpiry, entry.admitted, true, true, nil
 			}
 		}
 	}
@@ -575,36 +581,37 @@ func (m *routePlanMemo) resolveOrCacheGatewayRoute(
 		m.parsedSelector, m.nsCache, m.depCache, depRec,
 	)
 	if err != nil {
-		return sshgateway.Route{}, false, false, false, err
+		return sshgateway.Route{}, time.Time{}, false, false, false, err
 	}
 
 	if admitted {
-		gwRoute, err = buildGatewayRoute(
-			ctx, m.c, m.gatewayNamespace, m.watchNamespace, route, expired, expiredAt,
-			m.backendCache, m.grantCache, m.authKeysCache, m.depCache, depRec,
+		gwRoute, policyNextExpiry, err = buildGatewayRoute(
+			ctx, m.c, m.gatewayNamespace, m.watchNamespace, route, expired, expiredAt, m.now, true,
+			m.backendCache, m.grantCache, m.policyCache, m.authKeysCache, m.depCache, depRec,
 		)
 		if err != nil {
-			return sshgateway.Route{}, false, false, false, err
+			return sshgateway.Route{}, time.Time{}, false, false, false, err
 		}
 	}
 
 	if m.gwState != nil {
 		if route.ResourceVersion != "" && !depRec.uncacheable {
 			m.gwState.routes[routeKey] = cachedRouteEntry{
-				routeRV:         route.ResourceVersion,
-				routeGeneration: route.Generation,
-				expired:         expired,
-				admitted:        admitted,
-				gwRoute:         gwRoute,
-				deps:            depRec.deps,
-				scanGen:         m.scanGen,
+				routeRV:          route.ResourceVersion,
+				routeGeneration:  route.Generation,
+				expired:          expired,
+				policyNextExpiry: policyNextExpiry,
+				admitted:         admitted,
+				gwRoute:          gwRoute,
+				deps:             depRec.deps,
+				scanGen:          m.scanGen,
 			}
 			cached = true
 		} else {
 			delete(m.gwState.routes, routeKey)
 		}
 	}
-	return gwRoute, admitted, false, cached, nil
+	return gwRoute, policyNextExpiry, admitted, false, cached, nil
 }
 
 func sweepStaleCachedRoutes(gwState *gatewayCachedState, scanGen uint64, cachedCount int) bool {
@@ -627,13 +634,15 @@ func buildGatewayRoute(
 	gatewayNamespace, watchNamespace string,
 	route *v1.SSHRoute,
 	expired bool,
-	expiredAt time.Time,
+	expiredAt, now time.Time,
+	includePolicies bool,
 	backendCache map[string]resolvedBackend,
 	grantCache map[string][]v1.SSHReferenceGrant,
+	policyCache map[string][]v1.SSHAccessPolicy,
 	authKeysCache map[string]resolvedAuthKeys,
 	depCache *depLookupCache,
 	depRec *routeDepRecorder,
-) (sshgateway.Route, error) {
+) (sshgateway.Route, time.Time, error) {
 	gwRoute := sshgateway.Route{
 		Namespace: route.Namespace,
 		Name:      route.Name,
@@ -643,22 +652,23 @@ func buildGatewayRoute(
 		ExpiredAt: expiredAt,
 	}
 	if expired {
-		return gwRoute, nil
+		return gwRoute, time.Time{}, nil
 	}
 	if route.Spec.Disabled {
 		// Preserve syntactically valid usernames so disabled older routes reserve
 		// their usernames without emitting active pipes or probing backends.
 		gwRoute.Rules = usernameOnlyRules(route)
-		return gwRoute, nil
+		return gwRoute, time.Time{}, nil
 	}
-	rules, _, err := resolveRulesDetailed(
-		ctx, c, gatewayNamespace, watchNamespace, route, backendCache, grantCache, authKeysCache, depCache, depRec,
+	rules, _, policyNextExpiry, err := resolveRulesDetailed(
+		ctx, c, gatewayNamespace, watchNamespace, route, now, includePolicies,
+		backendCache, grantCache, policyCache, authKeysCache, depCache, depRec,
 	)
 	if err != nil {
-		return sshgateway.Route{}, err
+		return sshgateway.Route{}, time.Time{}, err
 	}
 	gwRoute.Rules = rules
-	return gwRoute, nil
+	return gwRoute, policyNextExpiry, nil
 }
 
 func collectAcceptedBackendNamespaces(routes []sshgateway.Route, plan sshgateway.Plan) []string {
@@ -763,7 +773,9 @@ func resolveRouteForGatewayDetailed(
 			sshgateway.Problem{}, nextExpiry, nil
 	}
 
-	rules, extNames, err := resolveRulesDetailed(ctx, c, gatewayNamespace, watchNamespace, route, nil, nil, nil, nil, nil)
+	rules, extNames, _, err := resolveRulesDetailed(
+		ctx, c, gatewayNamespace, watchNamespace, route, now, false, nil, nil, nil, nil, nil, nil,
+	)
 	if err != nil {
 		return sshgateway.Problem{}, sshgateway.Problem{}, time.Time{}, err
 	}
@@ -1040,9 +1052,9 @@ func checkUsernameConflictO1(
 
 	for _, cr := range component {
 		expired, expiredAt, _ := routeExpiryState(cr, now)
-		gwRoute, buildErr := buildGatewayRoute(
-			ctx, c, gatewayNamespace, watchNamespace, cr, expired, expiredAt,
-			backendCache, grantCache, authKeysCache, nil, nil,
+		gwRoute, _, buildErr := buildGatewayRoute(
+			ctx, c, gatewayNamespace, watchNamespace, cr, expired, expiredAt, now, false,
+			backendCache, grantCache, nil, authKeysCache, nil, nil,
 		)
 		if buildErr != nil {
 			return sshgateway.Problem{}, time.Time{}, buildErr
@@ -1182,20 +1194,24 @@ func routeSortsBefore(a, b *v1.SSHRoute) bool {
 }
 
 // resolveRulesDetailed resolves backends, host keys, cross-namespace grants,
-// and authorizedKeysFrom key sets of each rule of route.
+// target-namespace SSHAccessPolicies, and authorizedKeysFrom key sets of each rule.
 func resolveRulesDetailed(
 	ctx context.Context,
 	c client.Reader,
 	gatewayNamespace, watchNamespace string,
 	route *v1.SSHRoute,
+	now time.Time,
+	includePolicies bool,
 	backendCache map[string]resolvedBackend,
 	grantCache map[string][]v1.SSHReferenceGrant,
+	policyCache map[string][]v1.SSHAccessPolicy,
 	authKeysCache map[string]resolvedAuthKeys,
 	depCache *depLookupCache,
 	depRec *routeDepRecorder,
-) ([]sshgateway.Rule, map[int]string, error) {
+) ([]sshgateway.Rule, map[int]string, time.Time, error) {
 	rules := make([]sshgateway.Rule, 0, len(route.Spec.Rules))
 	var extNames map[int]string
+	var nextPolicyExpiry time.Time
 	for idx := range route.Spec.Rules {
 		r := &route.Spec.Rules[idx]
 		rule := sshgateway.Rule{
@@ -1221,7 +1237,7 @@ func resolveRulesDetailed(
 				ctx, c, gatewayNamespace, watchNamespace, route.Namespace, bNS, ref, backendCache, grantCache, depCache, depRec,
 			)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, time.Time{}, err
 			}
 			rule.RefNotPermitted = refNotPermitted
 			rule.Backend, rule.BackendUser, rule.HostKey = addr, ref.Username, key
@@ -1230,6 +1246,16 @@ func resolveRulesDetailed(
 					extNames = make(map[int]string, 1)
 				}
 				extNames[idx] = rule.BackendRef
+			}
+			if includePolicies && !refNotPermitted {
+				pols, polExp, polErr := resolveRuleAccessPolicies(
+					ctx, c, gatewayNamespace, watchNamespace, bNS, ref.Name, now, policyCache, depCache, depRec,
+				)
+				if polErr != nil {
+					return nil, nil, time.Time{}, polErr
+				}
+				rule.AccessPolicies = pols
+				nextPolicyExpiry = earlierNonZeroTime(nextPolicyExpiry, polExp)
 			}
 		}
 		if len(r.AuthorizedKeys) > 0 {
@@ -1240,7 +1266,7 @@ func resolveRulesDetailed(
 				ctx, c, route.Namespace, r.AuthorizedKeysFrom, authKeysCache, depCache, depRec,
 			)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, time.Time{}, err
 			}
 			rule.AuthKeysSourceError = srcErr
 			rule.AuthKeysParseError = parseErr
@@ -1250,7 +1276,74 @@ func resolveRulesDetailed(
 		}
 		rules = append(rules, rule)
 	}
-	return rules, extNames, nil
+	return rules, extNames, nextPolicyExpiry, nil
+}
+
+func resolveRuleAccessPolicies(
+	ctx context.Context,
+	c client.Reader,
+	gatewayNamespace, watchNamespace, targetNS, svcName string,
+	now time.Time,
+	policyCache map[string][]v1.SSHAccessPolicy,
+	depCache *depLookupCache,
+	depRec *routeDepRecorder,
+) ([]sshgateway.AccessPolicy, time.Time, error) {
+	if !isNamespaceWatched(gatewayNamespace, watchNamespace, targetNS) {
+		return nil, time.Time{}, nil
+	}
+	var policies []v1.SSHAccessPolicy
+	var cached bool
+	if policyCache != nil {
+		policies, cached = policyCache[targetNS]
+	}
+	if !cached {
+		list := &v1.SSHAccessPolicyList{}
+		if err := c.List(ctx, list, client.InNamespace(targetNS)); err != nil {
+			return nil, time.Time{}, err
+		}
+		policies = list.Items
+		slices.SortFunc(policies, func(a, b v1.SSHAccessPolicy) int {
+			return strings.Compare(a.Name, b.Name)
+		})
+		if policyCache != nil {
+			policyCache[targetNS] = policies
+		}
+	}
+	if depRec != nil || depCache != nil {
+		var st depState
+		var haveState bool
+		if depCache != nil {
+			st, haveState = depCache.accessPolicies[targetNS]
+		}
+		if !haveState {
+			st = computeAccessPolicyNamespaceState(policies)
+			if depCache != nil {
+				depCache.accessPolicies[targetNS] = st
+			}
+		}
+		depRec.add(depKindAccessPolicyNamespace, types.NamespacedName{Namespace: targetNS}, st)
+	}
+	if len(policies) == 0 {
+		return nil, time.Time{}, nil
+	}
+	var out []sshgateway.AccessPolicy
+	var nextExpiry time.Time
+	for i := range policies {
+		pol := &policies[i]
+		if !pol.DeletionTimestamp.IsZero() || pol.Spec.Disabled {
+			continue
+		}
+		if !accessPolicyAppliesToService(pol, svcName) {
+			continue
+		}
+		ev := evaluateAccessPolicy(pol, now)
+		nextExpiry = earlierNonZeroTime(nextExpiry, ev.nextExpiry)
+		if !ev.policy.AllowListMode && len(ev.policy.AllowedCIDRs) == 0 && len(ev.policy.DeniedCIDRs) == 0 {
+			continue
+		}
+		out = append(out, ev.policy)
+	}
+	return out, nextExpiry, nil
 }
 
 func resolveRuleBackend(
@@ -1765,6 +1858,19 @@ func routesForReferenceGrant(ctx context.Context, c client.Reader, obj client.Ob
 		client.MatchingFields{indexRouteBackendNamespace: obj.GetNamespace()},
 	); err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to list SSHRoutes for SSHReferenceGrant")
+		return nil
+	}
+	return list.Items
+}
+
+// routesForAccessPolicy returns all SSHRoutes targeting a backend (same-ns or
+// cross-ns) in the namespace of obj via indexRouteAllBackendNamespaces.
+func routesForAccessPolicy(ctx context.Context, c client.Reader, obj client.Object) []v1.SSHRoute {
+	list := &v1.SSHRouteList{}
+	if err := c.List(ctx, list,
+		client.MatchingFields{indexRouteAllBackendNamespaces: obj.GetNamespace()},
+	); err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to list SSHRoutes for SSHAccessPolicy")
 		return nil
 	}
 	return list.Items

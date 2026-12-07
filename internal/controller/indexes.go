@@ -26,12 +26,13 @@ import (
 )
 
 const (
-	indexRouteBackend           = "spec.rules.backendRefs.name"
-	indexRouteParent            = "spec.parentRefs.gateway"
-	indexRouteUsername          = "spec.rules.matches.username"
-	indexRouteBackendNamespace  = "spec.rules.backendRefs.namespace"
-	indexRouteAuthKeysConfigMap = "spec.rules.authorizedKeysFrom.configMapRef"
-	indexRouteAuthKeysSecret    = "spec.rules.authorizedKeysFrom.secretRef"
+	indexRouteBackend              = "spec.rules.backendRefs.name"
+	indexRouteParent               = "spec.parentRefs.gateway"
+	indexRouteUsername             = "spec.rules.matches.username"
+	indexRouteBackendNamespace     = "spec.rules.backendRefs.namespace"
+	indexRouteAllBackendNamespaces = "spec.rules.backendRefs.allNamespaces"
+	indexRouteAuthKeysConfigMap    = "spec.rules.authorizedKeysFrom.configMapRef"
+	indexRouteAuthKeysSecret       = "spec.rules.authorizedKeysFrom.secretRef"
 )
 
 func backendKey(namespace, name string) string {
@@ -109,6 +110,23 @@ func routeBackendNamespaceIndexFunc(obj client.Object) []string {
 	return keys
 }
 
+func routeAllBackendNamespacesIndexFunc(obj client.Object) []string {
+	route, ok := obj.(*v1.SSHRoute)
+	if !ok || len(route.Spec.Rules) == 0 {
+		return nil
+	}
+	var keys []string
+	for i := range route.Spec.Rules {
+		for _, ref := range route.Spec.Rules[i].BackendRefs {
+			bNS := backendNamespace(route.Namespace, ref)
+			if bNS != "" && !slices.Contains(keys, bNS) {
+				keys = append(keys, bNS)
+			}
+		}
+	}
+	return keys
+}
+
 func routeAuthKeysConfigMapIndexFunc(obj client.Object) []string {
 	route, ok := obj.(*v1.SSHRoute)
 	if !ok || len(route.Spec.Rules) == 0 {
@@ -161,6 +179,7 @@ func SetupIndexes(ctx context.Context, indexer client.FieldIndexer, gatewayNames
 		{indexRouteParent, routeParentIndexFunc(gatewayNamespace)},
 		{indexRouteUsername, routeUsernameIndexFunc},
 		{indexRouteBackendNamespace, routeBackendNamespaceIndexFunc},
+		{indexRouteAllBackendNamespaces, routeAllBackendNamespacesIndexFunc},
 		{indexRouteAuthKeysConfigMap, routeAuthKeysConfigMapIndexFunc},
 		{indexRouteAuthKeysSecret, routeAuthKeysSecretIndexFunc},
 	}

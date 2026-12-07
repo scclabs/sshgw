@@ -26,6 +26,7 @@ rules:
 - apiGroups:
   - sshgw.scclabs.dev
   resources:
+  - sshaccesspolicies
   - sshgatewayclasses
   - sshgateways
   - sshreferencegrants
@@ -37,6 +38,7 @@ rules:
 - apiGroups:
   - sshgw.scclabs.dev
   resources:
+  - sshaccesspolicies/status
   - sshgatewayclasses/status
   - sshgateways/status
   - sshroutes/status

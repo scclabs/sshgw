@@ -43,8 +43,18 @@ spec:
   #   minAvailable: 1
   # --- Optional SSH tuning, observability & security ---
   # logLevel: info
-  # loginGraceTime: 30s
+  # loginGraceTime: 10s
   # bannerText: "Authorized access only.\n"
+  # allowedCIDRs:
+  #   - 203.0.113.0/24
+  # deniedCIDRs:
+  #   - 192.0.2.0/24
+  # rateLimit:
+  #   enabled: true
+  #   maxConnections: 20
+  #   window: 1m
+  #   maxTrackedIPs: 8192
+  #   ignoreIPs: [10.0.0.0/8]
   # metrics:
   #   enabled: true
   #   port: 9000
