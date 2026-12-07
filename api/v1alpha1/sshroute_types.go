@@ -38,18 +38,53 @@ type ParentReference struct {
 type SSHRouteMatch struct {
 	// username the client logs in as. The gateway routes on this name, so it
 	// must be unique across the routes of a gateway.
+	// +kubebuilder:validation:MaxLength=32
 	// +kubebuilder:validation:Pattern=`^[a-z_][a-z0-9_-]{0,31}$`
 	Username string `json:"username"`
 }
 
+// SSHObjectKeySelector selects a key from a ConfigMap or Secret in the
+// SSHRoute's namespace.
+type SSHObjectKeySelector struct {
+	// name of the ConfigMap or Secret in the same namespace as the SSHRoute.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name"`
+	// key in the ConfigMap or Secret data holding an authorized_keys block.
+	// Defaults to "authorized_keys".
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:default=authorized_keys
+	// +optional
+	Key string `json:"key,omitempty"`
+}
+
+// SSHAuthorizedKeysSource references a ConfigMap or Secret key containing
+// OpenSSH public keys (one per line, blank lines and '#' comments ignored).
+// +kubebuilder:validation:XValidation:rule="has(self.configMapRef) != has(self.secretRef)",message="exactly one of configMapRef or secretRef must be set"
+type SSHAuthorizedKeysSource struct {
+	// configMapRef selects a key from a ConfigMap in the SSHRoute's namespace.
+	// +optional
+	ConfigMapRef *SSHObjectKeySelector `json:"configMapRef,omitempty"`
+	// secretRef selects a key from a Secret in the SSHRoute's namespace.
+	// +optional
+	SecretRef *SSHObjectKeySelector `json:"secretRef,omitempty"`
+}
+
 // SSHBackendRef is the Service a matched connection is forwarded to.
 type SSHBackendRef struct {
-	// name of the Service in the route's namespace that exposes an sshd. When
-	// hostKey is omitted, the Secret <name>-hostkey holds the SSH host key of
+	// name of the Service that exposes an sshd. When hostKey is omitted, the
+	// Secret <name>-hostkey in the backend namespace holds the SSH host key of
 	// that sshd and the gateway pins it.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	Name string `json:"name"`
+	// namespace of the backend Service. Defaults to the SSHRoute's namespace.
+	// Cross-namespace references require a matching SSHReferenceGrant in the
+	// target namespace.
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +kubebuilder:validation:MaxLength=63
+	// +optional
+	Namespace *string `json:"namespace,omitempty"`
 	// port of the sshd behind the Service. Defaults to 22.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
@@ -68,18 +103,27 @@ type SSHBackendRef struct {
 }
 
 // SSHRouteRule forwards the connections of some usernames to a backend.
+// +kubebuilder:validation:XValidation:rule="(has(self.authorizedKeys) && size(self.authorizedKeys) > 0) || (has(self.authorizedKeysFrom) && size(self.authorizedKeysFrom) > 0)",message="at least one of authorizedKeys or authorizedKeysFrom must be non-empty"
+// +kubebuilder:validation:XValidation:rule="!has(self.matches) || self.matches.all(m, self.matches.exists_one(n, n.username == m.username))",message="matches must not contain duplicate usernames"
 type SSHRouteRule struct {
 	// matches are the usernames the rule answers to.
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=16
 	Matches []SSHRouteMatch `json:"matches"`
-	// authorizedKeys are the OpenSSH public keys allowed to log in as the
-	// matched usernames. Passwords are never offered, so at least one key is
-	// required. Keys with options (from=, command=) and certificates are
-	// rejected.
-	// +kubebuilder:validation:MinItems=1
+	// authorizedKeys are inline OpenSSH public keys allowed to log in as the
+	// matched usernames. Passwords are never offered, so at least one key must
+	// be provided via authorizedKeys or authorizedKeysFrom. Keys with options
+	// (from=, command=) and certificates are rejected.
 	// +kubebuilder:validation:MaxItems=64
-	AuthorizedKeys []string `json:"authorizedKeys"`
+	// +kubebuilder:validation:items:MaxLength=16384
+	// +kubebuilder:validation:items:Pattern=`^[^\r\n]*$`
+	// +optional
+	AuthorizedKeys []string `json:"authorizedKeys,omitempty"`
+	// authorizedKeysFrom references ConfigMaps or Secrets in the route's
+	// namespace containing OpenSSH public keys (one per line).
+	// +kubebuilder:validation:MaxItems=16
+	// +optional
+	AuthorizedKeysFrom []SSHAuthorizedKeysSource `json:"authorizedKeysFrom,omitempty"`
 	// allowedCIDRs restricts incoming client source IPs/CIDRs via OpenSSH
 	// authorized_keys `from=` patterns. Empty allows all sources not in deniedCIDRs.
 	// +optional
@@ -94,6 +138,10 @@ type SSHRouteRule struct {
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=1
 	BackendRefs []SSHBackendRef `json:"backendRefs"`
+	// disabled temporarily excludes this rule from the gateway routing table
+	// without deleting it.
+	// +optional
+	Disabled bool `json:"disabled,omitempty"`
 }
 
 // SSHRouteSpec defines the desired state of SSHRoute.
@@ -106,6 +154,12 @@ type SSHRouteSpec struct {
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=16
 	Rules []SSHRouteRule `json:"rules"`
+	// disabled temporarily suspends the entire route without deleting it.
+	// +optional
+	Disabled bool `json:"disabled,omitempty"`
+	// expiresAt automatically suspends the route once the timestamp passes.
+	// +optional
+	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 }
 
 // RouteParentStatus is the status of a route on one parent gateway.
@@ -144,9 +198,10 @@ type SSHRouteStatus struct {
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.parents[0].conditions[?(@.type=='Accepted')].status`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
-// SSHRoute attaches SSH connections to a backend Service in its namespace,
-// modelled on the Gateway API routes. It lets an SSH client with one of the
-// listed keys log in to the sshd behind the Service.
+// SSHRoute attaches SSH connections to a backend Service (in its namespace, or
+// in another namespace permitted by an SSHReferenceGrant), modelled on the
+// Gateway API routes. It lets an SSH client with one of the listed keys log in
+// to the sshd behind the Service.
 type SSHRoute struct {
 	metav1.TypeMeta `json:",inline"`
 

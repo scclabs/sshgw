@@ -167,8 +167,10 @@ func main() {
 		os.Exit(1)
 	}
 
+	recorder := mgr.GetEventRecorder("sshgw")
 	if err := (&controller.SSHGatewayClassReconciler{
-		Client: mgr.GetClient(),
+		Client:   mgr.GetClient(),
+		Recorder: recorder,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "sshgatewayclass")
 		os.Exit(1)
@@ -178,6 +180,7 @@ func main() {
 		Scheme:           mgr.GetScheme(),
 		GatewayNamespace: gatewayNamespace,
 		GatewayImage:     gatewayImage,
+		Recorder:         recorder,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "sshgateway")
 		os.Exit(1)
@@ -187,6 +190,7 @@ func main() {
 		Scheme:                  mgr.GetScheme(),
 		GatewayNamespace:        gatewayNamespace,
 		MaxConcurrentReconciles: maxConcurrentReconciles,
+		Recorder:                recorder,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "sshroute")
 		os.Exit(1)

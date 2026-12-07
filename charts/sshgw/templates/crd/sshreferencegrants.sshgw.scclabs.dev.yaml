@@ -1,0 +1,134 @@
+{{- if .Values.crd.enabled }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    {{- if .Values.crd.keep }}
+    "helm.sh/resource-policy": keep
+    {{- end }}
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: sshreferencegrants.sshgw.scclabs.dev
+spec:
+  group: sshgw.scclabs.dev
+  names:
+    categories:
+    - sshgw
+    kind: SSHReferenceGrant
+    listKind: SSHReferenceGrantList
+    plural: sshreferencegrants
+    shortNames:
+    - srg
+    singular: sshreferencegrant
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SSHReferenceGrant permits SSHRoutes in other namespaces to reference backend
+          Services in this grant's namespace, modelled on the Gateway API ReferenceGrant.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of SSHReferenceGrant
+            properties:
+              from:
+                description: |-
+                  from describes the trusted namespaces and kinds that may reference the
+                  targets listed in to.
+                items:
+                  description: |-
+                    SSHReferenceGrantFrom describes the trusted referrers allowed to reference
+                    target resources in this grant's namespace.
+                  properties:
+                    group:
+                      description: group is the API group of the referent. Only sshgw.scclabs.dev
+                        is supported.
+                      enum:
+                      - sshgw.scclabs.dev
+                      type: string
+                    kind:
+                      description: kind is the kind of the referent. Only SSHRoute
+                        is supported.
+                      enum:
+                      - SSHRoute
+                      type: string
+                    namespace:
+                      description: namespace is the namespace of the referent SSHRoutes.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                  required:
+                  - group
+                  - kind
+                  - namespace
+                  type: object
+                maxItems: 16
+                minItems: 1
+                type: array
+              to:
+                description: |-
+                  to describes the resources in this grant's namespace that may be referenced
+                  by the referrers listed in from.
+                items:
+                  description: |-
+                    SSHReferenceGrantTo describes the target resources in this grant's namespace
+                    that may be referenced by trusted referrers.
+                  properties:
+                    group:
+                      description: |-
+                        group is the API group of the target resource. Must be "" (the core API
+                        group) for Services.
+                      enum:
+                      - ""
+                      type: string
+                    kind:
+                      description: kind is the kind of the target resource. Only Service
+                        is supported.
+                      enum:
+                      - Service
+                      type: string
+                    name:
+                      description: |-
+                        name optionally restricts the grant to a single Service name. When
+                        omitted or empty, all Services in the grant's namespace are permitted.
+                      maxLength: 63
+                      type: string
+                  required:
+                  - kind
+                  type: object
+                maxItems: 16
+                minItems: 1
+                type: array
+            required:
+            - from
+            - to
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources: {}
+{{- end }}

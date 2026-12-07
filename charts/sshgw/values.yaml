@@ -126,7 +126,7 @@ gateway:
 
   ## The sshpiper image that serves each SSHGateway.
   ##
-  image: ghcr.io/tg123/sshpiperd:full-v1.6.1
+  image: ghcr.io/tg123/sshpiperd:full-v1.6.3
 
 ## Optional default SSHGatewayClass created by the chart.
 ## Disabled by default because CRDs live in templates/crd/ and a fresh Helm
@@ -212,9 +212,28 @@ prometheus:
   ##
   # annotations: {}
 
+  ## Optional ServiceMonitor for data-plane SSHGateway metrics Services
+  ## (sshgw-<gateway>-metrics in gateway.namespace, created when
+  ## SSHGateway.spec.metrics.enabled=true).
+  ## Requires prometheus-operator to be installed in the cluster.
+  ##
+  gatewayMonitor:
+    enabled: false
+
+    ## Scrape interval (optional; Prometheus default applies when unset)
+    ##
+    # interval: 30s
+
+    ## Custom ServiceMonitor labels
+    ##
+    # labels: {}
+
+    ## Custom ServiceMonitor annotations
+    ##
+    # annotations: {}
+
 ## Network policies for controlling traffic flow.
 ## Enable to restrict ingress to the controller manager.
 ##
 networkPolicy:
   enabled: false
-

@@ -17,7 +17,6 @@ limitations under the License.
 package controller
 
 import (
-	"context"
 	"slices"
 	"testing"
 	"time"
@@ -39,7 +38,11 @@ import (
 	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
 
-const testAliceUser = "alice"
+const (
+	testAliceUser      = "alice"
+	kindSSHGateway     = "SSHGateway"
+	testOlderRouteName = "older"
+)
 
 func newTestFakeClient(t *testing.T, objs ...client.Object) client.Client {
 	t.Helper()
@@ -56,6 +59,9 @@ func newTestFakeClient(t *testing.T, objs ...client.Object) client.Client {
 		WithIndex(&v1.SSHRoute{}, indexRouteBackend, routeBackendIndexFunc).
 		WithIndex(&v1.SSHRoute{}, indexRouteParent, routeParentIndexFunc(configNamespace)).
 		WithIndex(&v1.SSHRoute{}, indexRouteUsername, routeUsernameIndexFunc).
+		WithIndex(&v1.SSHRoute{}, indexRouteBackendNamespace, routeBackendNamespaceIndexFunc).
+		WithIndex(&v1.SSHRoute{}, indexRouteAuthKeysConfigMap, routeAuthKeysConfigMapIndexFunc).
+		WithIndex(&v1.SSHRoute{}, indexRouteAuthKeysSecret, routeAuthKeysSecretIndexFunc).
 		WithStatusSubresource(&v1.SSHGatewayClass{}, &v1.SSHGateway{}, &v1.SSHRoute{}).
 		Build()
 }
@@ -65,7 +71,10 @@ func TestExternalNameServiceRejectedAsSSRFVector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const tenantNS = "tenant-evil"
+	const (
+		tenantNS = "tenant-evil"
+		evilSvc  = "evil-cname"
+	)
 
 	gw := &v1.SSHGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: sshGatewayName, Namespace: configNamespace},
@@ -85,7 +94,7 @@ func TestExternalNameServiceRejectedAsSSRFVector(t *testing.T) {
 			Rules: []v1.SSHRouteRule{{
 				Matches:        []v1.SSHRouteMatch{{Username: "attacker"}},
 				AuthorizedKeys: []string{pub},
-				BackendRefs:    []v1.SSHBackendRef{{Name: "evil-cname", Port: 22, Username: "root"}},
+				BackendRefs:    []v1.SSHBackendRef{{Name: evilSvc, Port: 22, Username: "root"}},
 			}},
 		},
 	}
@@ -97,24 +106,25 @@ func TestExternalNameServiceRejectedAsSSRFVector(t *testing.T) {
 		gw,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tenantNS}},
 		&corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{Name: "evil-cname", Namespace: tenantNS},
+			ObjectMeta: metav1.ObjectMeta{Name: evilSvc, Namespace: tenantNS},
 			Spec: corev1.ServiceSpec{
 				Type:         corev1.ServiceTypeExternalName,
 				ExternalName: "kubernetes.default.svc.cluster.local",
 			},
 		},
 		&corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret("evil-cname"), Namespace: tenantNS},
+			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(evilSvc), Namespace: tenantNS},
 			Type:       corev1.SecretTypeOpaque,
 			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
 		},
 		route,
 	)
 
-	plan, _, err := planSSHGateway(context.Background(), cl, configNamespace, gw)
+	planRes, err := planSSHGateway(t.Context(), cl, configNamespace, gw, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
+	plan := planRes.plan
 	if len(plan.Config.Pipes) != 0 {
 		t.Fatalf("expected 0 pipes for ExternalName Service, got %+v", plan.Config.Pipes)
 	}
@@ -135,7 +145,7 @@ func TestAdmitsMissingNamespaceWithEmptySelectorDenied(t *testing.T) {
 			},
 		},
 	}
-	ok, err := admits(context.Background(), cl, listener, configNamespace, "non-existent-ns")
+	ok, err := admits(t.Context(), cl, listener, configNamespace, "non-existent-ns")
 	if err != nil {
 		t.Fatalf("admits() error = %v", err)
 	}
@@ -185,7 +195,15 @@ func TestSSHPiperDeploymentSecurityHardening(t *testing.T) {
 	gw := &v1.SSHGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: sshGatewayName, Namespace: configNamespace},
 	}
-	deploy := sshpiperDeployment(gw, "sshgw-main", sshgateway.DefaultGatewayImage, 2222, "sshgw-main-hostkey")
+	gwName := naming.SSHGatewayName(sshGatewayName)
+	deploy := sshpiperDeployment(
+		gw,
+		gwName,
+		sshgateway.DefaultGatewayImage,
+		validatedGatewayConfig{listener: v1.SSHListener{Name: sshPortName, Port: 2222}},
+		naming.SSHHostKeySecret(gwName),
+		1,
+	)
 	podSpec := deploy.Spec.Template.Spec
 
 	if podSpec.AutomountServiceAccountToken == nil || *podSpec.AutomountServiceAccountToken {
@@ -219,6 +237,7 @@ func TestSSHPiperDeploymentSecurityHardening(t *testing.T) {
 
 func TestCacheTransformStripsSensitivePayloads(t *testing.T) {
 	secTransform := transformSecret(configNamespace)
+	cmTransform := transformConfigMap(configNamespace)
 
 	unrelated := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
@@ -259,7 +278,7 @@ func TestCacheTransformStripsSensitivePayloads(t *testing.T) {
 		t.Fatalf("hostkey secret data = %v, want only %s", outHostSec.Data, sshgateway.SSHHostKeyKey)
 	}
 
-	cmObj, err := transformConfigMap(&corev1.ConfigMap{
+	cmObj, err := cmTransform(&corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: "kube-root-ca.crt", Namespace: configNamespace},
 		Data:       map[string]string{"ca.crt": "cert-pem"},
 	})
@@ -272,9 +291,9 @@ func TestCacheTransformStripsSensitivePayloads(t *testing.T) {
 
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:          "sshgw-main",
+			Name:          naming.SSHGatewayName(sshGatewayName),
 			Namespace:     configNamespace,
-			ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "sshgw"}},
+			ManagedFields: []metav1.ManagedFieldsEntry{{Manager: naming.ManagedBy}},
 			Annotations:   map[string]string{lastAppliedAnnotation: "huge"},
 		},
 	}
@@ -294,7 +313,6 @@ func TestUsernameConflictResolutionCascade(t *testing.T) {
 	}
 	const ns = testTenantNS
 	const newerName = "newer"
-	const backendSvc = "sshd"
 
 	gw := &v1.SSHGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: sshGatewayName, Namespace: configNamespace},
@@ -308,13 +326,13 @@ func TestUsernameConflictResolutionCascade(t *testing.T) {
 		},
 	}
 	older := &v1.SSHRoute{
-		ObjectMeta: metav1.ObjectMeta{Name: "older", Namespace: ns, CreationTimestamp: metav1.NewTime(time.Unix(10, 0))},
+		ObjectMeta: metav1.ObjectMeta{Name: testOlderRouteName, Namespace: ns, CreationTimestamp: metav1.NewTime(time.Unix(10, 0))},
 		Spec: v1.SSHRouteSpec{
 			ParentRefs: []v1.ParentReference{{Name: sshGatewayName}},
 			Rules: []v1.SSHRouteRule{{
 				Matches:        []v1.SSHRouteMatch{{Username: testAliceUser}},
 				AuthorizedKeys: []string{pub},
-				BackendRefs:    []v1.SSHBackendRef{{Name: backendSvc, Username: testBackendUser}},
+				BackendRefs:    []v1.SSHBackendRef{{Name: testBackendSvc, Username: testBackendUser}},
 			}},
 		},
 	}
@@ -325,7 +343,7 @@ func TestUsernameConflictResolutionCascade(t *testing.T) {
 			Rules: []v1.SSHRouteRule{{
 				Matches:        []v1.SSHRouteMatch{{Username: testAliceUser}},
 				AuthorizedKeys: []string{pub},
-				BackendRefs:    []v1.SSHBackendRef{{Name: backendSvc, Username: testBackendUser}},
+				BackendRefs:    []v1.SSHBackendRef{{Name: testBackendSvc, Username: testBackendUser}},
 			}},
 		},
 	}
@@ -336,9 +354,9 @@ func TestUsernameConflictResolutionCascade(t *testing.T) {
 		},
 		gw,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: backendSvc, Namespace: ns}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: ns}},
 		&corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: "sshd-hostkey", Namespace: ns},
+			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: ns},
 			Type:       corev1.SecretTypeOpaque,
 			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
 		},
@@ -346,13 +364,13 @@ func TestUsernameConflictResolutionCascade(t *testing.T) {
 	)
 
 	r := &SSHRouteReconciler{Client: cl, Scheme: cl.Scheme(), GatewayNamespace: configNamespace}
-	ctx := context.Background()
+	testCtx := t.Context()
 
-	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: newerName}}); err != nil {
+	if _, err := r.Reconcile(testCtx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: newerName}}); err != nil {
 		t.Fatal(err)
 	}
 	gotNewer := &v1.SSHRoute{}
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: newerName}, gotNewer); err != nil {
+	if err := cl.Get(testCtx, types.NamespacedName{Namespace: ns, Name: newerName}, gotNewer); err != nil {
 		t.Fatal(err)
 	}
 	c := meta.FindStatusCondition(gotNewer.Status.Parents[0].Conditions, v1.SSHConditionAccepted)
@@ -361,13 +379,13 @@ func TestUsernameConflictResolutionCascade(t *testing.T) {
 	}
 
 	// Deleting older must allow newer to claim "alice" cleanly on reconcile.
-	if err := cl.Delete(ctx, older); err != nil {
+	if err := cl.Delete(testCtx, older); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: newerName}}); err != nil {
+	if _, err := r.Reconcile(testCtx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: newerName}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: newerName}, gotNewer); err != nil {
+	if err := cl.Get(testCtx, types.NamespacedName{Namespace: ns, Name: newerName}, gotNewer); err != nil {
 		t.Fatal(err)
 	}
 	c = meta.FindStatusCondition(gotNewer.Status.Parents[0].Conditions, v1.SSHConditionAccepted)
@@ -380,7 +398,7 @@ func TestGatewayOwnedServicePredicateDetectsSpecDrift(t *testing.T) {
 	pred := gatewayOwnedServicePredicate()
 	base := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "sshgw-main",
+			Name:      naming.SSHGatewayName(sshGatewayName),
 			Namespace: configNamespace,
 			Labels:    map[string]string{naming.LabelManagedBy: naming.ManagedBy},
 		},
@@ -408,10 +426,18 @@ func TestDeploymentMatchesDetectsTemplateAndContainerDrift(t *testing.T) {
 	gw := &v1.SSHGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: sshGatewayName, Namespace: configNamespace, UID: "gw-uid"},
 	}
-	desired := sshpiperDeployment(gw, "sshgw-main", sshgateway.DefaultGatewayImage, 2222, "sshgw-main-hostkey")
+	gwName := naming.SSHGatewayName(sshGatewayName)
+	desired := sshpiperDeployment(
+		gw,
+		gwName,
+		sshgateway.DefaultGatewayImage,
+		validatedGatewayConfig{listener: v1.SSHListener{Name: sshPortName, Port: 2222}},
+		naming.SSHHostKeySecret(gwName),
+		1,
+	)
 	desired.OwnerReferences = []metav1.OwnerReference{{
 		APIVersion: v1.GroupVersion.String(),
-		Kind:       "SSHGateway",
+		Kind:       kindSSHGateway,
 		Name:       gw.Name,
 		UID:        gw.UID,
 		Controller: new(true),
@@ -440,7 +466,7 @@ func TestDeploymentMatchesDetectsTemplateAndContainerDrift(t *testing.T) {
 	}
 
 	driftLabels := desired.DeepCopy()
-	driftLabels.Spec.Template.Labels["tampered"] = "true"
+	driftLabels.Spec.Template.Labels["tampered"] = "yes"
 	if deploymentMatches(gw, driftLabels, desired) {
 		t.Fatal("deploymentMatches() missed PodTemplate Labels drift")
 	}
@@ -473,13 +499,13 @@ func TestGatewayClassReconcilerAndOptionalGatewayClassName(t *testing.T) {
 	}
 	cl := newTestFakeClient(t, owned, foreign)
 	r := &SSHGatewayClassReconciler{Client: cl}
-	ctx := context.Background()
+	testCtx := t.Context()
 
-	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: ownedClassName}}); err != nil {
+	if _, err := r.Reconcile(testCtx, ctrl.Request{NamespacedName: types.NamespacedName{Name: ownedClassName}}); err != nil {
 		t.Fatal(err)
 	}
 	gotOwned := &v1.SSHGatewayClass{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: ownedClassName}, gotOwned); err != nil {
+	if err := cl.Get(testCtx, types.NamespacedName{Name: ownedClassName}, gotOwned); err != nil {
 		t.Fatal(err)
 	}
 	c := meta.FindStatusCondition(gotOwned.Status.Conditions, v1.SSHConditionAccepted)
@@ -487,11 +513,11 @@ func TestGatewayClassReconcilerAndOptionalGatewayClassName(t *testing.T) {
 		t.Fatalf("owned class condition = %+v, want Accepted=True", c)
 	}
 
-	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: foreignClassName}}); err != nil {
+	if _, err := r.Reconcile(testCtx, ctrl.Request{NamespacedName: types.NamespacedName{Name: foreignClassName}}); err != nil {
 		t.Fatal(err)
 	}
 	gotForeign := &v1.SSHGatewayClass{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: foreignClassName}, gotForeign); err != nil {
+	if err := cl.Get(testCtx, types.NamespacedName{Name: foreignClassName}, gotForeign); err != nil {
 		t.Fatal(err)
 	}
 	if len(gotForeign.Status.Conditions) != 0 {
@@ -499,7 +525,7 @@ func TestGatewayClassReconcilerAndOptionalGatewayClassName(t *testing.T) {
 	}
 
 	// Empty gatewayClassName defaults to this controller.
-	ok, err := ownsClass(ctx, cl, "")
+	ok, err := ownsClass(testCtx, cl, "")
 	if err != nil || !ok {
 		t.Fatalf("ownsClass('') = (%v, %v), want (true, nil)", ok, err)
 	}
@@ -508,7 +534,7 @@ func TestGatewayClassReconcilerAndOptionalGatewayClassName(t *testing.T) {
 func TestConflictingRoutesUpdateEventEnqueuesRemovedUsername(t *testing.T) {
 	const ns = testTenantNS
 	oldRoute := &v1.SSHRoute{
-		ObjectMeta: metav1.ObjectMeta{Name: "older", Namespace: ns},
+		ObjectMeta: metav1.ObjectMeta{Name: testOlderRouteName, Namespace: ns},
 		Spec: v1.SSHRouteSpec{
 			ParentRefs: []v1.ParentReference{{Name: sshGatewayName}},
 			Rules: []v1.SSHRouteRule{{
@@ -530,7 +556,7 @@ func TestConflictingRoutesUpdateEventEnqueuesRemovedUsername(t *testing.T) {
 	}
 	cl := newTestFakeClient(t, newRoute, contending)
 
-	reqs := conflictingRoutes(context.Background(), cl, oldRoute, newRoute)
+	reqs := conflictingRoutes(t.Context(), cl, oldRoute, newRoute)
 	want := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "contender"}}
 	if !slices.Contains(reqs, want) {
 		t.Fatalf("conflictingRoutes(old, new) = %v, want %v", reqs, want)

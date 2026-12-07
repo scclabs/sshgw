@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	corev1 "k8s.io/api/core/v1"
@@ -45,6 +46,13 @@ import (
 // the routes attached to it, and the status of a route is the plan's verdict on it,
 // so both controllers run the same functions over the same cluster state.
 
+const (
+	hostKeySecretSuffix  = "-hostkey"
+	kindSSHRoute         = "SSHRoute"
+	kindService          = "Service"
+	expiryRequeueCushion = 100 * time.Millisecond
+)
+
 // parentVerdict is what one parentRef of an SSHRoute means for the route.
 type parentVerdict struct {
 	gateway types.NamespacedName
@@ -62,6 +70,18 @@ type resolvedBackend struct {
 	hostKey ssh.PublicKey
 }
 
+type resolvedAuthKeys struct {
+	keys      []string
+	sourceErr string
+	parseErr  string
+}
+
+type gatewayPlanResult struct {
+	plan              sshgateway.Plan
+	nextExpiry        time.Time
+	backendNamespaces []string
+}
+
 // parentGateway is the SSHGateway a parentRef names. Gateways live in the
 // gateway namespace, which is the default.
 func parentGateway(ref v1.ParentReference, gatewayNamespace string) types.NamespacedName {
@@ -70,6 +90,33 @@ func parentGateway(ref v1.ParentReference, gatewayNamespace string) types.Namesp
 		ns = *ref.Namespace
 	}
 	return types.NamespacedName{Namespace: ns, Name: ref.Name}
+}
+
+func backendNamespace(routeNS string, ref v1.SSHBackendRef) string {
+	if ref.Namespace != nil && *ref.Namespace != "" {
+		return *ref.Namespace
+	}
+	return routeNS
+}
+
+// validateAllowedRoutes validates the listener's allowedRoutes.namespaces.selector
+// configuration, returning the compiled selector when From is Selector.
+func validateAllowedRoutes(listener v1.SSHListener) (labels.Selector, error) {
+	if listener.AllowedRoutes == nil || listener.AllowedRoutes.Namespaces == nil {
+		return nil, nil
+	}
+	namespaces := listener.AllowedRoutes.Namespaces
+	if namespaces.From != v1.RouteNamespacesSelector {
+		return nil, nil
+	}
+	if namespaces.Selector == nil {
+		return nil, fmt.Errorf("allowedRoutes.namespaces.selector is required when from is Selector")
+	}
+	sel, err := metav1.LabelSelectorAsSelector(namespaces.Selector)
+	if err != nil {
+		return nil, fmt.Errorf("invalid allowedRoutes.namespaces.selector: %w", err)
+	}
+	return sel, nil
 }
 
 // resolveParent works out whether route may attach to the gateway ref names.
@@ -99,14 +146,6 @@ func resolveParent(
 	v.gw = gw
 	if gw.Namespace != gatewayNamespace {
 		v.reason, v.message = v1.SSHReasonNoMatchingParent, "SSHGateways are served in the gateway namespace only"
-		return v, nil
-	}
-	served, err := servedGateway(ctx, c, gatewayNamespace)
-	if err != nil {
-		return parentVerdict{}, err
-	}
-	if served == nil || served.Name != gw.Name {
-		v.reason, v.message = v1.SSHReasonNoMatchingParent, "the gateway namespace is served by another SSHGateway"
 		return v, nil
 	}
 	if len(gw.Spec.Listeners) == 0 {
@@ -202,70 +241,71 @@ func ownsClass(ctx context.Context, c client.Reader, class string) (bool, error)
 	return sc.Spec.ControllerName == v1.SSHGatewayControllerName, nil
 }
 
-// servedGateway is the SSHGateway that serves the gateway namespace: the first
-// created of the gateways of this controller. One sshpiper serves the routes
-// of its namespace, so a second gateway would also serve the first one's routes.
-func servedGateway(ctx context.Context, c client.Reader, gatewayNamespace string) (*v1.SSHGateway, error) {
-	list := &v1.SSHGatewayList{}
-	if err := c.List(ctx, list, client.InNamespace(gatewayNamespace)); err != nil {
-		return nil, err
+func routeExpiryState(route *v1.SSHRoute, now time.Time) (expired bool, expiredAt, nextExpiry time.Time) {
+	if route.Spec.ExpiresAt == nil {
+		return false, time.Time{}, time.Time{}
 	}
-	slices.SortFunc(list.Items, func(a, b v1.SSHGateway) int {
-		return cmp.Or(
-			a.CreationTimestamp.Compare(b.CreationTimestamp.Time),
-			strings.Compare(a.Name, b.Name),
-		)
-	})
-	for i := range list.Items {
-		gw := &list.Items[i]
-		if !gw.DeletionTimestamp.IsZero() {
-			continue
-		}
-		ours, err := ownsClass(ctx, c, gw.Spec.GatewayClassName)
-		if err != nil {
-			return nil, err
-		}
-		if ours {
-			return gw, nil
-		}
+	exp := route.Spec.ExpiresAt.Time
+	if !now.Before(exp) {
+		return true, exp, time.Time{}
 	}
-	return nil, nil
+	return false, time.Time{}, exp
+}
+
+func requeueDurationForExpiry(expiry, now time.Time) time.Duration {
+	if expiry.IsZero() {
+		return 0
+	}
+	return max(expiry.Sub(now), 0) + expiryRequeueCushion
+}
+
+func isUnresolvedReason(reason string) bool {
+	switch reason {
+	case sshgateway.ReasonBackendNotFound,
+		sshgateway.ReasonHostKeyNotFound,
+		sshgateway.ReasonRefNotPermitted,
+		sshgateway.ReasonAuthorizedKeysSourceNotFound:
+		return true
+	default:
+		return false
+	}
 }
 
 // planSSHGateway plans the configuration of gw from the SSHRoutes attached to
-// it. It also returns how many routes are attached. Caller must have verified
-// that gw is the active served gateway with at least one listener.
+// it. Caller must have verified that gw is in the gateway namespace with a
+// valid listener.
 func planSSHGateway(
 	ctx context.Context,
 	c client.Reader,
 	gatewayNamespace string,
 	gw *v1.SSHGateway,
-) (sshgateway.Plan, int32, error) {
+	now time.Time,
+) (gatewayPlanResult, error) {
 	if len(gw.Spec.Listeners) == 0 {
-		return sshgateway.Build(sshpiperIdentityDir+"/"+sshpiperIdentityFile, nil), 0, nil
+		return gatewayPlanResult{
+			plan: sshgateway.Build(sshpiperIdentityDir+"/"+sshpiperIdentityFile, nil),
+		}, nil
 	}
 	gwKey := client.ObjectKeyFromObject(gw)
 	routes := &v1.SSHRouteList{}
 	if err := c.List(ctx, routes, client.MatchingFields{indexRouteParent: gwKey.String()}); err != nil {
-		return sshgateway.Plan{}, 0, err
+		return gatewayPlanResult{}, err
 	}
 
 	listener := gw.Spec.Listeners[0]
-	var parsedSelector labels.Selector
-	if listener.AllowedRoutes != nil &&
-		listener.AllowedRoutes.Namespaces != nil &&
-		listener.AllowedRoutes.Namespaces.From == v1.RouteNamespacesSelector &&
-		listener.AllowedRoutes.Namespaces.Selector != nil {
-		sel, err := metav1.LabelSelectorAsSelector(listener.AllowedRoutes.Namespaces.Selector)
-		if err != nil {
-			return sshgateway.Build(sshpiperIdentityDir+"/"+sshpiperIdentityFile, nil), 0, nil
-		}
-		parsedSelector = sel
+	parsedSelector, err := validateAllowedRoutes(listener)
+	if err != nil {
+		return gatewayPlanResult{
+			plan: sshgateway.Build(sshpiperIdentityDir+"/"+sshpiperIdentityFile, nil),
+		}, nil
 	}
 
 	nsCache := make(map[string]bool, 16)
 	backendCache := make(map[string]resolvedBackend, len(routes.Items))
+	grantCache := make(map[string][]v1.SSHReferenceGrant)
+	authKeysCache := make(map[string]resolvedAuthKeys)
 	attached := make([]sshgateway.Route, 0, len(routes.Items))
+	var nextExpiry time.Time
 
 	for i := range routes.Items {
 		route := &routes.Items[i]
@@ -274,23 +314,66 @@ func planSSHGateway(
 		}
 		ok, err := admitsCached(ctx, c, listener, gw.Namespace, route.Namespace, parsedSelector, nsCache)
 		if err != nil {
-			return sshgateway.Plan{}, 0, err
+			return gatewayPlanResult{}, err
 		}
 		if !ok {
 			continue
 		}
-		rules, err := resolveRulesCached(ctx, c, route, backendCache)
-		if err != nil {
-			return sshgateway.Plan{}, 0, err
+		expired, expiredAt, futureExp := routeExpiryState(route, now)
+		if !futureExp.IsZero() && (nextExpiry.IsZero() || futureExp.Before(nextExpiry)) {
+			nextExpiry = futureExp
 		}
-		attached = append(attached, sshgateway.Route{
+		gwRoute := sshgateway.Route{
 			Namespace: route.Namespace,
 			Name:      route.Name,
 			Created:   route.CreationTimestamp.Time,
-			Rules:     rules,
-		})
+			Disabled:  route.Spec.Disabled,
+			Expired:   expired,
+			ExpiredAt: expiredAt,
+		}
+		if !route.Spec.Disabled && !expired {
+			rules, err := resolveRulesCached(ctx, c, route, backendCache, grantCache, authKeysCache)
+			if err != nil {
+				return gatewayPlanResult{}, err
+			}
+			gwRoute.Rules = rules
+		}
+		attached = append(attached, gwRoute)
 	}
-	return sshgateway.Build(sshpiperIdentityDir+"/"+sshpiperIdentityFile, attached), int32(len(attached)), nil
+
+	plan := sshgateway.Build(sshpiperIdentityDir+"/"+sshpiperIdentityFile, attached)
+	backendNS := collectAcceptedBackendNamespaces(attached, plan)
+	return gatewayPlanResult{
+		plan:              plan,
+		nextExpiry:        nextExpiry,
+		backendNamespaces: backendNS,
+	}, nil
+}
+
+func collectAcceptedBackendNamespaces(routes []sshgateway.Route, plan sshgateway.Plan) []string {
+	seen := make(map[string]struct{})
+	for _, route := range routes {
+		if _, rejected := plan.Problems[route.Namespace+"/"+route.Name]; rejected {
+			continue
+		}
+		for _, rule := range route.Rules {
+			if rule.Disabled || rule.BackendRef == "" {
+				continue
+			}
+			if ns, _, ok := strings.Cut(rule.BackendRef, "/"); ok && ns != "" {
+				seen[ns] = struct{}{}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for ns := range seen {
+		out = append(out, ns)
+	}
+	slices.Sort(out)
+	return out
 }
 
 func routeMatchesGateway(route *v1.SSHRoute, gatewayNamespace string, gwKey types.NamespacedName, listenerName string) bool {
@@ -308,46 +391,94 @@ func routeMatchesGateway(route *v1.SSHRoute, gatewayNamespace string, gwKey type
 	return false
 }
 
-// resolveRouteForGateway computes route's Problem on an admitted, served gateway
-// in O(1) when no older route contends for the same username, falling back to
-// full planSSHGateway only on username collisions.
+// resolveRouteForGateway computes route's Problem on an admitted gateway in
+// O(1) when no older route contends for the same username, falling back to
+// full planSSHGateway only on username collisions. It also returns the earliest
+// future expiry among route and any older contending routes.
 func resolveRouteForGateway(
 	ctx context.Context,
 	c client.Reader,
 	gatewayNamespace string,
 	route *v1.SSHRoute,
 	gw *v1.SSHGateway,
+	now time.Time,
 	plans map[types.NamespacedName]sshgateway.Plan,
-) (sshgateway.Problem, error) {
-	rules, err := resolveRulesCached(ctx, c, route, nil)
-	if err != nil {
-		return sshgateway.Problem{}, err
-	}
+) (sshgateway.Problem, time.Time, error) {
+	expired, expiredAt, nextExpiry := routeExpiryState(route, now)
 	gwRoute := sshgateway.Route{
 		Namespace: route.Namespace,
 		Name:      route.Name,
 		Created:   route.CreationTimestamp.Time,
-		Rules:     rules,
+		Disabled:  route.Spec.Disabled,
+		Expired:   expired,
+		ExpiredAt: expiredAt,
+	}
+	if !route.Spec.Disabled && !expired {
+		rules, err := resolveRulesCached(ctx, c, route, nil, nil, nil)
+		if err != nil {
+			return sshgateway.Problem{}, time.Time{}, err
+		}
+		gwRoute.Rules = rules
 	}
 	if p, bad := sshgateway.ValidateRoute(gwRoute); bad {
-		return p, nil
+		return p, nextExpiry, nil
 	}
 
 	gwKey := client.ObjectKeyFromObject(gw)
 	listenerName := gw.Spec.Listeners[0].Name
 	routeKey := route.Namespace + "/" + route.Name
 
+	needFullPlan, contenderExpiry, err := checkOlderContenders(
+		ctx, c, gatewayNamespace, route, gwRoute.Rules, gwKey, listenerName, now,
+	)
+	if err != nil {
+		return sshgateway.Problem{}, time.Time{}, err
+	}
+	if !contenderExpiry.IsZero() && (nextExpiry.IsZero() || contenderExpiry.Before(nextExpiry)) {
+		nextExpiry = contenderExpiry
+	}
+
+	if !needFullPlan {
+		return sshgateway.Problem{}, nextExpiry, nil
+	}
+
+	plan, ok := plans[gwKey]
+	if !ok {
+		res, err := planSSHGateway(ctx, c, gatewayNamespace, gw, now)
+		if err != nil {
+			return sshgateway.Problem{}, time.Time{}, err
+		}
+		plan = res.plan
+		plans[gwKey] = plan
+	}
+	return plan.Problems[routeKey], nextExpiry, nil
+}
+
+func checkOlderContenders(
+	ctx context.Context,
+	c client.Reader,
+	gatewayNamespace string,
+	route *v1.SSHRoute,
+	rules []sshgateway.Rule,
+	gwKey types.NamespacedName,
+	listenerName string,
+	now time.Time,
+) (bool, time.Time, error) {
 	needFullPlan := false
+	var earliestExpiry time.Time
 	seenUsers := make(map[string]struct{}, len(rules))
 	candidates := &v1.SSHRouteList{}
 	for _, rule := range rules {
+		if rule.Disabled {
+			continue
+		}
 		for _, u := range rule.Usernames {
 			if _, ok := seenUsers[u]; ok {
 				continue
 			}
 			seenUsers[u] = struct{}{}
 			if err := c.List(ctx, candidates, client.MatchingFields{indexRouteUsername: u}); err != nil {
-				return sshgateway.Problem{}, err
+				return false, time.Time{}, err
 			}
 			for i := range candidates.Items {
 				other := &candidates.Items[i]
@@ -359,31 +490,16 @@ func resolveRouteForGateway(
 				}
 				if routeSortsBefore(other, route) {
 					needFullPlan = true
-					break
+					if _, _, exp := routeExpiryState(other, now); !exp.IsZero() {
+						if earliestExpiry.IsZero() || exp.Before(earliestExpiry) {
+							earliestExpiry = exp
+						}
+					}
 				}
 			}
-			if needFullPlan {
-				break
-			}
-		}
-		if needFullPlan {
-			break
 		}
 	}
-
-	if !needFullPlan {
-		return sshgateway.Problem{}, nil
-	}
-
-	plan, ok := plans[gwKey]
-	if !ok {
-		plan, _, err = planSSHGateway(ctx, c, gatewayNamespace, gw)
-		if err != nil {
-			return sshgateway.Problem{}, err
-		}
-		plans[gwKey] = plan
-	}
-	return plan.Problems[routeKey], nil
+	return needFullPlan, earliestExpiry, nil
 }
 
 func routeSortsBefore(a, b *v1.SSHRoute) bool {
@@ -393,20 +509,22 @@ func routeSortsBefore(a, b *v1.SSHRoute) bool {
 	) < 0
 }
 
-// resolveRulesCached resolves the backend and host key of each rule of route.
-// A rule whose backend is missing keeps an empty backend, which sshgateway.Build reports.
+// resolveRulesCached resolves the backend, host key, cross-namespace grants,
+// and authorizedKeysFrom sources of each rule of route.
 func resolveRulesCached(
 	ctx context.Context,
 	c client.Reader,
 	route *v1.SSHRoute,
-	cache map[string]resolvedBackend,
+	backendCache map[string]resolvedBackend,
+	grantCache map[string][]v1.SSHReferenceGrant,
+	authKeysCache map[string]resolvedAuthKeys,
 ) ([]sshgateway.Rule, error) {
 	rules := make([]sshgateway.Rule, 0, len(route.Spec.Rules))
 	for _, r := range route.Spec.Rules {
 		rule := sshgateway.Rule{
-			AuthorizedKeys: r.AuthorizedKeys,
-			AllowedCIDRs:   r.AllowedCIDRs,
-			DeniedCIDRs:    r.DeniedCIDRs,
+			Disabled:     r.Disabled,
+			AllowedCIDRs: r.AllowedCIDRs,
+			DeniedCIDRs:  r.DeniedCIDRs,
 		}
 		if len(r.Matches) > 0 {
 			rule.Usernames = make([]string, 0, len(r.Matches))
@@ -414,41 +532,246 @@ func resolveRulesCached(
 				rule.Usernames = append(rule.Usernames, m.Username)
 			}
 		}
+		if r.Disabled {
+			rules = append(rules, rule)
+			continue
+		}
 		if len(r.BackendRefs) > 0 {
 			ref := r.BackendRefs[0]
-			port := ref.Port
-			if port == 0 {
-				port = sshPort
+			bNS := backendNamespace(route.Namespace, ref)
+			rule.BackendRef = backendKey(bNS, ref.Name)
+			addr, key, refNotPermitted, err := resolveRuleBackend(ctx, c, route.Namespace, bNS, ref, backendCache, grantCache)
+			if err != nil {
+				return nil, err
 			}
-			var rb resolvedBackend
-			var hit bool
-			if ref.HostKey == "" {
-				cacheKey := fmt.Sprintf("%s/%s:%d", route.Namespace, ref.Name, port)
-				if cache != nil {
-					rb, hit = cache[cacheKey]
-				}
-				if !hit {
-					addr, key, err := resolveBackend(ctx, c, route.Namespace, ref)
-					if err != nil {
-						return nil, err
-					}
-					rb = resolvedBackend{addr: addr, hostKey: key}
-					if cache != nil {
-						cache[cacheKey] = rb
-					}
-				}
-			} else {
-				addr, key, err := resolveBackend(ctx, c, route.Namespace, ref)
-				if err != nil {
-					return nil, err
-				}
-				rb = resolvedBackend{addr: addr, hostKey: key}
+			rule.RefNotPermitted = refNotPermitted
+			rule.Backend, rule.BackendUser, rule.HostKey = addr, ref.Username, key
+		}
+		if len(r.AuthorizedKeys) > 0 {
+			rule.AuthorizedKeys = slices.Clone(r.AuthorizedKeys)
+		}
+		if !rule.RefNotPermitted && len(r.AuthorizedKeysFrom) > 0 {
+			fromKeys, srcErr, parseErr, err := resolveAuthorizedKeysFrom(ctx, c, route.Namespace, r.AuthorizedKeysFrom, authKeysCache)
+			if err != nil {
+				return nil, err
 			}
-			rule.Backend, rule.BackendUser, rule.HostKey = rb.addr, ref.Username, rb.hostKey
+			rule.AuthKeysSourceError = srcErr
+			rule.AuthKeysParseError = parseErr
+			if len(fromKeys) > 0 {
+				rule.AuthorizedKeys = append(rule.AuthorizedKeys, fromKeys...)
+			}
 		}
 		rules = append(rules, rule)
 	}
 	return rules, nil
+}
+
+func resolveRuleBackend(
+	ctx context.Context,
+	c client.Reader,
+	routeNS, targetNS string,
+	ref v1.SSHBackendRef,
+	cache map[string]resolvedBackend,
+	grantCache map[string][]v1.SSHReferenceGrant,
+) (string, ssh.PublicKey, bool, error) {
+	if targetNS != routeNS {
+		permitted, err := isReferencePermitted(ctx, c, routeNS, targetNS, ref.Name, grantCache)
+		if err != nil {
+			return "", nil, false, err
+		}
+		if !permitted {
+			// Do not probe the target Service or Secret when unpermitted to prevent existence oracles.
+			return "", nil, true, nil
+		}
+	}
+	port := ref.Port
+	if port == 0 {
+		port = sshPort
+	}
+	if ref.HostKey == "" && cache != nil {
+		cacheKey := fmt.Sprintf("%s/%s:%d", targetNS, ref.Name, port)
+		if rb, hit := cache[cacheKey]; hit {
+			return rb.addr, rb.hostKey, false, nil
+		}
+		addr, key, err := resolveBackend(ctx, c, targetNS, ref)
+		if err != nil {
+			return "", nil, false, err
+		}
+		cache[cacheKey] = resolvedBackend{addr: addr, hostKey: key}
+		return addr, key, false, nil
+	}
+	addr, key, err := resolveBackend(ctx, c, targetNS, ref)
+	if err != nil {
+		return "", nil, false, err
+	}
+	return addr, key, false, nil
+}
+
+func isReferencePermitted(
+	ctx context.Context,
+	c client.Reader,
+	fromNS, toNS, svcName string,
+	grantCache map[string][]v1.SSHReferenceGrant,
+) (bool, error) {
+	if fromNS == toNS {
+		return true, nil
+	}
+	var grants []v1.SSHReferenceGrant
+	var cached bool
+	if grantCache != nil {
+		grants, cached = grantCache[toNS]
+	}
+	if !cached {
+		list := &v1.SSHReferenceGrantList{}
+		if err := c.List(ctx, list, client.InNamespace(toNS)); err != nil {
+			return false, err
+		}
+		grants = list.Items
+		if grantCache != nil {
+			grantCache[toNS] = grants
+		}
+	}
+	for i := range grants {
+		if grantMatches(&grants[i], fromNS, svcName) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func grantMatches(grant *v1.SSHReferenceGrant, fromNS, svcName string) bool {
+	if !grant.DeletionTimestamp.IsZero() {
+		return false
+	}
+	fromMatched := false
+	for _, f := range grant.Spec.From {
+		if f.Group == v1.GroupVersion.Group && f.Kind == kindSSHRoute && f.Namespace == fromNS {
+			fromMatched = true
+			break
+		}
+	}
+	if !fromMatched {
+		return false
+	}
+	for _, t := range grant.Spec.To {
+		if t.Group == "" && t.Kind == kindService && (t.Name == nil || *t.Name == "" || *t.Name == svcName) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveAuthorizedKeysFrom(
+	ctx context.Context,
+	c client.Reader,
+	routeNS string,
+	sources []v1.SSHAuthorizedKeysSource,
+	authKeysCache map[string]resolvedAuthKeys,
+) ([]string, string, string, error) {
+	var allKeys []string
+	for _, src := range sources {
+		res, err := loadAuthorizedKeysSource(ctx, c, routeNS, src, authKeysCache)
+		if err != nil {
+			return nil, "", "", err
+		}
+		if res.sourceErr != "" || res.parseErr != "" {
+			return nil, res.sourceErr, res.parseErr, nil
+		}
+		allKeys = append(allKeys, res.keys...)
+	}
+	return allKeys, "", "", nil
+}
+
+func loadAuthorizedKeysSource(
+	ctx context.Context,
+	c client.Reader,
+	routeNS string,
+	src v1.SSHAuthorizedKeysSource,
+	authKeysCache map[string]resolvedAuthKeys,
+) (resolvedAuthKeys, error) {
+	hasCM := src.ConfigMapRef != nil
+	hasSec := src.SecretRef != nil
+	if hasCM == hasSec {
+		return resolvedAuthKeys{
+			sourceErr: "authorizedKeysFrom source must specify exactly one of configMapRef or secretRef",
+		}, nil
+	}
+
+	var kind, name, dataKey string
+	if hasCM {
+		kind, name, dataKey = "ConfigMap", src.ConfigMapRef.Name, src.ConfigMapRef.Key
+	} else {
+		kind, name, dataKey = "Secret", src.SecretRef.Name, src.SecretRef.Key
+	}
+	if name == "" {
+		return resolvedAuthKeys{sourceErr: fmt.Sprintf("%s name must not be empty", kind)}, nil
+	}
+	if dataKey == "" {
+		dataKey = sshgateway.DefaultAuthorizedKeysDataKey
+	}
+
+	cacheKey := kind + "/" + routeNS + "/" + name + "/" + dataKey
+	if authKeysCache != nil {
+		if cached, ok := authKeysCache[cacheKey]; ok {
+			return cached, nil
+		}
+	}
+
+	raw, sourceErr, err := fetchAuthorizedKeysData(ctx, c, routeNS, name, dataKey, hasCM)
+	if err != nil {
+		return resolvedAuthKeys{}, err
+	}
+	res := resolvedAuthKeys{sourceErr: sourceErr}
+	if res.sourceErr == "" {
+		keys, parseErr := sshgateway.ParseAuthorizedKeysBlock(raw, sshgateway.MaxAuthorizedKeysPerRule)
+		if parseErr != nil {
+			res.parseErr = fmt.Sprintf("%s %q[%q]: %v", kind, name, dataKey, parseErr)
+		} else {
+			res.keys = keys
+		}
+	}
+
+	if authKeysCache != nil {
+		authKeysCache[cacheKey] = res
+	}
+	return res, nil
+}
+
+func fetchAuthorizedKeysData(
+	ctx context.Context,
+	c client.Reader,
+	routeNS, name, dataKey string,
+	isConfigMap bool,
+) (string, string, error) {
+	key := types.NamespacedName{Namespace: routeNS, Name: name}
+	if isConfigMap {
+		cm := &corev1.ConfigMap{}
+		err := c.Get(ctx, key, cm)
+		if apierrors.IsNotFound(err) {
+			return "", fmt.Sprintf("ConfigMap %q not found", name), nil
+		}
+		if err != nil {
+			return "", "", err
+		}
+		val, ok := cm.Data[dataKey]
+		if !ok {
+			return "", fmt.Sprintf("key %q not found in ConfigMap %q", dataKey, name), nil
+		}
+		return val, "", nil
+	}
+	sec := &corev1.Secret{}
+	err := c.Get(ctx, key, sec)
+	if apierrors.IsNotFound(err) {
+		return "", fmt.Sprintf("Secret %q not found", name), nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	val, ok := sec.Data[dataKey]
+	if !ok {
+		return "", fmt.Sprintf("key %q not found in Secret %q", dataKey, name), nil
+	}
+	return string(val), "", nil
 }
 
 // resolveBackend finds the Service ref names, in namespace, and the host key of
@@ -508,25 +831,110 @@ func setSSHCondition(
 	})
 }
 
-// backendRequests requests a reconcile of the routes in the namespace of obj
-// that name obj as a backend via the indexed field indexRouteBackend.
-func backendRequests(ctx context.Context, c client.Reader, obj client.Object) []reconcile.Request {
+// routesForBackend returns all SSHRoutes across all namespaces that reference
+// obj (Service or <service>-hostkey Secret) via indexRouteBackend.
+func routesForBackend(ctx context.Context, c client.Reader, obj client.Object) []v1.SSHRoute {
 	svcName := obj.GetName()
 	if _, isSecret := obj.(*corev1.Secret); isSecret {
-		if !strings.HasSuffix(svcName, "-hostkey") {
+		trimmed, ok := strings.CutSuffix(svcName, hostKeySecretSuffix)
+		if !ok {
 			return nil
 		}
-		svcName = strings.TrimSuffix(svcName, "-hostkey")
+		svcName = trimmed
 	}
 	list := &v1.SSHRouteList{}
 	if err := c.List(ctx, list,
-		client.InNamespace(obj.GetNamespace()),
 		client.MatchingFields{indexRouteBackend: backendKey(obj.GetNamespace(), svcName)},
 	); err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to list SSHRoutes for backend")
 		return nil
 	}
-	return requestsFromRoutes(list.Items)
+	return list.Items
+}
+
+// backendRequests requests a reconcile of every SSHRoute (same- or cross-namespace)
+// that references obj as a backend via indexRouteBackend.
+func backendRequests(ctx context.Context, c client.Reader, obj client.Object) []reconcile.Request {
+	return requestsFromRoutes(routesForBackend(ctx, c, obj))
+}
+
+// routesForAuthorizedKeysSource returns SSHRoutes referencing obj (ConfigMap or
+// Secret) via authorizedKeysFrom.
+func routesForAuthorizedKeysSource(ctx context.Context, c client.Reader, obj client.Object) []v1.SSHRoute {
+	var field string
+	switch obj.(type) {
+	case *corev1.ConfigMap:
+		field = indexRouteAuthKeysConfigMap
+	case *corev1.Secret:
+		field = indexRouteAuthKeysSecret
+	default:
+		return nil
+	}
+	list := &v1.SSHRouteList{}
+	if err := c.List(ctx, list,
+		client.MatchingFields{field: backendKey(obj.GetNamespace(), obj.GetName())},
+	); err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to list SSHRoutes for authorizedKeysFrom source")
+		return nil
+	}
+	return list.Items
+}
+
+// authorizedKeysSourceRequests requests reconciles for SSHRoutes referencing
+// obj (ConfigMap or Secret) via authorizedKeysFrom.
+func authorizedKeysSourceRequests(ctx context.Context, c client.Reader, obj client.Object) []reconcile.Request {
+	return requestsFromRoutes(routesForAuthorizedKeysSource(ctx, c, obj))
+}
+
+// routesForSecret returns all SSHRoutes referencing obj as either a backend
+// hostkey Secret or an authorizedKeysFrom Secret, deduplicated.
+func routesForSecret(ctx context.Context, c client.Reader, obj client.Object) []v1.SSHRoute {
+	byBackend := routesForBackend(ctx, c, obj)
+	byAuthKeys := routesForAuthorizedKeysSource(ctx, c, obj)
+	if len(byBackend) == 0 {
+		return byAuthKeys
+	}
+	if len(byAuthKeys) == 0 {
+		return byBackend
+	}
+	seen := make(map[types.NamespacedName]struct{}, len(byBackend)+len(byAuthKeys))
+	out := make([]v1.SSHRoute, 0, len(byBackend)+len(byAuthKeys))
+	for i := range byBackend {
+		k := client.ObjectKeyFromObject(&byBackend[i])
+		seen[k] = struct{}{}
+		out = append(out, byBackend[i])
+	}
+	for i := range byAuthKeys {
+		k := client.ObjectKeyFromObject(&byAuthKeys[i])
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			out = append(out, byAuthKeys[i])
+		}
+	}
+	return out
+}
+
+func secretRouteRequests(ctx context.Context, c client.Reader, obj client.Object) []reconcile.Request {
+	return requestsFromRoutes(routesForSecret(ctx, c, obj))
+}
+
+// routesForReferenceGrant returns all SSHRoutes targeting a backend in the
+// namespace of obj via indexRouteBackendNamespace.
+func routesForReferenceGrant(ctx context.Context, c client.Reader, obj client.Object) []v1.SSHRoute {
+	list := &v1.SSHRouteList{}
+	if err := c.List(ctx, list,
+		client.MatchingFields{indexRouteBackendNamespace: obj.GetNamespace()},
+	); err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to list SSHRoutes for SSHReferenceGrant")
+		return nil
+	}
+	return list.Items
+}
+
+// referenceGrantRequests requests reconciles for SSHRoutes targeting backends
+// in the namespace of an SSHReferenceGrant.
+func referenceGrantRequests(ctx context.Context, c client.Reader, obj client.Object) []reconcile.Request {
+	return requestsFromRoutes(routesForReferenceGrant(ctx, c, obj))
 }
 
 // gatewayRequests requests a reconcile of every SSHGateway in gatewayNamespace.
@@ -543,6 +951,110 @@ func gatewayRequests(ctx context.Context, c client.Reader, gatewayNamespace stri
 	reqs := make([]reconcile.Request, 0, len(list.Items))
 	for i := range list.Items {
 		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
+	}
+	return reqs
+}
+
+func gatewayRequestsForClass(ctx context.Context, c client.Reader, gatewayNamespace, className string) []reconcile.Request {
+	list := &v1.SSHGatewayList{}
+	var opts []client.ListOption
+	if gatewayNamespace != "" {
+		opts = append(opts, client.InNamespace(gatewayNamespace))
+	}
+	if err := c.List(ctx, list, opts...); err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to list SSHGateways for SSHGatewayClass")
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		if list.Items[i].Spec.GatewayClassName == className {
+			reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
+		}
+	}
+	return reqs
+}
+
+func gatewayRequestsForExtraHostKey(ctx context.Context, c client.Reader, gatewayNamespace, secretName string) []reconcile.Request {
+	list := &v1.SSHGatewayList{}
+	var opts []client.ListOption
+	if gatewayNamespace != "" {
+		opts = append(opts, client.InNamespace(gatewayNamespace))
+	}
+	if err := c.List(ctx, list, opts...); err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to list SSHGateways for extra host key Secret")
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		if list.Items[i].Spec.ExtraHostKeySecretName == secretName {
+			reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
+		}
+	}
+	return reqs
+}
+
+func gatewayRequestsForSelectorNamespaces(ctx context.Context, c client.Reader, gatewayNamespace string) []reconcile.Request {
+	list := &v1.SSHGatewayList{}
+	var opts []client.ListOption
+	if gatewayNamespace != "" {
+		opts = append(opts, client.InNamespace(gatewayNamespace))
+	}
+	if err := c.List(ctx, list, opts...); err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to list SSHGateways for Namespace")
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		gw := &list.Items[i]
+		if len(gw.Spec.Listeners) > 0 &&
+			gw.Spec.Listeners[0].AllowedRoutes != nil &&
+			gw.Spec.Listeners[0].AllowedRoutes.Namespaces != nil &&
+			gw.Spec.Listeners[0].AllowedRoutes.Namespaces.From == v1.RouteNamespacesSelector {
+			reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(gw)})
+		}
+	}
+	return reqs
+}
+
+func gatewaysForRoutes(gatewayNamespace string, items []v1.SSHRoute) []reconcile.Request {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[types.NamespacedName]struct{}, len(items))
+	reqs := make([]reconcile.Request, 0, len(items))
+	for i := range items {
+		for _, ref := range items[i].Spec.ParentRefs {
+			gwKey := parentGateway(ref, gatewayNamespace)
+			if gatewayNamespace != "" && gwKey.Namespace != gatewayNamespace {
+				continue
+			}
+			if _, ok := seen[gwKey]; !ok {
+				seen[gwKey] = struct{}{}
+				reqs = append(reqs, reconcile.Request{NamespacedName: gwKey})
+			}
+		}
+	}
+	return reqs
+}
+
+func gatewaysForRouteObjects(gatewayNamespace string, objs ...client.Object) []reconcile.Request {
+	seen := make(map[types.NamespacedName]struct{}, len(objs))
+	var reqs []reconcile.Request
+	for _, obj := range objs {
+		route, ok := obj.(*v1.SSHRoute)
+		if !ok || route == nil {
+			continue
+		}
+		for _, ref := range route.Spec.ParentRefs {
+			gwKey := parentGateway(ref, gatewayNamespace)
+			if gatewayNamespace != "" && gwKey.Namespace != gatewayNamespace {
+				continue
+			}
+			if _, exists := seen[gwKey]; !exists {
+				seen[gwKey] = struct{}{}
+				reqs = append(reqs, reconcile.Request{NamespacedName: gwKey})
+			}
+		}
 	}
 	return reqs
 }

@@ -21,6 +21,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -32,10 +33,14 @@ import (
 // as Accepted so their status reflects controller readiness.
 type SSHGatewayClassReconciler struct {
 	client.Client
+	// Recorder emits Kubernetes Events on condition transitions.
+	Recorder events.EventRecorder
 }
 
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgatewayclasses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshgatewayclasses/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // Reconcile updates Accepted=True on SSHGatewayClasses owned by this controller.
 func (r *SSHGatewayClassReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -53,7 +58,11 @@ func (r *SSHGatewayClassReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if equality.Semantic.DeepEqual(orig.Status, class.Status) {
 		return ctrl.Result{}, nil
 	}
-	return ctrl.Result{}, r.Status().Patch(ctx, class, client.MergeFrom(orig))
+	if err := r.Status().Patch(ctx, class, client.MergeFrom(orig)); err != nil {
+		return ctrl.Result{}, err
+	}
+	emitConditionTransitionEvents(r.Recorder, class, orig.Status.Conditions, class.Status.Conditions)
+	return ctrl.Result{}, nil
 }
 
 // SetupWithManager registers the SSHGatewayClass controller.

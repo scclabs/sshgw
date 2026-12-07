@@ -4,8 +4,8 @@ metadata:
   labels:
     app.kubernetes.io/name: sshgw
     app.kubernetes.io/managed-by: kustomize
-  # Gateways are served in the gateway namespace only, and it is served by one
-  # gateway: a second one there is rejected as Invalid.
+  # Gateways are served in the gateway namespace (--gateway-namespace). Multiple
+  # SSHGateways may coexist independently in that namespace.
   name: main
   namespace: sshgw-system
 spec:
@@ -18,11 +18,53 @@ spec:
       # The port sshpiper listens on; the Service exposes the same port.
       port: 2222
       allowedRoutes:
-        # Routes of every namespace may attach; the gateway namespace is the
-        # default when allowedRoutes is omitted.
+        # Routes of every namespace may attach; Same (gateway namespace only) is
+        # the default when allowedRoutes is omitted. Use Selector to filter by labels.
         namespaces:
           from: All
   # ClusterIP keeps the gateway inside the cluster (pair with externalHost when
   # exposed via an upstream TCP proxy/Ingress); LoadBalancer suits cloud clusters.
   serviceType: ClusterIP
   # externalHost: ssh.example.com:2222
+  # --- Optional Service extensions ---
+  # nodePort: 30222                 # Only for NodePort / LoadBalancer
+  # externalTrafficPolicy: Local    # Only for NodePort / LoadBalancer
+  # loadBalancerClass: metallb.io/metallb
+  # loadBalancerSourceRanges:
+  #   - 203.0.113.0/24
+  # ipFamilyPolicy: PreferDualStack
+  # ipFamilies: [IPv4, IPv6]
+  # --- Optional HA & scheduling ---
+  # terminationGracePeriodSeconds: 300
+  # podDisruptionBudget:
+  #   enabled: true
+  #   minAvailable: 1
+  # --- Optional SSH tuning, observability & security ---
+  # logLevel: info
+  # loginGraceTime: 30s
+  # bannerText: "Authorized access only.\n"
+  # metrics:
+  #   enabled: true
+  #   port: 9000
+  #   collectPipeCreateErrors: true
+  #   collectUpstreamAuthFailures: true
+  # failToBan:
+  #   enabled: true
+  #   maxFailures: 5
+  #   banDuration: 60m
+  #   logOnly: false
+  #   ignoreIPs: [10.0.0.0/8]
+  # proxyProtocol:
+  #   enabled: true
+  #   allowedAddresses: [10.0.0.0/8]
+  #   readHeaderTimeout: 200ms
+  # networkPolicy:
+  #   enabled: true
+  # --- Optional dual host key rotation & session recording ---
+  # extraHostKeySecretName: sshgw-main-hostkey-next
+  # audit:
+  #   enabled: true
+  #   format: asciicast
+  #   usernameAsSubdir: true
+  #   emptyDir: true
+  #   emptyDirSizeLimit: 256Mi

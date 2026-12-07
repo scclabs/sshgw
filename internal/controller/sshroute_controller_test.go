@@ -48,7 +48,7 @@ func createSSHService(name string) *corev1.Service {
 	svc := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Namespace: sshNS, Name: name},
 		Spec: corev1.ServiceSpec{
-			Selector: map[string]string{"app": name},
+			Selector: map[string]string{testLabelApp: name},
 			Ports: []corev1.ServicePort{{
 				Name: sshPortName, Port: 22, TargetPort: intstr.FromInt32(22), Protocol: corev1.ProtocolTCP,
 			}},
@@ -138,7 +138,7 @@ var _ = Describe("SSH route controller", Ordered, func() {
 		Expect(k8sClient.Create(ctx, route)).To(Succeed())
 
 		Eventually(routeReason("agent-login", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonAccepted))
-		Eventually(routeReason("agent-login", v1.SSHConditionResolvedRefs), timeout, interval).Should(Equal("ResolvedRefs"))
+		Eventually(routeReason("agent-login", v1.SSHConditionResolvedRefs), timeout, interval).Should(Equal(v1.SSHReasonResolvedRefs))
 
 		var pipes []sshgateway.ConfigPipe
 		Eventually(func() []sshgateway.ConfigPipe {
@@ -150,7 +150,7 @@ var _ = Describe("SSH route controller", Ordered, func() {
 			return pipes
 		}, timeout, interval).Should(HaveLen(1))
 		Expect(pipes[0].To.Host).To(Equal("route-agent.project-ssh.svc:22"))
-		Expect(pipes[0].To.Username).To(Equal("agent"))
+		Expect(pipes[0].To.Username).To(Equal(testBackendUser))
 		Expect(pipes[0].From).To(HaveLen(1))
 		Expect(pipes[0].From[0].AuthorizedKeysData).To(Equal(base64.StdEncoding.EncodeToString([]byte(keys + "\n"))))
 	})
@@ -289,10 +289,10 @@ var _ = Describe("SSH route controller", Ordered, func() {
 			return latest.Status.Endpoint
 		}, timeout, interval).Should(Equal("ssh://endpoint-alice@" + testExtHostAddr))
 
-		Expect(formatSSHEndpoint("alice", []string{"ssh.example.com:22"})).To(Equal("ssh://alice@ssh.example.com"))
-		Expect(formatSSHEndpoint("alice", []string{testExtHostAddr})).To(Equal("ssh://alice@" + testExtHostAddr))
+		Expect(formatSSHEndpoint(testAliceUser, []string{"ssh.example.com:22"})).To(Equal("ssh://alice@ssh.example.com"))
+		Expect(formatSSHEndpoint(testAliceUser, []string{testExtHostAddr})).To(Equal("ssh://alice@" + testExtHostAddr))
 		Expect(formatSSHEndpoint("", []string{testExtHostAddr})).To(BeEmpty())
-		Expect(formatSSHEndpoint("alice", nil)).To(BeEmpty())
+		Expect(formatSSHEndpoint(testAliceUser, nil)).To(BeEmpty())
 
 		// A route whose backend cannot be resolved must NOT publish an endpoint.
 		missing := newSSHRoute("missing-endpoint-route", "missing-ep-alice", "absent-svc", keys)

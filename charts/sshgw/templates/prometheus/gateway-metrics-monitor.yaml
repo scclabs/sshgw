@@ -1,0 +1,37 @@
+{{- if and .Values.prometheus.gatewayMonitor .Values.prometheus.gatewayMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "sshgw.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: ssh-gateway-metrics
+    {{- with .Values.prometheus.gatewayMonitor.labels }}
+    {{- with omit . "app.kubernetes.io/managed-by" "app.kubernetes.io/name" "helm.sh/chart" "app.kubernetes.io/instance" "app.kubernetes.io/component" }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- end }}
+  {{- with .Values.prometheus.gatewayMonitor.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  name: {{ include "sshgw.resourceName" (dict "suffix" "gateway-metrics-monitor" "context" $) }}
+  namespace: {{ .Values.gateway.namespace | default .Release.Namespace }}
+spec:
+  namespaceSelector:
+    matchNames:
+    - {{ .Values.gateway.namespace | default .Release.Namespace }}
+  endpoints:
+  - path: /metrics
+    port: metrics
+    scheme: http
+    {{- with .Values.prometheus.gatewayMonitor.interval }}
+    interval: {{ . }}
+    {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/managed-by: sshgw
+      app.kubernetes.io/component: ssh-gateway-metrics
+{{- end }}

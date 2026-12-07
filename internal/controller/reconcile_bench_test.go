@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -38,10 +37,9 @@ func buildBenchCluster(b *testing.B, routeCount int) (client.Client, *v1.SSHGate
 		b.Fatal(err)
 	}
 
-	const gwNS = "sshgw-system"
 	objs := make([]client.Object, 0, routeCount*3+10)
 	objs = append(objs,
-		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: gwNS}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: configNamespace}},
 		&v1.SSHGatewayClass{
 			ObjectMeta: metav1.ObjectMeta{Name: sshClassName},
 			Spec:       v1.SSHGatewayClassSpec{ControllerName: v1.SSHGatewayControllerName},
@@ -50,7 +48,7 @@ func buildBenchCluster(b *testing.B, routeCount int) (client.Client, *v1.SSHGate
 	gw := &v1.SSHGateway{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              sshGatewayName,
-			Namespace:         gwNS,
+			Namespace:         configNamespace,
 			CreationTimestamp: metav1.NewTime(time.Unix(1700000000, 0)),
 		},
 		Spec: v1.SSHGatewaySpec{
@@ -138,8 +136,11 @@ func buildBenchCluster(b *testing.B, routeCount int) (client.Client, *v1.SSHGate
 		WithScheme(s).
 		WithObjects(objs...).
 		WithIndex(&v1.SSHRoute{}, indexRouteBackend, routeBackendIndexFunc).
-		WithIndex(&v1.SSHRoute{}, indexRouteParent, routeParentIndexFunc(gwNS)).
+		WithIndex(&v1.SSHRoute{}, indexRouteParent, routeParentIndexFunc(configNamespace)).
 		WithIndex(&v1.SSHRoute{}, indexRouteUsername, routeUsernameIndexFunc).
+		WithIndex(&v1.SSHRoute{}, indexRouteBackendNamespace, routeBackendNamespaceIndexFunc).
+		WithIndex(&v1.SSHRoute{}, indexRouteAuthKeysConfigMap, routeAuthKeysConfigMapIndexFunc).
+		WithIndex(&v1.SSHRoute{}, indexRouteAuthKeysSecret, routeAuthKeysSecretIndexFunc).
 		WithStatusSubresource(&v1.SSHGateway{}, &v1.SSHRoute{}).
 		Build()
 	return cl, gw, targetRoute, targetSvc
@@ -147,32 +148,34 @@ func buildBenchCluster(b *testing.B, routeCount int) (client.Client, *v1.SSHGate
 
 func BenchmarkPlanSSHGateway_100Routes(b *testing.B) {
 	cl, gw, _, _ := buildBenchCluster(b, 100)
-	ctx := context.Background()
+	benchCtx := b.Context()
+	now := time.Now()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		plan, attached, err := planSSHGateway(ctx, cl, gw.Namespace, gw)
+		res, err := planSSHGateway(benchCtx, cl, gw.Namespace, gw, now)
 		if err != nil {
 			b.Fatal(err)
 		}
-		if int(attached) != 100 || len(plan.Problems) != 0 {
-			b.Fatalf("attached=%d problems=%v", attached, plan.Problems)
+		if res.plan.AcceptedRoutes != 100 || len(res.plan.Problems) != 0 {
+			b.Fatalf("accepted=%d problems=%v", res.plan.AcceptedRoutes, res.plan.Problems)
 		}
 	}
 }
 
 func BenchmarkPlanSSHGateway_10000Routes(b *testing.B) {
 	cl, gw, _, _ := buildBenchCluster(b, 10000)
-	ctx := context.Background()
+	benchCtx := b.Context()
+	now := time.Now()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		plan, attached, err := planSSHGateway(ctx, cl, gw.Namespace, gw)
+		res, err := planSSHGateway(benchCtx, cl, gw.Namespace, gw, now)
 		if err != nil {
 			b.Fatal(err)
 		}
-		if int(attached) != 10000 || len(plan.Problems) != 0 {
-			b.Fatalf("attached=%d problems=%v", attached, plan.Problems)
+		if res.plan.AcceptedRoutes != 10000 || len(res.plan.Problems) != 0 {
+			b.Fatalf("accepted=%d problems=%v", res.plan.AcceptedRoutes, res.plan.Problems)
 		}
 	}
 }
@@ -181,11 +184,11 @@ func BenchmarkSSHRouteReconcile_100Routes(b *testing.B) {
 	cl, gw, route, _ := buildBenchCluster(b, 100)
 	r := &SSHRouteReconciler{Client: cl, Scheme: cl.Scheme(), GatewayNamespace: gw.Namespace}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: route.Namespace, Name: route.Name}}
-	ctx := context.Background()
+	benchCtx := b.Context()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := r.Reconcile(ctx, req); err != nil {
+		if _, err := r.Reconcile(benchCtx, req); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -195,11 +198,11 @@ func BenchmarkSSHRouteReconcile_10000Routes(b *testing.B) {
 	cl, gw, route, _ := buildBenchCluster(b, 10000)
 	r := &SSHRouteReconciler{Client: cl, Scheme: cl.Scheme(), GatewayNamespace: gw.Namespace}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: route.Namespace, Name: route.Name}}
-	ctx := context.Background()
+	benchCtx := b.Context()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := r.Reconcile(ctx, req); err != nil {
+		if _, err := r.Reconcile(benchCtx, req); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -207,11 +210,11 @@ func BenchmarkSSHRouteReconcile_10000Routes(b *testing.B) {
 
 func BenchmarkBackendRequests_100Routes(b *testing.B) {
 	cl, _, _, svc := buildBenchCluster(b, 100)
-	ctx := context.Background()
+	benchCtx := b.Context()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		reqs := backendRequests(ctx, cl, svc)
+		reqs := backendRequests(benchCtx, cl, svc)
 		if len(reqs) != 1 {
 			b.Fatalf("reqs=%d, want 1", len(reqs))
 		}
@@ -220,11 +223,11 @@ func BenchmarkBackendRequests_100Routes(b *testing.B) {
 
 func BenchmarkBackendRequests_10000Routes(b *testing.B) {
 	cl, _, _, svc := buildBenchCluster(b, 10000)
-	ctx := context.Background()
+	benchCtx := b.Context()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		reqs := backendRequests(ctx, cl, svc)
+		reqs := backendRequests(benchCtx, cl, svc)
 		if len(reqs) != 1 {
 			b.Fatalf("reqs=%d, want 1", len(reqs))
 		}
@@ -279,9 +282,8 @@ var benchSink any
 // BenchmarkCacheTransform_RawVsStripped compares retaining raw cluster objects
 // vs CacheOptions-transformed objects across 1,000 unrelated Secrets and Services.
 func BenchmarkCacheTransform_RawVsStripped(b *testing.B) {
-	const gwNS = "sshgw-system"
-	secTransform := transformSecret(gwNS)
-	svcTransform := transformService(gwNS)
+	secTransform := transformSecret(configNamespace)
+	svcTransform := transformService(configNamespace)
 	hugePayload := []byte(strings.Repeat("x", 4096))
 	managedFields := []metav1.ManagedFieldsEntry{{
 		Manager:    "helm",
