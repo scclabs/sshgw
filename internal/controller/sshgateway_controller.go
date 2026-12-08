@@ -304,6 +304,9 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1.SSHGateway) (
 	if reason != "" {
 		if r.inGatewayNamespace(gw.Namespace) {
 			r.invalidateGatewayCache(gw.Name)
+			if err := r.suspendDataPlane(ctx, gw); err != nil {
+				return 0, err
+			}
 		}
 		r.reject(gw, reason, msg)
 		return 0, nil
@@ -652,7 +655,10 @@ func (r *SSHGatewayReconciler) syncHostKeySecretMetadata(
 		return existing, nil
 	}
 	requiredLabels := proxyLabels(gw)
-	needsOwner := !metav1.IsControlledBy(existing, gw)
+	// A Secret without any controller reference was pre-created (or restored)
+	// by an operator: never adopt it, otherwise deleting and recreating the
+	// SSHGateway (e.g. a GitOps re-sync) would garbage collect the operator's
+	// host key and a new one would be generated. Only labels are synced.
 	needsLabels := false
 	for k, v := range requiredLabels {
 		if existing.Labels[k] != v {
@@ -660,7 +666,7 @@ func (r *SSHGatewayReconciler) syncHostKeySecretMetadata(
 			break
 		}
 	}
-	if !needsOwner && !needsLabels {
+	if !needsLabels {
 		return existing, nil
 	}
 	base := existing
@@ -681,11 +687,6 @@ func (r *SSHGatewayReconciler) syncHostKeySecretMetadata(
 		updated.Labels = make(map[string]string, len(requiredLabels))
 	}
 	maps.Copy(updated.Labels, requiredLabels)
-	if !metav1.IsControlledBy(updated, gw) {
-		if err := controllerutil.SetControllerReference(gw, updated, r.Scheme); err != nil {
-			return nil, err
-		}
-	}
 	if err := r.Patch(ctx, updated, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return nil, err
 	}

@@ -702,6 +702,21 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, gwObjKey, &networkingv1.NetworkPolicy{}))).To(BeTrue())
 		}, timeout, interval).Should(Succeed())
 
+		// Out-of-band tampering with fields the controller never sets (owned by
+		// another field manager) must be removed, not just detected.
+		tampered := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, gwObjKey, tampered)).To(Succeed())
+		tamperPatch := client.MergeFrom(tampered.DeepCopy())
+		tampered.Spec.Template.Spec.HostNetwork = true
+		tampered.Spec.Template.Spec.Containers[0].Command = []string{"/bin/sh"}
+		Expect(k8sClient.Patch(ctx, tampered, tamperPatch, client.FieldOwner("intruder"))).To(Succeed())
+		Eventually(func(g Gomega) {
+			deploy := &appsv1.Deployment{}
+			g.Expect(k8sClient.Get(ctx, gwObjKey, deploy)).To(Succeed())
+			g.Expect(deploy.Spec.Template.Spec.HostNetwork).To(BeFalse())
+			g.Expect(deploy.Spec.Template.Spec.Containers[0].Command).To(BeEmpty())
+		}, timeout, interval).Should(Succeed())
+
 		// Supplying an Ed25519 key in extraHostKeySecretName must be rejected (Accepted=False, Invalid).
 		edPriv, _, err := sshgateway.GenerateEd25519()
 		Expect(err).NotTo(HaveOccurred())
@@ -724,6 +739,22 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 			g.Expect(acc.Status).To(Equal(metav1.ConditionFalse))
 			g.Expect(acc.Reason).To(Equal(v1.SSHReasonInvalid))
 			g.Expect(gotGW.Status.ExtraHostKeyFingerprint).To(BeEmpty())
+		}, timeout, interval).Should(Succeed())
+		// A rejected gateway must stop serving its last routing table (fail closed)
+		// while keeping its Service and host key for re-acceptance.
+		Eventually(func(g Gomega) {
+			deploy := &appsv1.Deployment{}
+			g.Expect(k8sClient.Get(ctx, gwObjKey, deploy)).To(Succeed())
+			g.Expect(deploy.Spec.Replicas).To(HaveValue(BeZero()))
+			g.Expect(k8sClient.Get(ctx, gwObjKey, &corev1.Service{})).To(Succeed())
+		}, timeout, interval).Should(Succeed())
+		updateGatewaySpec(gwName, func(s *v1.SSHGatewaySpec) {
+			s.ExtraHostKeySecretName = ""
+		})
+		Eventually(func(g Gomega) {
+			deploy := &appsv1.Deployment{}
+			g.Expect(k8sClient.Get(ctx, gwObjKey, deploy)).To(Succeed())
+			g.Expect(deploy.Spec.Replicas).To(HaveValue(BeNumerically(">", 0)))
 		}, timeout, interval).Should(Succeed())
 
 		// Deleting the gateway cleans up its Prometheus control-plane metrics.

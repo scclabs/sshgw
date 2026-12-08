@@ -104,7 +104,8 @@ OpenSSH 与 Go `ssh.ServerConfig.AddHostKey` 为每种主机密钥算法仅保�
 - **`audit` 会话录屏**：录屏通过 `os.Root` 沙箱隔离写入容器 `/var/log/sshgw/recordings`（`usernameAsSubdir: true` 时按用户名分子目录），同时采集会话的 `stdout` 与 `stderr`：
   - `asciicast` v2（`.cast`）：带单调时间戳与终端窗口缩放事件，可用 `asciinema play` 回放；
   - `typescript`（`.typescript`）：纯终端输出文本记录（不含 timing 时间戳文件，可用 `cat`/`less` 审阅，不支持 `scriptreplay`）。
-  - **Fail-Closed 保障**：若录屏文件无法创建或写入失败（例如 PVC 空间耗尽 `ENOSPC` 或挂载只读），代理会严格 fail-closed 拒绝或中止 SSH 会话并递增 `sshgw_proxy_audit_write_errors_total` 指标，绝不静默丢弃审计记录。生产持久化请使用 `persistentVolumeClaimName`（多副本需 `ReadWriteMany` PVC；单副本挂 PVC 时 Deployment 自动采用 `Recreate` 策略）并监控存储剩余容量及 `sshgw_proxy_audit_write_errors_total`。
+  - **单会话录屏上限**：数据面参数 `--audit-max-session-bytes`（默认 `64Mi` 即 `67108864`，`0` 表示不限）限制单个会话录屏文件大小，超限时按 fail-closed 中止该会话并递增 `sshgw_proxy_audit_write_errors_total`，防止单个用户输出大量数据（如 `cat` 大文件、`scp`/`sftp` 下载）撑满 `emptyDir`（触发 Pod 驱逐）或 PVC。需要通过审计网关传输大文件时请改用未开启审计的网关。
+- **Fail-Closed 保障**：若录屏文件无法创建或写入失败（例如 PVC 空间耗尽 `ENOSPC` 或挂载只读），代理会严格 fail-closed 拒绝或中止 SSH 会话并递增 `sshgw_proxy_audit_write_errors_total` 指标，绝不静默丢弃审计记录。生产持久化请使用 `persistentVolumeClaimName`（多副本需 `ReadWriteMany` PVC；单副本挂 PVC 时 Deployment 自动采用 `Recreate` 策略）并监控存储剩余容量及 `sshgw_proxy_audit_write_errors_total`。
 - **`networkPolicy`**：开启后自动放行 SSH 端口入站、专用 HTTP 探针端口入站（默认 `18081`）、指标端口入站（`metricsIngressFrom` 留空时默认仅放行网关自身命名空间）与 DNS 出站（TCP/UDP `53` 与 `5353`，兼容 CoreDNS 与 NodeLocal DNSCache）；未配置 `egressTo` 时仅放行当前已规划的后端命名空间（不按 Service 端口过滤，确保 Cilium/Calico 等 post-DNAT CNI 下非 22 Pod `targetPort` 正常连通），配置 `egressTo` 将替换默认后端出站目标（DNS 保持放行）。
 - **大规模集群并发、内存与 API 限流调优**：当单集群路由数量达到数千至数万条或多网关并行时，可按需通过 Helm Chart 参数或控制器标志调优：
   - `manager.gatewayMaxConcurrentReconciles` / `--gateway-max-concurrent-reconciles`（默认 `4`）控制多网关并发规划数；
@@ -119,11 +120,11 @@ OpenSSH 与 Go `ssh.ServerConfig.AddHostKey` 为每种主机密钥算法仅保�
 | `ssh: handshake failed: no matching keys` / `Permission denied` | 客户端公钥是否在 `authorizedKeys` 或 `authorizedKeysFrom` 中；是否被 `failToBan` 临时封禁。 |
 | 连接被代理 CIDR ACL / 限流拒绝 | 查看 `kubectl -n sshgw-system logs deploy/sshgw-<gateway>` 与分片 `routes-00.dat`（含 `G`/`L`/`P`/`R` 记录）；核对网关级 `allowedCIDRs`/`deniedCIDRs`/`rateLimit`、目标命名空间 `kubectl get sap -n <backend-ns>`（注意 `AllowList` 所有临时 `expiresAt` 过期或配置非法时会输出 `P ... NONE` 强制 fail-closed）以及路由级 `allowedCIDRs`/`deniedCIDRs`；若经 `Cluster` 流量策略或未启用 `proxyProtocol` 导致看到节点/代理 IP，请切换 `externalTrafficPolicy: Local` 或启用 `proxyProtocol`。 |
 | 连接被拒绝或握手超时 | `kubectl -n sshgw-system logs deploy/sshgw-<gateway>`；确认 `SSHGateway` 为 `Ready=True`（以及 Pod `/readyz` 返回 `200`）、Service 有地址；若启用 `proxyProtocol`，核对上游代理源 IP 是否在 `allowedAddresses` 且确实发送了 PROXY 头。 |
-| 路由未生效（`Accepted=False`） | `kubectl describe sshroute` 查看条件 reason：`ParentNotAccepted`（目标父网关未就绪/被拒）、`Disabled`（路由或全部规则已停用）、`Expired`（超过 `expiresAt`）、`UsernameConflict`（用户名被更早创建的路由占用，或同一路由跨规则重复）、`ConfigTooLarge`（单条规则序列化超过 64 KiB）、`Invalid`、`InvalidAuthorizedKeys`（含 RSA 不在 2048–8192 位）、`InvalidCIDR`、`NotAllowedByListeners`、`NoMatchingParent`。 |
+| 路由未生效（`Accepted=False`） | `kubectl describe sshroute` 查看条件 reason：`ParentNotAccepted`（目标父网关未就绪/被拒）、`Disabled`（路由或全部规则已停用）、`Expired`（超过 `expiresAt`）、`UsernameConflict`（用户名被更早创建的路由占用，或同一路由跨规则重复）、`ConfigTooLarge`（单条规则序列化超过 64 KiB，或该路由用户名所在分片桶/网关总容量已满——仅拒绝最新创建的路由）、`Invalid`、`InvalidAuthorizedKeys`（含 RSA 不在 2048–8192 位）、`InvalidCIDR`、`NotAllowedByListeners`、`NoMatchingParent`。 |
 | `ResolvedRefs=False` | 查看 reason：`RefNotPermitted`（跨命名空间后端缺少目标命名空间的 `SSHReferenceGrant`，或后端 `username`/`port` 不在授权范围内）、`BackendNotFound`（后端 Service 缺失或为 `ExternalName`）、`HostKeyNotFound`（内联 `hostKey` 非法或 `<service>-hostkey` 缺失）、`AuthorizedKeysSourceNotFound`（同命名空间 `authorizedKeysFrom` 引用的 ConfigMap/`type: Opaque` Secret 或 key 不存在；确保外部源带有 `sshgw.scclabs.dev/authorized-keys: "true"` 标签以免非法公钥内容被缓存裁剪）。 |
 | 后端报 `Permission denied (publickey)` | 后端 `sshd` 未信任 `sshgw-identity` 的活跃 `ssh-publickey`（轮换期间检查是否同步了 `authorized-publickeys`），或 `backendRefs[].username` 账号不存在。 |
 | 后端主机密钥校验失败 | `hostKey` 或 `<service>-hostkey` 与后端 `sshd` 实际主机密钥不一致（后端重建后常见），需重新同步对应算法的公钥（原生代理已自动按固定公钥锁定 `HostKeyAlgorithms`，支持多算法并存后端）。 |
-| 网关未创建或未更新数据面 | 查看 `SSHGateway` 条件与事件：`NotGatewayNamespace`（不在 `--gateway-namespace`）、`Invalid`（网关名 >49 字符或字段配置非法，如 `loadBalancerIP`/`externalHost`/`selector`/`loginGraceTime`/`proxyProtocol`/`failToBan`/`extraHostKeySecretName` 等）、`InvalidCIDR`、`ConfigTooLarge`（`Programmed=False`，超过 32 × 768 KiB 分片上限，需拆分到多个 `SSHGateway`）；若 `Programmed=False` 且提示主主机密钥或 `sshgw-identity` 私钥损坏，请人工修复对应 Secret。 |
+| 网关未创建或未更新数据面 | 查看 `SSHGateway` 条件与事件：`NotGatewayNamespace`（不在 `--gateway-namespace`）、`Invalid`（网关名 >49 字符或字段配置非法，如 `loadBalancerIP`/`externalHost`/`selector`/`loginGraceTime`/`proxyProtocol`/`failToBan`/`extraHostKeySecretName` 等）、`InvalidCIDR`、`ConfigTooLarge`（`Programmed=False`，分片编码意外超限；常规的分片桶溢出只拒绝最新路由，网关保持 `Programmed=True`，可通过路由状态或 `AttachedRoutes` 发现，需拆分到多个 `SSHGateway`）；已在服网关被拒（`Accepted=False`）时数据面 `Deployment` 会被缩容到 0 以 fail-closed 停止服务旧路由表，修复后自动恢复；若 `Programmed=False` 且提示主主机密钥或 `sshgw-identity` 私钥损坏，请人工修复对应 Secret。 |
 
 ## 卸载与清理
 
@@ -142,4 +143,4 @@ kubectl delete crd \
   sshaccesspolicies.sshgw.scclabs.dev
 ```
 
-删除 `SSHGateway` 会级联删除其 `Deployment`、`Service`、`sshgw-<gateway>-metrics` Service、所有分片 `ConfigMap`、`PodDisruptionBudget`、`NetworkPolicy` 与主机密钥 Secret；`sshgw-identity`、外部 `extraHostKeySecretName`、审计 PVC、`SSHReferenceGrant` 与 `SSHAccessPolicy` 不归属单个网关，需在确认无依赖后手动清理。
+删除 `SSHGateway` 会级联删除其 `Deployment`、`Service`、`sshgw-<gateway>-metrics` Service、所有分片 `ConfigMap`、`PodDisruptionBudget`、`NetworkPolicy` 与控制器自动生成的主机密钥 Secret（运维预先创建或从备份恢复、不带控制器 ownerReference 的 `sshgw-<gateway>-hostkey` 不会被收养，删除网关时保留）；`sshgw-identity`、外部 `extraHostKeySecretName`、审计 PVC、`SSHReferenceGrant` 与 `SSHAccessPolicy` 不归属单个网关，需在确认无依赖后手动清理。

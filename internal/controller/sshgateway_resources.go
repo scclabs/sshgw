@@ -40,8 +40,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/scclabs/sshgw/api/v1alpha1"
 	"github.com/scclabs/sshgw/internal/naming"
@@ -914,10 +916,66 @@ func (r *SSHGatewayReconciler) reconcileDeployment(
 	if err := controllerutil.SetControllerReference(gw, desiredCopy, r.Scheme); err != nil {
 		return nil, err
 	}
+	if err == nil && !podSecurityInvariantsMatch(&existing.Spec.Template.Spec, &desiredCopy.Spec.Template.Spec) {
+		// Server-side apply never removes fields owned by another field manager
+		// (an out-of-band hostNetwork, sidecar, command or envFrom), so tampering
+		// with the hardening invariants is repaired by replacing the whole object.
+		return r.replaceTamperedDeployment(ctx, existing, desiredCopy)
+	}
 	if err := apply(ctx, r.Client, desiredCopy); err != nil {
 		return nil, err
 	}
 	return desiredCopy, nil
+}
+
+func (r *SSHGatewayReconciler) replaceTamperedDeployment(
+	ctx context.Context,
+	existing, desired *appsv1.Deployment,
+) (*appsv1.Deployment, error) {
+	for k, v := range existing.Spec.Template.Annotations {
+		if strings.HasPrefix(k, "kubectl.kubernetes.io/") {
+			if desired.Spec.Template.Annotations == nil {
+				desired.Spec.Template.Annotations = map[string]string{}
+			}
+			desired.Spec.Template.Annotations[k] = v
+		}
+	}
+	desired.ResourceVersion = existing.ResourceVersion
+	if err := r.Update(ctx, desired, fieldOwner); err != nil {
+		return nil, err
+	}
+	logf.FromContext(ctx).Info("Replaced tampered SSHGateway Deployment",
+		"deployment", client.ObjectKeyFromObject(desired))
+	return desired, nil
+}
+
+// suspendDataPlane scales the gateway Deployment to zero replicas so a gateway
+// that is no longer accepted stops serving its last routing table (fail closed:
+// route removals, key revocations and access-policy denies would otherwise stop
+// propagating while the old proxies keep accepting connections). The Service,
+// ConfigMaps and host key are preserved so a later re-acceptance restores the
+// same address and host identity.
+func (r *SSHGatewayReconciler) suspendDataPlane(ctx context.Context, gw *v1.SSHGateway) error {
+	deploy := &appsv1.Deployment{}
+	key := types.NamespacedName{Namespace: gw.Namespace, Name: naming.SSHGatewayName(gw.Name)}
+	if err := r.Get(ctx, key, deploy); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !metav1.IsControlledBy(deploy, gw) || deploy.Labels[naming.LabelManagedBy] != naming.ManagedBy {
+		return nil
+	}
+	if deploy.Spec.Replicas != nil && *deploy.Spec.Replicas == 0 {
+		return nil
+	}
+	patch := client.MergeFrom(deploy.DeepCopy())
+	scaled := deploy.DeepCopy()
+	scaled.Spec.Replicas = ptr.To[int32](0)
+	if err := r.Patch(ctx, scaled, patch, fieldOwner); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	logf.FromContext(ctx).Info("Suspended rejected SSHGateway data plane",
+		"sshgateway", client.ObjectKeyFromObject(gw), "deployment", key)
+	return nil
 }
 
 func (r *SSHGatewayReconciler) reconcilePDB(ctx context.Context, gw *v1.SSHGateway, name string) error {

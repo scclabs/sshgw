@@ -793,7 +793,7 @@ func Build(routes []Route) Plan {
 	allUsernames := make([]string, 0, len(ordered))
 	totalEstBytes := 96 // shard 0 revision + gateway header line
 
-	appendPrepared := func(pr preparedRule) {
+	appendPrepared := func(routeKey string, pr preparedRule) {
 		for _, u := range pr.rule.Usernames {
 			claimed[u] = true
 		}
@@ -806,6 +806,7 @@ func Build(routes []Route) Plan {
 		allUsernames = append(allUsernames, pr.rule.Usernames...)
 		uEnd := len(allUsernames)
 		plan.Routes = append(plan.Routes, RouteEntry{
+			RouteKey:       routeKey,
 			Usernames:      allUsernames[uStart:uEnd:uEnd],
 			Backend:        pr.rule.Backend,
 			BackendUser:    pr.rule.BackendUser,
@@ -846,15 +847,21 @@ func Build(routes []Route) Plan {
 					MaxTotalConfigBytes,
 				),
 			}
+			// An older route rejected only for size still owns its usernames:
+			// a newer route must not take them over.
+			if !route.Expired {
+				reserveRouteUsernames(route, claimed, bc)
+			}
 			continue
 		}
 		totalEstBytes += routeEst
 		plan.AcceptedRoutes++
+		rk := key(route)
 		if len(multi) == 0 {
-			appendPrepared(single)
+			appendPrepared(rk, single)
 		} else {
 			for j := range multi {
-				appendPrepared(multi[j])
+				appendPrepared(rk, multi[j])
 			}
 		}
 		if !route.Expired {
@@ -862,6 +869,7 @@ func Build(routes []Route) Plan {
 		}
 	}
 
+	fitShardBuckets(&plan)
 	plan.ClaimedUsernames = claimed
 	return plan
 }

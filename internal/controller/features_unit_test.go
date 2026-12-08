@@ -1130,7 +1130,11 @@ func TestP2_ExpiresAtDeterministicClockAndAutoUnblock(t *testing.T) {
 	}
 }
 
-func TestP2_ConfigTooLargeGatewayRejection(t *testing.T) {
+// TestP2_ShardBucketOverflowRejectsNewestRoutes: routes whose usernames all
+// hash to one shard bucket overflow that bucket even at MaxConfigShards. Only
+// the newest routes must be rejected; the gateway itself stays programmed so
+// route removals and key revocations keep reaching the data plane.
+func TestP2_ShardBucketOverflowRejectsNewestRoutes(t *testing.T) {
 	const gwName = "toolarge-gw"
 	defer clearGatewayMetrics(gwName)
 
@@ -1239,32 +1243,42 @@ func TestP2_ConfigTooLargeGatewayRejection(t *testing.T) {
 	}
 	acc := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionAccepted)
 	prog := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionProgrammed)
-	ready := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionReady)
 	if acc == nil || acc.Status != metav1.ConditionTrue || acc.Reason != v1.SSHReasonAccepted {
 		t.Fatalf("Accepted = %+v, want True/Accepted", acc)
 	}
-	if prog == nil || prog.Status != metav1.ConditionFalse || prog.Reason != v1.SSHReasonConfigTooLarge {
-		t.Fatalf("Programmed = %+v, want False/ConfigTooLarge", prog)
+	if prog == nil || prog.Status != metav1.ConditionTrue {
+		t.Fatalf("Programmed = %+v, want True (bucket overflow must not freeze the gateway)", prog)
 	}
-	if ready == nil || ready.Status != metav1.ConditionTrue {
-		t.Fatalf("Ready = %+v, want preserved True", ready)
+	if got.Status.HostKeyFingerprint != existingHostKeyFP || got.Status.ConfigShards < 1 {
+		t.Fatalf("unexpected serving status: %+v", got.Status)
 	}
-	if !slices.Equal(got.Status.Addresses, []string{testExtHostAddr}) ||
-		got.Status.HostKeyFingerprint != existingHostKeyFP ||
-		got.Status.IdentityPublicKeyFingerprint == "" ||
-		got.Status.ConfigShards != 1 {
-		t.Fatalf("ConfigTooLarge cleared active serving status: %+v", got.Status)
+	if len(got.Status.Listeners) != 1 {
+		t.Fatalf("Listeners = %+v", got.Status.Listeners)
 	}
-	if evs := drainEvents(rec); !hasEvent(evs, corev1.EventTypeWarning, v1.SSHReasonConfigTooLarge) {
-		t.Fatalf("events = %v, want Warning ConfigTooLarge", evs)
+	attached := int(got.Status.Listeners[0].AttachedRoutes)
+	if attached < 1 || attached >= routeCount {
+		t.Fatalf("AttachedRoutes = %d, want the oldest routes only (1..%d)", attached, routeCount-1)
 	}
 
-	// Steady-state reconcile while still ConfigTooLarge must not spam duplicate Warning events.
-	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gw)}); err != nil {
+	res, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", got, time.Now(), nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if evs := drainEvents(rec); len(evs) != 0 {
-		t.Fatalf("repeat ConfigTooLarge reconcile emitted %v, want none", evs)
+	for rIdx := range routeCount {
+		key := fmt.Sprintf("%s/huge-route-%d", testTenantNS, rIdx)
+		p, rejected := res.plan.Problems[key]
+		if rIdx < attached {
+			if rejected {
+				t.Fatalf("older route %s rejected: %+v", key, p)
+			}
+			continue
+		}
+		if !rejected || p.Reason != sshgateway.ReasonConfigTooLarge {
+			t.Fatalf("newest route %s problem = %+v (rejected=%v), want ConfigTooLarge", key, p, rejected)
+		}
+	}
+	if evs := drainEvents(rec); hasEvent(evs, corev1.EventTypeWarning, v1.SSHReasonConfigTooLarge) {
+		t.Fatalf("events = %v, gateway must not report ConfigTooLarge", evs)
 	}
 }
 
