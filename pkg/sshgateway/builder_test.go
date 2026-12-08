@@ -512,8 +512,9 @@ func TestBuilderMatchesBuildWithBucketOverflowFallback(t *testing.T) {
 	if len(got.Problems) == 0 {
 		t.Fatalf("expected ConfigTooLarge problem(s) when single bucket overflows, got none")
 	}
-	if !got.ClaimedUsernames[bucketUsers[len(bucketUsers)-1]] {
-		t.Fatalf("expected newest rejected bucket route username %q to remain in ClaimedUsernames", bucketUsers[len(bucketUsers)-1])
+	newestUser := bucketUsers[len(bucketUsers)-1]
+	if !got.ClaimedUsernames[newestUser] {
+		t.Fatalf("expected newest rejected bucket route username %q to remain in ClaimedUsernames", newestUser)
 	}
 	if _, err := MarshalSharded(got, DefaultMaxShardBytes); err != nil {
 		t.Fatalf("MarshalSharded after bucket overflow failed: %v", err)
