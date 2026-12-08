@@ -988,7 +988,7 @@ func checkSnapshotGatewayCIDR(snap *RouteSnapshot, clientIP netip.Addr) bool {
 		return false
 	}
 	if snap.IsBinary() {
-		if ok, _ := binaryShardCheckGatewayACL(snap.BinaryShards[0], clientIP); !ok {
+		if !binaryShardCheckGatewayACL(snap.BinaryShards[0], clientIP) {
 			return false
 		}
 		if !snap.GWAllow.Empty() || !snap.GWDeny.Empty() {
@@ -1218,7 +1218,7 @@ func authorizeBinarySnapshotAttempt(
 	if len(curSnap.BinaryShards) == 0 {
 		return nil, sshgateway.BinaryRouteRef{}, authResultConfigNotReady, errors.New(errMsgConfigUnavailable)
 	}
-	if ok, _ := binaryShardCheckGatewayACL(curSnap.BinaryShards[0], clientIP); !ok {
+	if !binaryShardCheckGatewayACL(curSnap.BinaryShards[0], clientIP) {
 		curSnap.BinaryShards[0].DummyAuthorizeKey(wireKey)
 		return nil, sshgateway.BinaryRouteRef{}, authResultGatewayCIDRDenied, errors.New(errMsgGatewayDenied)
 	}

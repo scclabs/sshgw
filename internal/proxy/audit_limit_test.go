@@ -21,7 +21,7 @@ func TestAuditMaxSessionBytesFailsClosed(t *testing.T) {
 	defer func() { _ = mgr.Close() }()
 
 	var cbErr error
-	rec, err := mgr.OpenSessionWithMeta(SessionMetadata{User: "alice"}, func(e error) { cbErr = e })
+	rec, err := mgr.OpenSessionWithMeta(SessionMetadata{User: testUserAlice}, func(e error) { cbErr = e })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestAuditMaxSessionBytesZeroIsUnlimited(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = mgr.Close() }()
-	rec, err := mgr.OpenSessionWithMeta(SessionMetadata{User: "bob"}, nil)
+	rec, err := mgr.OpenSessionWithMeta(SessionMetadata{User: hardeningUserBob}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

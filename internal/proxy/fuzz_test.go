@@ -82,7 +82,7 @@ func FuzzProxyProtocol(f *testing.F) {
 
 	compiled := compileProxyProtocol(ProxyProtocolConfig{
 		Enabled:           true,
-		AllowedPrefixes:   []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
+		AllowedPrefixes:   []netip.Prefix{netip.MustParsePrefix(testLoopbackCIDR)},
 		ReadHeaderTimeout: 50 * time.Millisecond,
 	})
 	peer := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}
@@ -151,9 +151,9 @@ func FuzzSSHHandshakeStateMachine(f *testing.F) {
 	}
 	wireB64 := strings.Fields(userPubLine)[1]
 	shardBytes, err := sshgateway.MarshalBinaryShard(0, 1, 1, sshgateway.ShardOptions{}, []sshgateway.RouteEntry{{
-		Usernames:   []string{"alice"},
+		Usernames:   []string{testUserAlice},
 		Backend:     "127.0.0.1:2222",
-		BackendUser: "app",
+		BackendUser: testBackendUserApp,
 		WireKeysB64: []string{wireB64},
 		HostKeyLine: backendPubLine,
 	}})

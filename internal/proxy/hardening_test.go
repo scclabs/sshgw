@@ -552,7 +552,7 @@ func TestDialerSSRFGuard_ForbiddenAndAllowedIPs(t *testing.T) {
 		"0.0.0.0:22",
 		"[::]:22",
 		"[::ffff:0.0.0.0]:22",
-		"169.254.169.254:80",
+		testMetadataAddr,
 		"169.254.0.1:22",
 		"[fe80::1]:22",
 		"[fe80::1%eth0]:22",

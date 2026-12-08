@@ -456,10 +456,7 @@ func (s *Store) resyncInterval() time.Duration {
 
 func (s *Store) computeWatchWait(nextResync time.Time) time.Duration {
 	now := s.now()
-	waitDur := nextResync.Sub(now)
-	if waitDur < 0 {
-		waitDur = 0
-	}
+	waitDur := max(nextResync.Sub(now), 0)
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
 

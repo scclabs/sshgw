@@ -54,7 +54,7 @@ func assertNoGoroutineLeak(t *testing.T, base int) {
 	t.Fatalf("goroutine leak detected: baseline=%d current=%d", base, runtime.NumGoroutine())
 }
 
-func writeBinaryShardFile(t *testing.T, dir string, shardIdx, shardCount int, gen uint64, opts sshgateway.ShardOptions, entries []sshgateway.RouteEntry, compress bool) []byte {
+func writeBinaryShardFile(t *testing.T, dir string, shardIdx, shardCount int, gen uint64, opts sshgateway.ShardOptions, entries []sshgateway.RouteEntry, compress bool) {
 	t.Helper()
 	raw, err := sshgateway.MarshalBinaryShard(shardIdx, shardCount, gen, opts, entries)
 	if err != nil {
@@ -72,7 +72,6 @@ func writeBinaryShardFile(t *testing.T, dir string, shardIdx, shardCount int, ge
 	if err := os.Rename(tmp, dst); err != nil {
 		t.Fatalf("rename shard %s: %v", dst, err)
 	}
-	return payload
 }
 
 func TestBinaryShard_ZeroCopyMmapAndLegacyUpgrade(t *testing.T) {
@@ -240,7 +239,7 @@ func TestStore_EventDrivenWatcher(t *testing.T) {
 
 	// Atomic shard rename must trigger fast reload (< 2s) despite 5-minute poll interval.
 	writeBinaryShardFile(t, env.configDir, 0, 1, 2, sshgateway.ShardOptions{}, []sshgateway.RouteEntry{{
-		Usernames:   []string{"bob"},
+		Usernames:   []string{hardeningUserBob},
 		Backend:     nextgenTargetBackend,
 		BackendUser: testBackendUser,
 		WireKeysB64: []string{bobKey.wireB64},
@@ -251,7 +250,7 @@ func TestStore_EventDrivenWatcher(t *testing.T) {
 	for {
 		snap := st.Snapshot()
 		if snap != nil && snap.IsBinary() {
-			if _, _, ok := snap.LookupBinary("bob"); ok {
+			if _, _, ok := snap.LookupBinary(hardeningUserBob); ok {
 				break
 			}
 		}
@@ -366,12 +365,12 @@ func BenchmarkAuthorizeAuthAttempt_BinaryShard_100000Routes(b *testing.B) {
 	}
 
 	opts := sshgateway.ShardOptions{
-		GatewayAllowedCIDRs: []string{"10.0.0.0/8", "2001:db8::/32"},
-		GatewayDeniedCIDRs:  []string{"10.99.0.0/16"},
+		GatewayAllowedCIDRs: []string{testGWAllowCIDR, testGWAllowCIDRv6},
+		GatewayDeniedCIDRs:  []string{testGWDenyCIDR},
 	}
 	policies := []sshgateway.AccessPolicy{{
 		AllowListMode: true,
-		AllowedCIDRs:  []string{"10.1.0.0/16"},
+		AllowedCIDRs:  []string{testPolicyAllowCIDR},
 		DeniedCIDRs:   []string{"10.1.99.0/24"},
 	}}
 	var targetUser string
@@ -384,10 +383,10 @@ func BenchmarkAuthorizeAuthAttempt_BinaryShard_100000Routes(b *testing.B) {
 		buckets[idx] = append(buckets[idx], sshgateway.RouteEntry{
 			Usernames:      []string{u},
 			Backend:        nextgenTargetBackend,
-			BackendUser:    "app",
+			BackendUser:    testBackendUserApp,
 			WireKeysB64:    []string{b64},
 			HostKeyLine:    pubLine,
-			AllowedCIDRs:   []string{"10.1.2.0/24"},
+			AllowedCIDRs:   []string{testRouteAllowCIDR},
 			DeniedCIDRs:    []string{"10.1.2.250/32"},
 			AccessPolicies: policies,
 		})
@@ -802,8 +801,8 @@ func TestAuth_DummyAuthorizeKeyOnMissingUserAndDeniedACL(t *testing.T) {
 
 	dir := t.TempDir()
 	opts := sshgateway.ShardOptions{
-		GatewayAllowedCIDRs: []string{"10.0.0.0/8"},
-		GatewayDeniedCIDRs:  []string{"10.99.0.0/16"},
+		GatewayAllowedCIDRs: []string{testGWAllowCIDR},
+		GatewayDeniedCIDRs:  []string{testGWDenyCIDR},
 	}
 	entry := sshgateway.RouteEntry{
 		Usernames:    []string{testUserAlice},
@@ -811,11 +810,11 @@ func TestAuth_DummyAuthorizeKeyOnMissingUserAndDeniedACL(t *testing.T) {
 		BackendUser:  testBackendUser,
 		WireKeysB64:  []string{aliceKey.wireB64},
 		HostKeyLine:  backendHost.pubLine,
-		AllowedCIDRs: []string{"10.1.0.0/16"},
+		AllowedCIDRs: []string{testPolicyAllowCIDR},
 		DeniedCIDRs:  []string{"10.1.1.50/32"},
 		AccessPolicies: []sshgateway.AccessPolicy{{
 			AllowListMode: true,
-			AllowedCIDRs:  []string{"10.1.0.0/16"},
+			AllowedCIDRs:  []string{testPolicyAllowCIDR},
 			DeniedCIDRs:   []string{"10.1.2.50/32"},
 		}},
 	}
@@ -858,7 +857,7 @@ func TestAuth_DummyAuthorizeKeyOnMissingUserAndDeniedACL(t *testing.T) {
 func TestDialerSSRFGuard_MetadataBlockedIPsLocalIPAndDirectClusterIP(t *testing.T) {
 	// 1. Metadata & special address checks in validateUpstreamDialAddress.
 	for _, badAddr := range []string{
-		"169.254.169.254:80",
+		testMetadataAddr,
 		"100.100.100.200:80",
 		"[fd00:ec2::254]:80",
 		"0.0.0.0:22",
@@ -873,7 +872,7 @@ func TestDialerSSRFGuard_MetadataBlockedIPsLocalIPAndDirectClusterIP(t *testing.
 		}
 	}
 	// Cloud metadata remains forbidden even when allowLoopback=true.
-	for _, metaAddr := range []string{"100.100.100.200:80", "[fd00:ec2::254]:80", "169.254.169.254:80"} {
+	for _, metaAddr := range []string{"100.100.100.200:80", "[fd00:ec2::254]:80", testMetadataAddr} {
 		if err := validateUpstreamDialAddress(metaAddr, true); !errors.Is(err, errUpstreamIPForbidden) {
 			t.Fatalf("validateUpstreamDialAddress(%q, true) = %v, want errUpstreamIPForbidden", metaAddr, err)
 		}

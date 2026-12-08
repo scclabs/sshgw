@@ -283,33 +283,33 @@ func binaryShardContainsKeyDigest(sh *sshgateway.BinaryShard, username string, k
 	return matched == 1
 }
 
-func binaryShardCheckGatewayACL(shard0 *sshgateway.BinaryShard, clientIP netip.Addr) (bool, string) {
+func binaryShardCheckGatewayACL(shard0 *sshgateway.BinaryShard, clientIP netip.Addr) bool {
 	if shard0 == nil {
-		return true, ""
+		return true
 	}
 	ipVal, isV4, ok := binAddrToU128(clientIP)
 	if !ok {
-		return false, "invalid client IP"
+		return false
 	}
 	buf := shard0.RawBytes()
 	if len(buf) < 64 {
-		return false, "invalid binary shard"
+		return false
 	}
 	gBase := int(binary.LittleEndian.Uint32(buf[binOffGlobalOff : binOffGlobalOff+4]))
 	arenaOff := int(binary.LittleEndian.Uint32(buf[binOffArenaOff : binOffArenaOff+4]))
 	if gBase+8 > arenaOff {
-		return false, "invalid binary shard global section"
+		return false
 	}
 	gwAllow := binary.LittleEndian.Uint32(buf[gBase : gBase+4])
 	gwDeny := binary.LittleEndian.Uint32(buf[gBase+4 : gBase+8])
 
 	if binCIDRSetContains(buf, gwDeny, ipVal, isV4) {
-		return false, "client IP denied by gateway"
+		return false
 	}
 	if binCIDRSetHasRanges(buf, gwAllow) && !binCIDRSetContains(buf, gwAllow, ipVal, isV4) {
-		return false, "client IP not allowed by gateway"
+		return false
 	}
-	return true, ""
+	return true
 }
 
 func binCIDRSetHasRanges(buf []byte, cidrIdx uint32) bool {

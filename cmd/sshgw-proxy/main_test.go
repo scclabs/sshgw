@@ -5,6 +5,12 @@ import (
 	"testing"
 )
 
+const (
+	testProxyBin        = "/sshgw-proxy"
+	testListenAddrFlag  = "--listen-addr"
+	testListenAddrValue = ":2222"
+)
+
 func TestProxyArgsFromOS(t *testing.T) {
 	tests := []struct {
 		name string
@@ -18,18 +24,18 @@ func TestProxyArgsFromOS(t *testing.T) {
 		},
 		{
 			name: "binary only",
-			in:   []string{"/sshgw-proxy"},
+			in:   []string{testProxyBin},
 			want: nil,
 		},
 		{
 			name: "strips leading proxy subcommand",
-			in:   []string{"/sshgw-proxy", "proxy", "--listen-addr", ":2222"},
-			want: []string{"--listen-addr", ":2222"},
+			in:   []string{testProxyBin, "proxy", testListenAddrFlag, testListenAddrValue},
+			want: []string{testListenAddrFlag, testListenAddrValue},
 		},
 		{
 			name: "keeps direct flags unchanged",
-			in:   []string{"/sshgw-proxy", "--listen-addr", ":2222"},
-			want: []string{"--listen-addr", ":2222"},
+			in:   []string{testProxyBin, testListenAddrFlag, testListenAddrValue},
+			want: []string{testListenAddrFlag, testListenAddrValue},
 		},
 	}
 
