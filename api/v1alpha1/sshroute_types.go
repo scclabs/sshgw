@@ -155,6 +155,11 @@ type SSHRouteRule struct {
 	// without deleting it.
 	// +optional
 	Disabled bool `json:"disabled,omitempty"`
+	// requireHardwareKey restricts public-key authentication for this rule to
+	// FIDO2/U2F hardware-backed key types (sk-ssh-ed25519@openssh.com and
+	// sk-ecdsa-sha2-nistp256@openssh.com) with mandatory user-presence touch.
+	// +optional
+	RequireHardwareKey bool `json:"requireHardwareKey,omitempty"`
 }
 
 // SSHRouteSpec defines the desired state of SSHRoute.

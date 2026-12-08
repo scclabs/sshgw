@@ -505,6 +505,25 @@ type SSHGatewaySpec struct {
 	// connections are not timed out.
 	// +optional
 	IdleTimeout *metav1.Duration `json:"idleTimeout,omitempty"`
+	// maxSessionDuration enforces a hard upper bound on how long any
+	// authenticated SSH connection may remain open regardless of activity
+	// (1m..168h). When omitted, connections have no fixed maximum lifetime.
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m') && duration(self) <= duration('168h')",message="maxSessionDuration must be between 1m and 168h"
+	// +optional
+	MaxSessionDuration *metav1.Duration `json:"maxSessionDuration,omitempty"`
+	// maxConcurrentSessionsPerUser caps the number of concurrent authenticated
+	// SSH connections per username on each gateway pod (1..4096). When omitted,
+	// no per-user concurrency cap is enforced.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=4096
+	// +optional
+	MaxConcurrentSessionsPerUser *int32 `json:"maxConcurrentSessionsPerUser,omitempty"`
+	// requireHardwareKey restricts public-key authentication across all routes
+	// attached to this gateway to FIDO2/U2F hardware-backed key types
+	// (sk-ssh-ed25519@openssh.com and sk-ecdsa-sha2-nistp256@openssh.com) with
+	// mandatory user-presence touch.
+	// +optional
+	RequireHardwareKey bool `json:"requireHardwareKey,omitempty"`
 	// upstreamDialTimeout bounds how long the sshgw proxy waits when dialing
 	// and handshaking with an upstream SSH backend (1s..60s). Defaults to 10s.
 	// +kubebuilder:default="10s"

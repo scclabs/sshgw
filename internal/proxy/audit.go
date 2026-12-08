@@ -50,10 +50,12 @@ type AuditConfig struct {
 // SessionMetadata identifies the client and upstream target recorded into
 // session audit headers.
 type SessionMetadata struct {
-	User        string
-	ClientIP    string
-	Backend     string
-	BackendUser string
+	User           string
+	ClientIP       string
+	Backend        string
+	BackendUser    string
+	KeyFingerprint string
+	KeyType        string
 }
 
 // ValidateAuditGatewaySubdir verifies that subdir is empty or a single strict
@@ -265,6 +267,14 @@ func newSessionRecorderWithMeta(
 		b = appendSanitizedAuditText(b, meta.Backend, maxAuditMetaFieldBytes)
 		b = append(b, " backend_user="...)
 		b = appendSanitizedAuditText(b, meta.BackendUser, maxAuditMetaFieldBytes)
+		if meta.KeyFingerprint != "" {
+			b = append(b, " key_fp="...)
+			b = appendSanitizedAuditText(b, meta.KeyFingerprint, maxAuditMetaFieldBytes)
+		}
+		if meta.KeyType != "" {
+			b = append(b, " key_type="...)
+			b = appendSanitizedAuditText(b, meta.KeyType, maxAuditMetaFieldBytes)
+		}
 		b = append(b, "]\n"...)
 		rec.encBuf = b
 		if _, err := w.Write(rec.encBuf); err != nil {
@@ -592,6 +602,14 @@ func (r *SessionRecorder) writeAsciicastHeaderLocked() error {
 	b = appendJSONStringBytes(b, []byte(r.meta.Backend))
 	b = append(b, `,"SSHGW_BACKEND_USER":`...)
 	b = appendJSONStringBytes(b, []byte(r.meta.BackendUser))
+	if r.meta.KeyFingerprint != "" {
+		b = append(b, `,"SSHGW_KEY_FINGERPRINT":`...)
+		b = appendJSONStringBytes(b, []byte(r.meta.KeyFingerprint))
+	}
+	if r.meta.KeyType != "" {
+		b = append(b, `,"SSHGW_KEY_TYPE":`...)
+		b = appendJSONStringBytes(b, []byte(r.meta.KeyType))
+	}
 	b = append(b, "}}\n"...)
 	r.encBuf = b
 	if _, err := r.file.Write(b); err != nil {

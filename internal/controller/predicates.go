@@ -328,7 +328,8 @@ func routeRelevantGatewayPredicate(gwNS string) predicate.Predicate {
 				oldMsg != newMsg ||
 				!slices.Equal(oldGW.Status.Addresses, newGW.Status.Addresses) ||
 				!equality.Semantic.DeepEqual(oldGW.Spec.Listeners, newGW.Spec.Listeners) ||
-				!int32PtrEqual(oldGW.Spec.MaxUsernamesPerNamespace, newGW.Spec.MaxUsernamesPerNamespace)
+				!int32PtrEqual(oldGW.Spec.MaxUsernamesPerNamespace, newGW.Spec.MaxUsernamesPerNamespace) ||
+				oldGW.Spec.RequireHardwareKey != newGW.Spec.RequireHardwareKey
 		},
 		GenericFunc: func(e event.GenericEvent) bool { return e.Object != nil },
 	}

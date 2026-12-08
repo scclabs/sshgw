@@ -92,45 +92,47 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 	}
 
 	var (
-		listenAddr             string
-		probeAddr              string
-		metricsAddr            string
-		configDir              string
-		hostKeyDir             string
-		identityKeyPath        string
-		loginGraceTime         time.Duration
-		upstreamDialTimeout    time.Duration
-		shutdownDrainTimeout   time.Duration
-		idleTimeout            time.Duration
-		maxConnections         int
-		maxUnauthConnections   int
-		maxUnauthPerIP         int
-		maxSessionsPerConn     int
-		upstreamMux            bool
-		upstreamMuxMaxSessions int
-		upstreamMuxIdle        time.Duration
-		bannerText             string
-		logLevel               string
-		logFormat              string
-		proxyProtoAllowed      string
-		proxyProtoTimeout      time.Duration
-		failToBanEnabled       bool
-		failToBanMaxFailures   int
-		failToBanBanDuration   time.Duration
-		failToBanMaxTrackedIPs int
-		failToBanLogOnly       bool
-		failToBanIgnoreCIDRs   string
-		auditDir               string
-		auditFormat            string
-		auditGatewaySubdir     string
-		auditUsernameSubdir    bool
-		auditMaxSessionBytes   int64
-		auditMaxOpenFiles      int
-		snapshotURL            string
-		snapshotVerifyPubKey   string
-		snapshotCacheDir       string
-		snapshotPollInterval   time.Duration
-		blockedUpstreamIPs     string
+		listenAddr                   string
+		probeAddr                    string
+		metricsAddr                  string
+		configDir                    string
+		hostKeyDir                   string
+		identityKeyPath              string
+		loginGraceTime               time.Duration
+		upstreamDialTimeout          time.Duration
+		shutdownDrainTimeout         time.Duration
+		idleTimeout                  time.Duration
+		maxSessionDuration           time.Duration
+		maxConcurrentSessionsPerUser int
+		maxConnections               int
+		maxUnauthConnections         int
+		maxUnauthPerIP               int
+		maxSessionsPerConn           int
+		upstreamMux                  bool
+		upstreamMuxMaxSessions       int
+		upstreamMuxIdle              time.Duration
+		bannerText                   string
+		logLevel                     string
+		logFormat                    string
+		proxyProtoAllowed            string
+		proxyProtoTimeout            time.Duration
+		failToBanEnabled             bool
+		failToBanMaxFailures         int
+		failToBanBanDuration         time.Duration
+		failToBanMaxTrackedIPs       int
+		failToBanLogOnly             bool
+		failToBanIgnoreCIDRs         string
+		auditDir                     string
+		auditFormat                  string
+		auditGatewaySubdir           string
+		auditUsernameSubdir          bool
+		auditMaxSessionBytes         int64
+		auditMaxOpenFiles            int
+		snapshotURL                  string
+		snapshotVerifyPubKey         string
+		snapshotCacheDir             string
+		snapshotPollInterval         time.Duration
+		blockedUpstreamIPs           string
 	)
 
 	fs.StringVar(&listenAddr, "listen-addr", ":2222", "SSH TCP listen address.")
@@ -148,6 +150,10 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 		"Maximum duration to drain active SSH sessions after SIGTERM/SIGINT.")
 	fs.DurationVar(&idleTimeout, "idle-timeout", 0,
 		"Maximum idle duration for an authenticated SSH connection with no session activity (0 disables).")
+	fs.DurationVar(&maxSessionDuration, "max-session-duration", 0,
+		"Hard upper bound on how long an authenticated SSH connection may stay open regardless of activity (0 disables).")
+	fs.IntVar(&maxConcurrentSessionsPerUser, "max-concurrent-sessions-per-user", 0,
+		"Maximum concurrent authenticated SSH connections per username (0 disables).")
 	fs.IntVar(&maxConnections, "max-connections", 4096, "Maximum concurrent TCP connections.")
 	fs.IntVar(&maxUnauthConnections, "max-unauth-connections", 512,
 		"Maximum concurrent unauthenticated SSH handshakes.")
@@ -227,7 +233,7 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 		return ServerConfig{}, logger, err
 	}
 
-	parsedAuditFormat, err := validateAuditAndIdleFlags(idleTimeout, auditMaxSessionBytes, auditFormat, auditGatewaySubdir)
+	parsedAuditFormat, err := validateAuditAndIdleFlags(idleTimeout, maxSessionDuration, maxConcurrentSessionsPerUser, auditMaxSessionBytes, auditFormat, auditGatewaySubdir)
 	if err != nil {
 		return ServerConfig{}, logger, err
 	}
@@ -248,20 +254,22 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 
 	trimmedAuditDir := strings.TrimSpace(auditDir)
 	return ServerConfig{
-		ListenAddr:           listenAddr,
-		ProbeAddr:            probeAddr,
-		MetricsAddr:          metricsAddr,
-		ConfigDir:            configDir,
-		HostKeyDir:           hostKeyDir,
-		IdentityKeyPath:      identityKeyPath,
-		LoginGraceTime:       loginGraceTime,
-		UpstreamDialTimeout:  upstreamDialTimeout,
-		ShutdownDrainTimeout: shutdownDrainTimeout,
-		IdleTimeout:          idleTimeout,
-		MaxConnections:       maxConnections,
-		MaxUnauthConnections: maxUnauthConnections,
-		MaxUnauthPerIP:       maxUnauthPerIP,
-		MaxSessionsPerConn:   maxSessionsPerConn,
+		ListenAddr:                   listenAddr,
+		ProbeAddr:                    probeAddr,
+		MetricsAddr:                  metricsAddr,
+		ConfigDir:                    configDir,
+		HostKeyDir:                   hostKeyDir,
+		IdentityKeyPath:              identityKeyPath,
+		LoginGraceTime:               loginGraceTime,
+		UpstreamDialTimeout:          upstreamDialTimeout,
+		ShutdownDrainTimeout:         shutdownDrainTimeout,
+		IdleTimeout:                  idleTimeout,
+		MaxSessionDuration:           maxSessionDuration,
+		MaxConcurrentSessionsPerUser: maxConcurrentSessionsPerUser,
+		MaxConnections:               maxConnections,
+		MaxUnauthConnections:         maxUnauthConnections,
+		MaxUnauthPerIP:               maxUnauthPerIP,
+		MaxSessionsPerConn:           maxSessionsPerConn,
 		UpstreamMux: UpstreamMuxConfig{
 			Enabled:            upstreamMux,
 			MaxSessionsPerConn: upstreamMuxMaxSessions,
@@ -300,12 +308,19 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 }
 
 func validateAuditAndIdleFlags(
-	idleTimeout time.Duration,
+	idleTimeout, maxSessionDuration time.Duration,
+	maxConcurrentSessionsPerUser int,
 	auditMaxSessionBytes int64,
 	auditFormat, auditGatewaySubdir string,
 ) (string, error) {
 	if idleTimeout < 0 {
 		return "", errors.New("invalid --idle-timeout: must be >= 0")
+	}
+	if maxSessionDuration < 0 {
+		return "", errors.New("invalid --max-session-duration: must be >= 0")
+	}
+	if maxConcurrentSessionsPerUser < 0 {
+		return "", errors.New("invalid --max-concurrent-sessions-per-user: must be >= 0")
 	}
 	if auditMaxSessionBytes < 0 {
 		return "", errors.New("invalid --audit-max-session-bytes: must be >= 0")

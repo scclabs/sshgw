@@ -71,17 +71,18 @@ type RouteEntry struct {
 	// RouteKey is the "<namespace>/<name>" of the SSHRoute that produced this
 	// entry. It is planning metadata only: it is never serialized into shards
 	// nor part of the shard content hash.
-	RouteKey          string
-	Usernames         []string
-	Backend           string
-	BackendUser       string
-	WireKeysB64       []string
-	HostKeyLine       string
-	AllowedCIDRs      []string
-	DeniedCIDRs       []string
-	AccessPolicies    []AccessPolicy
-	ExpiresAtUnix     int64
-	ResolvedClusterIP bool
+	RouteKey           string
+	Usernames          []string
+	Backend            string
+	BackendUser        string
+	WireKeysB64        []string
+	HostKeyLine        string
+	AllowedCIDRs       []string
+	DeniedCIDRs        []string
+	AccessPolicies     []AccessPolicy
+	ExpiresAtUnix      int64
+	ResolvedClusterIP  bool
+	RequireHardwareKey bool
 }
 
 // ShardOptions holds shard-0 gateway-level CIDR ACLs and optional per-IP

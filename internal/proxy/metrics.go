@@ -32,6 +32,7 @@ const (
 	authResultPolicyDenied        = "policy_denied"
 	authResultRouteCIDRDenied     = "route_cidr_denied"
 	authResultKeyMismatch         = "key_mismatch"
+	authResultHardwareKeyRequired = "hardware_key_required"
 	authResultHandshakeError      = "handshake_error"
 	upstreamReasonIdentityMissing = "identity_missing"
 	upstreamReasonHostKeyMissing  = "hostkey_missing"
@@ -163,21 +164,23 @@ func (h *AtomicHistogram) Observe(val float64) {
 // sshgw proxy engine using pure Go stdlib atomic primitives and Prometheus
 // Text Exposition Format 0.0.4 (never labeling by client IP or ephemeral port).
 type Metrics struct {
-	ActiveConnections       *AtomicGauge
-	ActiveSessions          *AtomicGauge
-	ConnectionsTotal        *AtomicCounterVec
-	AuthTotal               *AtomicCounterVec
-	UpstreamErrors          *AtomicCounterVec
-	ConfigReady             *AtomicGauge
-	ConfigRoutes            *AtomicGauge
-	ConfigShards            *AtomicGauge
-	ConfigReloadErrors      *AtomicCounter
-	AuditWriteErrors        *AtomicCounter
-	IdleTimeouts            *AtomicCounter
-	RevokedSessions         *AtomicCounter
-	HandshakeDuration       *AtomicHistogram
-	UpstreamPoolConnections *AtomicGauge
-	UpstreamSessionOpens    *AtomicCounterVec
+	ActiveConnections          *AtomicGauge
+	ActiveSessions             *AtomicGauge
+	ConnectionsTotal           *AtomicCounterVec
+	AuthTotal                  *AtomicCounterVec
+	UpstreamErrors             *AtomicCounterVec
+	ConfigReady                *AtomicGauge
+	ConfigRoutes               *AtomicGauge
+	ConfigShards               *AtomicGauge
+	ConfigReloadErrors         *AtomicCounter
+	AuditWriteErrors           *AtomicCounter
+	IdleTimeouts               *AtomicCounter
+	MaxSessionDurationTimeouts *AtomicCounter
+	RevokedSessions            *AtomicCounter
+	UserSessionLimitRejects    *AtomicCounter
+	HandshakeDuration          *AtomicHistogram
+	UpstreamPoolConnections    *AtomicGauge
+	UpstreamSessionOpens       *AtomicCounterVec
 
 	upstreamOpenReused *AtomicCounter
 	upstreamOpenDialed *AtomicCounter
@@ -195,15 +198,16 @@ type Metrics struct {
 	connRateLimited        *AtomicCounter
 	connAccepted           *AtomicCounter
 
-	authSuccess           *AtomicCounter
-	authCertRejected      *AtomicCounter
-	authConfigNotReady    *AtomicCounter
-	authGatewayCIDRDenied *AtomicCounter
-	authRouteNotFound     *AtomicCounter
-	authPolicyDenied      *AtomicCounter
-	authRouteCIDRDenied   *AtomicCounter
-	authKeyMismatch       *AtomicCounter
-	authHandshakeError    *AtomicCounter
+	authSuccess             *AtomicCounter
+	authCertRejected        *AtomicCounter
+	authConfigNotReady      *AtomicCounter
+	authGatewayCIDRDenied   *AtomicCounter
+	authRouteNotFound       *AtomicCounter
+	authPolicyDenied        *AtomicCounter
+	authRouteCIDRDenied     *AtomicCounter
+	authKeyMismatch         *AtomicCounter
+	authHardwareKeyRequired *AtomicCounter
+	authHandshakeError      *AtomicCounter
 
 	upstreamIdentityMissing *AtomicCounter
 	upstreamHostKeyMissing  *AtomicCounter
@@ -242,6 +246,7 @@ func NewMetrics() *Metrics {
 			authResultConfigNotReady,
 			authResultGatewayCIDRDenied,
 			authResultHandshakeError,
+			authResultHardwareKeyRequired,
 			authResultKeyMismatch,
 			authResultPolicyDenied,
 			authResultRouteCIDRDenied,
@@ -259,15 +264,17 @@ func NewMetrics() *Metrics {
 			upstreamReasonHostKeyMissing,
 			upstreamReasonIdentityMissing,
 		),
-		ConfigReady:             &AtomicGauge{},
-		ConfigRoutes:            &AtomicGauge{},
-		ConfigShards:            &AtomicGauge{},
-		ConfigReloadErrors:      &AtomicCounter{},
-		AuditWriteErrors:        &AtomicCounter{},
-		IdleTimeouts:            &AtomicCounter{},
-		RevokedSessions:         &AtomicCounter{},
-		HandshakeDuration:       &AtomicHistogram{},
-		UpstreamPoolConnections: &AtomicGauge{},
+		ConfigReady:                &AtomicGauge{},
+		ConfigRoutes:               &AtomicGauge{},
+		ConfigShards:               &AtomicGauge{},
+		ConfigReloadErrors:         &AtomicCounter{},
+		AuditWriteErrors:           &AtomicCounter{},
+		IdleTimeouts:               &AtomicCounter{},
+		MaxSessionDurationTimeouts: &AtomicCounter{},
+		RevokedSessions:            &AtomicCounter{},
+		UserSessionLimitRejects:    &AtomicCounter{},
+		HandshakeDuration:          &AtomicHistogram{},
+		UpstreamPoolConnections:    &AtomicGauge{},
 		UpstreamSessionOpens: newAtomicCounterVec(
 			"sshgw_proxy_upstream_session_opens_total",
 			"Total upstream session channel opens partitioned by upstream connection mode (dialed, reused).",
@@ -300,6 +307,7 @@ func NewMetrics() *Metrics {
 	m.authPolicyDenied = m.AuthTotal.WithLabelValues(authResultPolicyDenied)
 	m.authRouteCIDRDenied = m.AuthTotal.WithLabelValues(authResultRouteCIDRDenied)
 	m.authKeyMismatch = m.AuthTotal.WithLabelValues(authResultKeyMismatch)
+	m.authHardwareKeyRequired = m.AuthTotal.WithLabelValues(authResultHardwareKeyRequired)
 	m.authHandshakeError = m.AuthTotal.WithLabelValues(authResultHandshakeError)
 
 	m.upstreamIdentityMissing = m.UpstreamErrors.WithLabelValues(upstreamReasonIdentityMissing)
@@ -330,6 +338,8 @@ func (m *Metrics) incAuth(reason string) {
 		m.authRouteCIDRDenied.Inc()
 	case authResultKeyMismatch:
 		m.authKeyMismatch.Inc()
+	case authResultHardwareKeyRequired:
+		m.authHardwareKeyRequired.Inc()
 	case authResultHandshakeError:
 		m.authHandshakeError.Inc()
 	default:
@@ -396,6 +406,9 @@ func (m *Metrics) writePrometheusText(bw *bufio.Writer) {
 		"Duration in seconds of downstream SSH handshake and public-key authentication.", m.HandshakeDuration)
 	writeUintCounter(bw, "sshgw_proxy_idle_timeouts_total",
 		"Total authenticated SSH connections terminated after exceeding idle timeout.", m.IdleTimeouts.v.Load())
+	writeUintCounter(bw, "sshgw_proxy_max_session_duration_timeouts_total",
+		"Total authenticated SSH connections terminated after reaching maximum session duration.",
+		m.MaxSessionDurationTimeouts.v.Load())
 	writeUintCounter(bw, "sshgw_proxy_revoked_sessions_total",
 		"Total active SSH connections closed after authorization or route change.", m.RevokedSessions.v.Load())
 	writeCounterVec(bw, m.UpstreamErrors)
@@ -403,6 +416,9 @@ func (m *Metrics) writePrometheusText(bw *bufio.Writer) {
 		"Number of shared upstream SSH connections held by the upstream multiplexing pool.",
 		m.UpstreamPoolConnections.v.Load())
 	writeCounterVec(bw, m.UpstreamSessionOpens)
+	writeUintCounter(bw, "sshgw_proxy_user_session_limit_rejects_total",
+		"Total authenticated SSH connections rejected after exceeding per-user concurrency limit.",
+		m.UserSessionLimitRejects.v.Load())
 }
 
 func writeMetricHeader(bw *bufio.Writer, name, help, typ string) {

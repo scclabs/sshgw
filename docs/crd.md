@@ -120,6 +120,9 @@ spec:
 | `spec.logLevel` | `info` | `sshgw-proxy` 日志级别：`debug` / `info` / `warn` / `error`。 |
 | `spec.loginGraceTime` | 默认 `30s` | SSH 登录握手宽限时长（`1s`–`10m`）。 |
 | `spec.idleTimeout` | 空（不超时） | 认证后连接空闲超时时长（`10s`–`24h`）。基于会话开启、通道请求及实际载荷 I/O（`stdin`/`stdout`/`stderr`）刷新活跃时间，忽略被动 `keepalive@openssh.com` 心跳；超时自动断连并递增 `sshgw_proxy_idle_timeouts_total`。 |
+| `spec.maxSessionDuration` | 空（不限制） | 已认证 SSH 连接硬性最长存活时长（`1m`–`168h`），无论是否有持续终端 I/O，到达上限后均强制断连并递增 `sshgw_proxy_max_session_duration_timeouts_total` 与 `sshgw_proxy_revoked_sessions_total`。 |
+| `spec.maxConcurrentSessionsPerUser` | 空（不限制） | 单网关 Pod 上每个登录用户名的并发活跃 SSH 连接上限（`1`–`4096`）；超限时拒绝新建连接、记录含 `keyFingerprint` 的告警日志并递增 `sshgw_proxy_user_session_limit_rejects_total`。 |
+| `spec.requireHardwareKey` | `false` | 为 `true` 时，挂载到本网关的所有路由均仅允许 FIDO2/U2F 硬件驻留公钥（`sk-ssh-ed25519@openssh.com`、`sk-ecdsa-sha2-nistp256@openssh.com`），包含普通软件公钥的路由将被控制面与数据面双重 fail-closed 拒绝（`InvalidAuthorizedKeys`）。 |
 | `spec.upstreamDialTimeout` | `10s` | 拨号并与上游后端 `sshd` 完成 SSH 握手的超时上限（`1s`–`60s`，CEL 校验），渲染为数据面 `--upstream-dial-timeout`。 |
 | `spec.bannerText` | 空 | 连接认证前展示的 SSH Banner 文本（≤4096 字节，禁止 NUL 字节；`$` 自动转义为 `$$` 防止 kubelet 环境变量展开）。**安全建议**：保持中性提示（如 `"Authorized access only.\n"`），避免泄露集群名、网关名或环境信息。 |
 | `spec.metrics.enabled` | `false` | 是否启用 `sshgw-proxy` 低基数 Prometheus 指标端点并创建内部 `ClusterIP` Service `sshgw-<gateway>-metrics`。 |
@@ -173,6 +176,7 @@ spec:
 | `spec.rules` | 是（1–16） | 一条启用规则对应一条路由转发条目（单规则预算上限 `64 KiB` / `MaxRuleBytes`）。 |
 | `spec.rules[].matches` | 是（1–16） | `username` 为客户端登录名，匹配 `^[a-z_][a-z0-9_-]{0,31}$`，在同一网关内全局唯一（同一路由跨规则重复亦报 `UsernameConflict`）。 |
 | `spec.rules[].disabled` | 否（默认 `false`） | 停用单条规则；若所有规则均停用则整条路由报 `Disabled`。 |
+| `spec.rules[].requireHardwareKey` | 否（默认 `false`） | 为 `true` 时，该规则仅允许 FIDO2/U2F 硬件驻留公钥（`sk-ssh-ed25519@openssh.com`、`sk-ecdsa-sha2-nistp256@openssh.com`，底层默认强制校验 `flagUserPresence` 物理触摸位）；若包含普通软公钥则控制面置 `InvalidAuthorizedKeys` 且数据面双重 fail-closed 拒绝。 |
 | `spec.rules[].authorizedKeys` | 条件必填（≤64） | 内联 OpenSSH 公钥行（OpenAPI 模式校验每条不含 `\n`/`\r`；CEL 校验与 `authorizedKeysFrom` 至少设置一项）。禁止 options、证书、DSA 与不在 **2048–8192 位**范围内的 RSA。 |
 | `spec.rules[].authorizedKeysFrom` | 条件必填（≤16） | 从**同命名空间** `ConfigMap`（推荐，配合默认零集群级 `Secret` RBAC 模式）或启用 `rbac.legacyClusterSecretRead=true`（`--legacy-cluster-secret-read`）时的 `type: Opaque` `Secret` 加载公钥（每项通过 `configMapRef` 或 `secretRef` **二选一**指定 `name`（DNS 子域名 ≤253）与可选 `key`，默认 `key: authorized_keys`；单键大小上限 `256 KiB`）。支持多行、`#` 注释与空行，同样严格校验公钥；单规则内联与外部去重后上限 `256` 把。**`secretRef` 禁止引用 `sshgw-identity` 或 `sshgw-*-hostkey`，且需要启用 `--legacy-cluster-secret-read` 并为 Secret 打上标签 `sshgw.scclabs.dev/authorized-keys: "true"`**（未启用该标志、未标注、缺失或无键均返回统一的 `AuthorizedKeysSourceNotFound` 错误以防 Secret Oracle）；`configMapRef` 未标注 `sshgw.scclabs.dev/authorized-keys: "true"` 时，缺失 ConfigMap、缺键及解析错误亦统一报 `AuthorizedKeysSourceNotFound`，**标注 `sshgw.scclabs.dev/authorized-keys: "true"` 的 `ConfigMap` 才在格式错误时报告详细 `InvalidAuthorizedKeys`**。 |
 | `spec.rules[].allowedCIDRs` | 否（≤64，单项 ≤64 字符） | 允许的客户端源 IPv4/IPv6 CIDR，由原生 `sshgw-proxy`（`routes-00..31.dat`）在认证阶段实时 fail-closed 强制执行；为空表示不限制（受 `deniedCIDRs` 约束）。 |

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -101,35 +103,37 @@ var (
 
 // ServerConfig configures the native sshgw SSH gateway proxy engine.
 type ServerConfig struct {
-	ListenAddr           string
-	ProbeAddr            string
-	MetricsAddr          string
-	ConfigDir            string
-	HostKeyDir           string
-	IdentityKeyPath      string
-	ConfigPollInterval   time.Duration
-	SecretPollInterval   time.Duration
-	ShardSyncGrace       time.Duration
-	SecretSyncGrace      time.Duration
-	LoginGraceTime       time.Duration
-	UpstreamDialTimeout  time.Duration
-	ShutdownDrainTimeout time.Duration
-	IdleTimeout          time.Duration
-	MaxConnections       int
-	MaxUnauthConnections int
-	MaxUnauthPerIP       int
-	MaxSessionsPerConn   int
-	UpstreamMux          UpstreamMuxConfig
-	BannerText           string
-	ProxyProtocol        ProxyProtocolConfig
-	FailToBan            FailToBanConfig
-	Audit                AuditConfig
-	SnapshotURL          string
-	SnapshotVerifyPubKey string
-	SnapshotCacheDir     string
-	SnapshotPollInterval time.Duration
-	BlockedUpstreamCIDRs []netip.Prefix
-	Logger               *slog.Logger
+	ListenAddr                   string
+	ProbeAddr                    string
+	MetricsAddr                  string
+	ConfigDir                    string
+	HostKeyDir                   string
+	IdentityKeyPath              string
+	ConfigPollInterval           time.Duration
+	SecretPollInterval           time.Duration
+	ShardSyncGrace               time.Duration
+	SecretSyncGrace              time.Duration
+	LoginGraceTime               time.Duration
+	UpstreamDialTimeout          time.Duration
+	ShutdownDrainTimeout         time.Duration
+	IdleTimeout                  time.Duration
+	MaxSessionDuration           time.Duration
+	MaxConcurrentSessionsPerUser int
+	MaxConnections               int
+	MaxUnauthConnections         int
+	MaxUnauthPerIP               int
+	MaxSessionsPerConn           int
+	UpstreamMux                  UpstreamMuxConfig
+	BannerText                   string
+	ProxyProtocol                ProxyProtocolConfig
+	FailToBan                    FailToBanConfig
+	Audit                        AuditConfig
+	SnapshotURL                  string
+	SnapshotVerifyPubKey         string
+	SnapshotCacheDir             string
+	SnapshotPollInterval         time.Duration
+	BlockedUpstreamCIDRs         []netip.Prefix
+	Logger                       *slog.Logger
 	// AllowLoopbackUpstream permits dialing loopback upstream backends (127.0.0.0/8, ::1).
 	// It defaults to false (never exposed as a CLI flag) and is intended solely for
 	// unit tests dialing local mock sshd servers.
@@ -137,19 +141,22 @@ type ServerConfig struct {
 }
 
 type activeSession struct {
-	id            uint64
-	user          string
-	clientIP      netip.Addr
-	keyDigest     [32]byte
-	keyWire       []byte
-	backend       string
-	backendUser   string
-	hostKeyWire   []byte
-	hostKeyDigest [32]byte
-	expiresAtUnix int64
-	downConn      *ssh.ServerConn
-	upConn        ssh.Conn
-	onTimerFire   wheelCallback
+	id                       uint64
+	user                     string
+	clientIP                 netip.Addr
+	keyDigest                [32]byte
+	keyWire                  []byte
+	keyFingerprint           string
+	keyType                  string
+	backend                  string
+	backendUser              string
+	hostKeyWire              []byte
+	hostKeyDigest            [32]byte
+	expiresAtUnix            int64
+	maxDurationExpiresAtUnix int64
+	downConn                 *ssh.ServerConn
+	upConn                   ssh.Conn
+	onTimerFire              wheelCallback
 }
 
 type activeSessionShard struct {
@@ -158,22 +165,45 @@ type activeSessionShard struct {
 }
 
 type activeSessionTracker struct {
-	shards [activeSessionShards]activeSessionShard
+	shards     [activeSessionShards]activeSessionShard
+	userMu     sync.Mutex
+	userCounts map[string]int
 }
 
 func newActiveSessionTracker() *activeSessionTracker {
-	t := &activeSessionTracker{}
+	t := &activeSessionTracker{
+		userCounts: make(map[string]int, 16),
+	}
 	for i := range t.shards {
 		t.shards[i].sessions = make(map[uint64]*activeSession, 8)
 	}
 	return t
 }
 
-func (t *activeSessionTracker) register(sess *activeSession) {
+func (t *activeSessionTracker) tryRegister(sess *activeSession, maxPerUser int) bool {
+	t.userMu.Lock()
+	if maxPerUser > 0 && t.userCounts[sess.user] >= maxPerUser {
+		t.userMu.Unlock()
+		return false
+	}
+	t.userCounts[sess.user]++
+	t.userMu.Unlock()
+
 	sh := &t.shards[sess.id&(activeSessionShards-1)]
 	sh.mu.Lock()
 	sh.sessions[sess.id] = sess
 	sh.mu.Unlock()
+	return true
+}
+
+func (t *activeSessionTracker) decUserCount(user string) {
+	t.userMu.Lock()
+	if c := t.userCounts[user]; c <= 1 {
+		delete(t.userCounts, user)
+	} else {
+		t.userCounts[user] = c - 1
+	}
+	t.userMu.Unlock()
 }
 
 func (t *activeSessionTracker) setUpConn(id uint64, upConn ssh.Conn) bool {
@@ -199,12 +229,64 @@ func (t *activeSessionTracker) setTimerCallback(id uint64, cb wheelCallback) {
 func (t *activeSessionTracker) remove(id uint64) bool {
 	sh := &t.shards[id&(activeSessionShards-1)]
 	sh.mu.Lock()
-	_, ok := sh.sessions[id]
+	sess, ok := sh.sessions[id]
 	if ok {
 		delete(sh.sessions, id)
 	}
 	sh.mu.Unlock()
+	if ok {
+		t.decUserCount(sess.user)
+	}
 	return ok
+}
+
+func formatKeyFingerprint(digest [32]byte) string {
+	return "SHA256:" + base64.RawStdEncoding.EncodeToString(digest[:])
+}
+
+func extractWireKeyType(wireKey []byte) string {
+	if len(wireKey) < 4 {
+		return ""
+	}
+	n := binary.BigEndian.Uint32(wireKey[:4])
+	if n == 0 || int(n) > len(wireKey)-4 {
+		return ""
+	}
+	return string(wireKey[4 : 4+n])
+}
+
+func effectiveExpiresAtUnix(routeExp, maxDurExp int64) int64 {
+	if routeExp <= 0 {
+		return maxDurExp
+	}
+	if maxDurExp <= 0 {
+		return routeExp
+	}
+	return min(routeExp, maxDurExp)
+}
+
+func (s *Server) computeMaxDurationExpiry() int64 {
+	if s.cfg.MaxSessionDuration <= 0 {
+		return 0
+	}
+	now := time.Now()
+	return max(now.Add(s.cfg.MaxSessionDuration).Unix(), now.Unix()+1)
+}
+
+func (s *Server) admitActiveSession(sess *activeSession) bool {
+	if s.activeSessions.tryRegister(sess, s.cfg.MaxConcurrentSessionsPerUser) {
+		return true
+	}
+	s.logger.Warn("Rejecting SSH session after exceeding per-user concurrency limit",
+		"user", sess.user,
+		"clientIP", sess.clientIP.String(),
+		"keyFingerprint", sess.keyFingerprint,
+		"keyType", sess.keyType,
+		"maxConcurrentSessionsPerUser", s.cfg.MaxConcurrentSessionsPerUser)
+	if s.metrics != nil && s.metrics.UserSessionLimitRejects != nil {
+		s.metrics.UserSessionLimitRejects.Inc()
+	}
+	return false
 }
 
 type connTrackerShard struct {
@@ -877,20 +959,29 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 		return
 	}
 
+	keyFP := formatKeyFingerprint(keyDigest)
+	keyType := extractWireKeyType(keyWire)
+	maxDurExpUnix := s.computeMaxDurationExpiry()
+
 	sess := &activeSession{
-		id:            shardIdx,
-		user:          downConn.User(),
-		clientIP:      clientIP,
-		keyDigest:     keyDigest,
-		keyWire:       keyWire,
-		backend:       target.backend,
-		backendUser:   target.backendUser,
-		hostKeyWire:   bytes.Clone(target.hostKeyWire),
-		hostKeyDigest: target.hostKeyDigest,
-		expiresAtUnix: target.expiresAtUnix,
-		downConn:      downConn,
+		id:                       shardIdx,
+		user:                     downConn.User(),
+		clientIP:                 clientIP,
+		keyDigest:                keyDigest,
+		keyWire:                  keyWire,
+		keyFingerprint:           keyFP,
+		keyType:                  keyType,
+		backend:                  target.backend,
+		backendUser:              target.backendUser,
+		hostKeyWire:              bytes.Clone(target.hostKeyWire),
+		hostKeyDigest:            target.hostKeyDigest,
+		expiresAtUnix:            target.expiresAtUnix,
+		maxDurationExpiresAtUnix: maxDurExpUnix,
+		downConn:                 downConn,
 	}
-	s.activeSessions.register(sess)
+	if !s.admitActiveSession(sess) {
+		return
+	}
 	defer func() { _ = s.activeSessions.remove(shardIdx) }()
 
 	// Eliminate the TOCTOU window between post-auth verification and active
@@ -904,6 +995,8 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 			s.logger.Info("Closing active SSH connection after authorization or route change",
 				"user", sess.user,
 				"clientIP", clientIP.String(),
+				"keyFingerprint", keyFP,
+				"keyType", keyType,
 				"backend", sess.backend,
 				"reason", revReason)
 			if s.metrics != nil && s.metrics.RevokedSessions != nil {
@@ -914,11 +1007,14 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 	}
 
 	authCtx := sessionAuthContext{
-		shardIdx:      shardIdx,
-		clientIP:      clientIP,
-		keyDigest:     keyDigest,
-		keyWire:       keyWire,
-		initialTarget: target,
+		shardIdx:                 shardIdx,
+		clientIP:                 clientIP,
+		keyDigest:                keyDigest,
+		keyWire:                  keyWire,
+		keyFingerprint:           keyFP,
+		keyType:                  keyType,
+		maxDurationExpiresAtUnix: maxDurExpUnix,
+		initialTarget:            target,
 	}
 
 	if s.upstreams != nil {
@@ -929,6 +1025,8 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 		s.logger.Info("Established proxied SSH session",
 			"user", downConn.User(),
 			"clientIP", clientIP.String(),
+			"keyFingerprint", keyFP,
+			"keyType", keyType,
 			"backend", target.backend,
 			"backendUser", target.backendUser,
 			"upstreamMux", true)
@@ -957,6 +1055,8 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 	s.logger.Info("Established proxied SSH session",
 		"user", downConn.User(),
 		"clientIP", clientIP.String(),
+		"keyFingerprint", keyFP,
+		"keyType", keyType,
 		"backend", target.backend,
 		"backendUser", target.backendUser)
 
@@ -1045,7 +1145,7 @@ func (s *Server) reconcileActiveSessions(snap *RouteSnapshot) {
 				if sess.onTimerFire != nil {
 					expUpdates = append(expUpdates, sessionExpiryUpdate{
 						id:        sess.id,
-						expiresAt: curTarget.expiresAtUnix,
+						expiresAt: effectiveExpiresAtUnix(curTarget.expiresAtUnix, sess.maxDurationExpiresAtUnix),
 						onFire:    sess.onTimerFire,
 					})
 				}
@@ -1059,9 +1159,12 @@ func (s *Server) reconcileActiveSessions(snap *RouteSnapshot) {
 	}
 
 	for _, item := range toClose {
+		s.activeSessions.decUserCount(item.sess.user)
 		s.logger.Info("Closing active SSH connection after authorization or route change",
 			"user", item.sess.user,
 			"clientIP", item.sess.clientIP.String(),
+			"keyFingerprint", item.sess.keyFingerprint,
+			"keyType", item.sess.keyType,
 			"backend", item.sess.backend,
 			"reason", item.reason)
 		if s.metrics != nil && s.metrics.RevokedSessions != nil {
@@ -1237,6 +1340,10 @@ func authorizeBinarySnapshotAttempt(
 	if !allowed {
 		sh.DummyAuthorizeKey(wireKey)
 		return nil, sshgateway.BinaryRouteRef{}, mapBinaryACLReason(aclReason), errors.New(aclReason)
+	}
+	if sh.RequireHardwareKey(ref) && !sshgateway.IsHardwareKeyType(extractWireKeyType(wireKey)) {
+		sh.DummyAuthorizeKey(wireKey)
+		return nil, sshgateway.BinaryRouteRef{}, authResultHardwareKeyRequired, errors.New("hardware-backed FIDO2 public key is required")
 	}
 	var keyMatched bool
 	if len(wireKey) > 0 {
@@ -1569,8 +1676,8 @@ func (s *Server) dialUpstream(
 
 func (s *Server) registerConnTimer(
 	shardIdx uint64,
-	user, clientIP, backend string,
-	expiresAtUnix int64,
+	user, clientIP, keyFingerprint, keyType, backend string,
+	routeExpiresAtUnix, maxDurationExpiresAtUnix int64,
 	downConn *ssh.ServerConn,
 	upConn ssh.Conn,
 ) (touch func(), stop func()) {
@@ -1580,16 +1687,37 @@ func (s *Server) registerConnTimer(
 			s.logger.Info("Closing idle SSH connection",
 				"user", user,
 				"clientIP", clientIP,
+				"keyFingerprint", keyFingerprint,
+				"keyType", keyType,
 				"idleTimeout", s.cfg.IdleTimeout)
 			s.metrics.IdleTimeouts.Inc()
 		case wheelReasonExpired:
-			s.logger.Info("Closing active SSH connection after route expiration",
-				"user", user,
-				"clientIP", clientIP,
-				"backend", backend)
+			maxDurFired := maxDurationExpiresAtUnix > 0 && time.Now().Unix() >= maxDurationExpiresAtUnix &&
+				(routeExpiresAtUnix <= 0 || maxDurationExpiresAtUnix <= routeExpiresAtUnix)
+			if maxDurFired {
+				s.logger.Info("Closing active SSH connection after reaching maximum session duration",
+					"user", user,
+					"clientIP", clientIP,
+					"keyFingerprint", keyFingerprint,
+					"keyType", keyType,
+					"backend", backend,
+					"maxSessionDuration", s.cfg.MaxSessionDuration)
+			} else {
+				s.logger.Info("Closing active SSH connection after route expiration",
+					"user", user,
+					"clientIP", clientIP,
+					"keyFingerprint", keyFingerprint,
+					"keyType", keyType,
+					"backend", backend)
+			}
 			if s.activeSessions == nil || s.activeSessions.remove(shardIdx) {
-				if s.metrics != nil && s.metrics.RevokedSessions != nil {
-					s.metrics.RevokedSessions.Inc()
+				if s.metrics != nil {
+					if maxDurFired && s.metrics.MaxSessionDurationTimeouts != nil {
+						s.metrics.MaxSessionDurationTimeouts.Inc()
+					}
+					if s.metrics.RevokedSessions != nil {
+						s.metrics.RevokedSessions.Inc()
+					}
 				}
 			}
 		}
@@ -1601,7 +1729,8 @@ func (s *Server) registerConnTimer(
 	if s.activeSessions != nil {
 		s.activeSessions.setTimerCallback(shardIdx, onFire)
 	}
-	entry := s.wheel.Register(shardIdx, s.cfg.IdleTimeout, expiresAtUnix, onFire)
+	effectiveExp := effectiveExpiresAtUnix(routeExpiresAtUnix, maxDurationExpiresAtUnix)
+	entry := s.wheel.Register(shardIdx, s.cfg.IdleTimeout, effectiveExp, onFire)
 	if entry != nil {
 		touch = entry.Touch
 	}
@@ -1612,11 +1741,14 @@ func (s *Server) registerConnTimer(
 }
 
 type sessionAuthContext struct {
-	shardIdx      uint64
-	clientIP      netip.Addr
-	keyDigest     [32]byte
-	keyWire       []byte
-	initialTarget resolvedRouteTarget
+	shardIdx                 uint64
+	clientIP                 netip.Addr
+	keyDigest                [32]byte
+	keyWire                  []byte
+	keyFingerprint           string
+	keyType                  string
+	maxDurationExpiresAtUnix int64
+	initialTarget            resolvedRouteTarget
 }
 
 // bridgeConnections serves one authenticated downstream connection: it answers
@@ -1638,8 +1770,11 @@ func (s *Server) bridgeConnections(
 		authCtx.shardIdx,
 		downConn.User(),
 		authCtx.clientIP.String(),
+		authCtx.keyFingerprint,
+		authCtx.keyType,
 		authCtx.initialTarget.backend,
 		authCtx.initialTarget.expiresAtUnix,
+		authCtx.maxDurationExpiresAtUnix,
 		downConn,
 		upConn,
 	)
@@ -1771,10 +1906,12 @@ func (s *Server) handleSessionChannel(
 	}
 
 	meta := SessionMetadata{
-		User:        username,
-		ClientIP:    authCtx.clientIP.String(),
-		Backend:     curTarget.backend,
-		BackendUser: curTarget.backendUser,
+		User:           username,
+		ClientIP:       authCtx.clientIP.String(),
+		Backend:        curTarget.backend,
+		BackendUser:    curTarget.backendUser,
+		KeyFingerprint: authCtx.keyFingerprint,
+		KeyType:        authCtx.keyType,
 	}
 	var abortFn atomic.Pointer[func()]
 	var rec *SessionRecorder

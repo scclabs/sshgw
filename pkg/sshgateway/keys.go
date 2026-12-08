@@ -94,6 +94,14 @@ type cachedPublicKey struct {
 	canonicalLine  string
 	wireKeyB64     string   // standard base64 of pub.Marshal(), sliced from canonicalLine
 	singleWireKeys []string // pre-allocated immutable 1-element slice sharing wireKeyB64
+	isHardwareKey  bool
+}
+
+// IsHardwareKeyType reports whether keyType is a FIDO2/U2F hardware-backed
+// OpenSSH public key algorithm (sk-ssh-ed25519@openssh.com or
+// sk-ecdsa-sha2-nistp256@openssh.com).
+func IsHardwareKeyType(keyType string) bool {
+	return keyType == ssh.KeyAlgoSKED25519 || keyType == ssh.KeyAlgoSKECDSA256
 }
 
 type keyCacheShard struct {
@@ -179,10 +187,11 @@ var (
 // Passing AuthorizedKeySets on Rule avoids redundant normalization and wire-key
 // extraction when multiple routes share the same external key source.
 type AuthorizedKeySet struct {
-	keys        []string
-	wireKeysB64 []string
-	keysetSig   string
-	wireBytes   int
+	keys            []string
+	wireKeysB64     []string
+	keysetSig       string
+	wireBytes       int
+	allHardwareKeys bool
 }
 
 // Len returns the number of distinct validated public keys in the set.
@@ -550,6 +559,7 @@ func normalizeAuthorizedKeyCached(line string) (cachedPublicKey, error) {
 		canonicalLine:  canonical,
 		wireKeyB64:     wireB64,
 		singleWireKeys: []string{wireB64},
+		isHardwareKey:  IsHardwareKeyType(key.Type()),
 	}
 	if hasFields {
 		authorizedKeyCache.set(digest, entry)
@@ -576,10 +586,11 @@ func parseAuthorizedKeysBlock(raw string, maxKeys int) (AuthorizedKeySet, error)
 		maxKeys = MaxAuthorizedKeysPerRule
 	}
 	var (
-		keys      []string
-		wireB64   []string
-		seen      map[string]struct{}
-		wireBytes int
+		keys            []string
+		wireB64         []string
+		seen            map[string]struct{}
+		wireBytes       int
+		allHardwareKeys = true
 	)
 	lineNum := 0
 	for line := range strings.SplitSeq(raw, "\n") {
@@ -591,6 +602,9 @@ func parseAuthorizedKeysBlock(raw string, maxKeys int) (AuthorizedKeySet, error)
 		entry, err := normalizeAuthorizedKeyCached(trimmed)
 		if err != nil {
 			return AuthorizedKeySet{}, fmt.Errorf("line %d: %w", lineNum, err)
+		}
+		if !entry.isHardwareKey {
+			allHardwareKeys = false
 		}
 		norm := entry.canonicalLine
 		if len(keys) == 0 {
@@ -621,10 +635,11 @@ func parseAuthorizedKeysBlock(raw string, maxKeys int) (AuthorizedKeySet, error)
 		return AuthorizedKeySet{}, errors.New("authorized keys block contains no keys")
 	}
 	return AuthorizedKeySet{
-		keys:        keys,
-		wireKeysB64: wireB64,
-		keysetSig:   strings.Join(wireB64, ","),
-		wireBytes:   wireBytes,
+		keys:            keys,
+		wireKeysB64:     wireB64,
+		keysetSig:       strings.Join(wireB64, ","),
+		wireBytes:       wireBytes,
+		allHardwareKeys: allHardwareKeys,
 	}, nil
 }
 

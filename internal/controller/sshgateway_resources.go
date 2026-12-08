@@ -128,6 +128,9 @@ const (
 	maxLoginGraceTime                          = 10 * time.Minute
 	minIdleTimeout                             = 10 * time.Second
 	maxIdleTimeout                             = 24 * time.Hour
+	minMaxSessionDuration                      = time.Minute
+	maxMaxSessionDuration                      = 168 * time.Hour
+	maxConcurrentSessionsPerUserLimit          = 4096
 	minUpstreamDialTimeout                     = time.Second
 	maxUpstreamDialTimeout                     = 60 * time.Second
 	maxProxyReadHeaderTimeout                  = 30 * time.Second
@@ -364,6 +367,22 @@ func validateGatewayIPFamilies(gw *v1.SSHGateway) (string, string) {
 	return "", ""
 }
 
+func validateGatewaySessionLimits(gw *v1.SSHGateway) (string, string) {
+	if gw.Spec.MaxSessionDuration != nil {
+		d := gw.Spec.MaxSessionDuration.Duration
+		if d < minMaxSessionDuration || d > maxMaxSessionDuration {
+			return v1.SSHReasonInvalid, "maxSessionDuration must be between 1m and 168h"
+		}
+	}
+	if gw.Spec.MaxConcurrentSessionsPerUser != nil {
+		n := *gw.Spec.MaxConcurrentSessionsPerUser
+		if n < 1 || n > maxConcurrentSessionsPerUserLimit {
+			return v1.SSHReasonInvalid, "maxConcurrentSessionsPerUser must be between 1 and 4096"
+		}
+	}
+	return "", ""
+}
+
 func validateGatewayOptions(gw *v1.SSHGateway, listener v1.SSHListener) ([]string, []string, *sshgateway.RateLimit, string, string) {
 	if gw.Spec.LoginGraceTime != nil {
 		d := gw.Spec.LoginGraceTime.Duration
@@ -376,6 +395,9 @@ func validateGatewayOptions(gw *v1.SSHGateway, listener v1.SSHListener) ([]strin
 		if d < minIdleTimeout || d > maxIdleTimeout {
 			return nil, nil, nil, v1.SSHReasonInvalid, "idleTimeout must be between 10s and 24h"
 		}
+	}
+	if reason, msg := validateGatewaySessionLimits(gw); reason != "" {
+		return nil, nil, nil, reason, msg
 	}
 	if gw.Spec.UpstreamDialTimeout != nil {
 		d := gw.Spec.UpstreamDialTimeout.Duration
@@ -1730,6 +1752,12 @@ func proxyArgs(gw *v1.SSHGateway, cfg validatedGatewayConfig, gracePeriod int64,
 	}
 	if gw.Spec.IdleTimeout != nil {
 		args = append(args, "--idle-timeout", gw.Spec.IdleTimeout.Duration.String())
+	}
+	if gw.Spec.MaxSessionDuration != nil {
+		args = append(args, "--max-session-duration", gw.Spec.MaxSessionDuration.Duration.String())
+	}
+	if gw.Spec.MaxConcurrentSessionsPerUser != nil && *gw.Spec.MaxConcurrentSessionsPerUser > 0 {
+		args = append(args, "--max-concurrent-sessions-per-user", strconv.Itoa(int(*gw.Spec.MaxConcurrentSessionsPerUser)))
 	}
 	if gw.Spec.UpstreamDialTimeout != nil {
 		args = append(args, "--upstream-dial-timeout", gw.Spec.UpstreamDialTimeout.Duration.String())

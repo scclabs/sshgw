@@ -803,6 +803,16 @@ func (in *SSHGatewaySpec) DeepCopyInto(out *SSHGatewaySpec) {
 		*out = new(v1.Duration)
 		**out = **in
 	}
+	if in.MaxSessionDuration != nil {
+		in, out := &in.MaxSessionDuration, &out.MaxSessionDuration
+		*out = new(v1.Duration)
+		**out = **in
+	}
+	if in.MaxConcurrentSessionsPerUser != nil {
+		in, out := &in.MaxConcurrentSessionsPerUser, &out.MaxConcurrentSessionsPerUser
+		*out = new(int32)
+		**out = **in
+	}
 	if in.UpstreamDialTimeout != nil {
 		in, out := &in.UpstreamDialTimeout, &out.UpstreamDialTimeout
 		*out = new(v1.Duration)
