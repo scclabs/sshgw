@@ -852,7 +852,9 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 
 	if err != nil {
 		s.metrics.incAuth(authReason)
-		if authReason != authResultConfigNotReady && !s.draining.Load() {
+		if authReason != authResultConfigNotReady &&
+			authReason != authResultHandshakeError &&
+			!s.draining.Load() {
 			s.failToBan.RecordFailure(clientIP)
 		}
 		s.logger.Info("Downstream SSH authentication failed",

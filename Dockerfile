@@ -1,7 +1,7 @@
 # Build the manager and standalone sshgw-proxy binaries
 # Override BASE_IMAGE / RUNTIME_IMAGE to build from another registry, e.g.
-# make docker-build IMG=<img> BASE_IMAGE=docker.io/library/golang:1.26 RUNTIME_IMAGE=gcr.io/distroless/static:nonroot
-ARG BASE_IMAGE=golang:1.26
+# make docker-build IMG=<img> BASE_IMAGE=docker.io/library/golang:1.26.11 RUNTIME_IMAGE=gcr.io/distroless/static:nonroot
+ARG BASE_IMAGE=golang:1.26.11
 ARG RUNTIME_IMAGE=gcr.io/distroless/static:nonroot
 FROM --platform=$BUILDPLATFORM ${BASE_IMAGE} AS builder
 ARG TARGETOS

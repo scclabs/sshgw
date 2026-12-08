@@ -1171,6 +1171,8 @@ func (s *Store) ReloadHostKeys() {
 	}
 
 	var baseCfg ssh.ServerConfig
+	baseCfg.ServerVersion = proxySSHVersion
+	baseCfg.MaxAuthTries = defaultMaxAuthTries
 	applyHardenedServerCrypto(&baseCfg)
 	for _, signer := range signers {
 		baseCfg.AddHostKey(signer)
