@@ -349,7 +349,7 @@ type SSHGatewaySpec struct {
 	Listeners []SSHListener `json:"listeners"`
 	// replicas is the number of sshgw proxy gateway pods to run. Defaults to 1.
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:validation:Maximum=32
+	// +kubebuilder:validation:Maximum=128
 	// +kubebuilder:default=1
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`
@@ -513,6 +513,65 @@ type SSHGatewaySpec struct {
 	// audit configures sshgw proxy session screen recording.
 	// +optional
 	Audit *SSHGatewayAuditSpec `json:"audit,omitempty"`
+	// connectionLimits tunes per-pod sshgw proxy concurrency caps. Raise them
+	// together with resources.limits.memory (budget roughly 128Ki per idle
+	// proxied connection and up to 512Ki per bulk-transfer session).
+	// +optional
+	ConnectionLimits *SSHGatewayConnectionLimitsSpec `json:"connectionLimits,omitempty"`
+	// upstreamMultiplexing lets sessions from different clients that resolve to
+	// the same backend address, backend user, pinned host key, and gateway
+	// identity share authenticated upstream SSH connections. Disabled by default
+	// to keep per-client backend connection isolation.
+	// +optional
+	UpstreamMultiplexing *SSHGatewayUpstreamMultiplexingSpec `json:"upstreamMultiplexing,omitempty"`
+}
+
+// SSHGatewayConnectionLimitsSpec configures per-pod sshgw proxy concurrency caps.
+// +kubebuilder:validation:XValidation:rule="!has(self.maxUnauthConnections) || !has(self.maxConnections) || self.maxUnauthConnections <= self.maxConnections",message="maxUnauthConnections must not exceed maxConnections"
+// +kubebuilder:validation:XValidation:rule="!has(self.maxUnauthPerIP) || !has(self.maxUnauthConnections) || self.maxUnauthPerIP <= self.maxUnauthConnections",message="maxUnauthPerIP must not exceed maxUnauthConnections"
+type SSHGatewayConnectionLimitsSpec struct {
+	// maxConnections caps concurrent downstream TCP connections per pod.
+	// Defaults to 4096.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=262144
+	// +optional
+	MaxConnections int32 `json:"maxConnections,omitempty"`
+	// maxUnauthConnections caps concurrent unauthenticated SSH handshakes per pod.
+	// Defaults to 512.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65536
+	// +optional
+	MaxUnauthConnections int32 `json:"maxUnauthConnections,omitempty"`
+	// maxUnauthPerIP caps concurrent unauthenticated SSH handshakes per source
+	// IP (/32 IPv4, /64 IPv6) per pod. Defaults to 32.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=4096
+	// +optional
+	MaxUnauthPerIP int32 `json:"maxUnauthPerIP,omitempty"`
+	// maxSessionsPerConnection caps concurrent session channels per downstream
+	// SSH connection. Defaults to 16.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=256
+	// +optional
+	MaxSessionsPerConnection int32 `json:"maxSessionsPerConnection,omitempty"`
+}
+
+// SSHGatewayUpstreamMultiplexingSpec configures shared upstream SSH connections.
+type SSHGatewayUpstreamMultiplexingSpec struct {
+	// enabled turns on upstream SSH connection sharing.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// maxSessionsPerConnection caps concurrent session channels carried by one
+	// shared upstream connection. Keep it below the backend sshd MaxSessions
+	// (OpenSSH default 10). Defaults to 8.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=64
+	// +optional
+	MaxSessionsPerConnection int32 `json:"maxSessionsPerConnection,omitempty"`
+	// idleTimeout closes a shared upstream connection after it carried no
+	// sessions for this long (1s..1h). Defaults to 60s.
+	// +optional
+	IdleTimeout *metav1.Duration `json:"idleTimeout,omitempty"`
 }
 
 // SSHListenerStatus is the observed state of a listener.

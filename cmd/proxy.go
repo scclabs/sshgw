@@ -78,6 +78,10 @@ func parseProxyArgs(args []string, errOut io.Writer) (proxy.ServerConfig, *slog.
 		maxConnections         int
 		maxUnauthConnections   int
 		maxUnauthPerIP         int
+		maxSessionsPerConn     int
+		upstreamMux            bool
+		upstreamMuxMaxSessions int
+		upstreamMuxIdle        time.Duration
 		bannerText             string
 		logLevel               string
 		logFormat              string
@@ -112,6 +116,15 @@ func parseProxyArgs(args []string, errOut io.Writer) (proxy.ServerConfig, *slog.
 		"Maximum concurrent unauthenticated SSH handshakes.")
 	fs.IntVar(&maxUnauthPerIP, "max-unauth-per-ip", defaultMaxUnauthPerIP,
 		"Maximum concurrent unauthenticated SSH handshakes per source IP (/32 IPv4, /64 IPv6).")
+	fs.IntVar(&maxSessionsPerConn, "max-sessions-per-connection", 16,
+		"Maximum concurrent session channels per downstream SSH connection.")
+	fs.BoolVar(&upstreamMux, "upstream-mux", false,
+		"Share authenticated upstream SSH connections across downstream sessions to the same backend, "+
+			"user, pinned host key, and gateway identity.")
+	fs.IntVar(&upstreamMuxMaxSessions, "upstream-mux-max-sessions", 8,
+		"Maximum concurrent session channels per shared upstream SSH connection (keep below backend sshd MaxSessions).")
+	fs.DurationVar(&upstreamMuxIdle, "upstream-mux-idle-timeout", 60*time.Second,
+		"Idle duration after which a shared upstream SSH connection without sessions is closed.")
 	fs.StringVar(&bannerText, "banner-text", "", "Optional SSH pre-authentication banner text.")
 	fs.StringVar(&logLevel, "log-level", "info", "Log level (debug, info, warn, error).")
 	fs.StringVar(&logFormat, "log-format", "json", "Log format (json, text).")
@@ -153,6 +166,11 @@ func parseProxyArgs(args []string, errOut io.Writer) (proxy.ServerConfig, *slog.
 	); err != nil {
 		return proxy.ServerConfig{}, logger, err
 	}
+	if err := validateSessionLimits(
+		maxSessionsPerConn, upstreamMuxMaxSessions, upstreamMuxIdle,
+	); err != nil {
+		return proxy.ServerConfig{}, logger, err
+	}
 
 	parsedAuditFormat, err := parseAuditFormat(auditFormat)
 	if err != nil {
@@ -186,7 +204,13 @@ func parseProxyArgs(args []string, errOut io.Writer) (proxy.ServerConfig, *slog.
 		MaxConnections:       maxConnections,
 		MaxUnauthConnections: maxUnauthConnections,
 		MaxUnauthPerIP:       maxUnauthPerIP,
-		BannerText:           bannerText,
+		MaxSessionsPerConn:   maxSessionsPerConn,
+		UpstreamMux: proxy.UpstreamMuxConfig{
+			Enabled:            upstreamMux,
+			MaxSessionsPerConn: upstreamMuxMaxSessions,
+			IdleTimeout:        upstreamMuxIdle,
+		},
+		BannerText: bannerText,
 		ProxyProtocol: proxy.ProxyProtocolConfig{
 			Enabled:           len(ppPrefixes) > 0,
 			AllowedPrefixes:   ppPrefixes,
@@ -243,6 +267,19 @@ func validateProxyLimits(
 		if iv.val <= 0 {
 			return fmt.Errorf("--%s must be positive, got %d", iv.name, iv.val)
 		}
+	}
+	return nil
+}
+
+func validateSessionLimits(maxSessionsPerConn, muxMaxSessions int, muxIdle time.Duration) error {
+	if maxSessionsPerConn < 1 || maxSessionsPerConn > 256 {
+		return fmt.Errorf("--max-sessions-per-connection must be within [1, 256], got %d", maxSessionsPerConn)
+	}
+	if muxMaxSessions < 1 || muxMaxSessions > 64 {
+		return fmt.Errorf("--upstream-mux-max-sessions must be within [1, 64], got %d", muxMaxSessions)
+	}
+	if muxIdle <= 0 {
+		return fmt.Errorf("--upstream-mux-idle-timeout must be positive, got %s", muxIdle)
 	}
 	return nil
 }

@@ -78,3 +78,13 @@ spec:
   #   usernameAsSubdir: true
   #   emptyDir: true
   #   emptyDirSizeLimit: 256Mi
+  # --- Optional capacity & upstream connection reuse ---
+  # connectionLimits:               # raise together with resources.limits.memory
+  #   maxConnections: 4096
+  #   maxUnauthConnections: 512
+  #   maxUnauthPerIP: 32
+  #   maxSessionsPerConnection: 16
+  # upstreamMultiplexing:           # share upstream SSH connections (off by default)
+  #   enabled: true
+  #   maxSessionsPerConnection: 8   # keep below backend sshd MaxSessions (default 10)
+  #   idleTimeout: 60s

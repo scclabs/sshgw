@@ -114,6 +114,7 @@ type mockSSHBackend struct {
 	acceptedPubs map[string]struct{}
 	slowStarted  chan struct{}
 	slowRelease  chan struct{}
+	handshakes   atomic.Int32
 	wg           sync.WaitGroup
 }
 
@@ -184,6 +185,7 @@ func (b *mockSSHBackend) handleConn(raw net.Conn, hostKeys []ssh.Signer) {
 	if err != nil {
 		return
 	}
+	b.handshakes.Add(1)
 	defer func() { _ = sconn.Close() }()
 
 	// Simulate OpenSSH sending hostkeys-00@openssh.com and keepalive right after auth.

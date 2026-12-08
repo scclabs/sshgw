@@ -42,6 +42,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/scclabs/sshgw/api/v1alpha1"
 	"github.com/scclabs/sshgw/internal/naming"
@@ -106,6 +107,14 @@ const (
 	maxRateLimitMaxTrackedIPs            int32 = 65536
 	defaultTerminationGracePeriodSeconds int64 = 300
 	minLoginGraceTime                          = time.Second
+	defaultProxyMaxConnections                 = 4096
+	defaultProxyMaxUnauthConnections           = 512
+	defaultProxyMaxUnauthPerIP                 = 32
+	maxProxyConnections                        = 262144
+	maxProxySessionsPerConn                    = 256
+	maxUpstreamMuxSessions                     = 64
+	minUpstreamMuxIdleTimeout                  = time.Second
+	maxUpstreamMuxIdleTimeout                  = time.Hour
 	maxLoginGraceTime                          = 10 * time.Minute
 	maxProxyReadHeaderTimeout                  = 30 * time.Second
 	defaultAuditEmptyDirSize                   = "256Mi"
@@ -290,7 +299,77 @@ func validateGatewayOptions(gw *v1.SSHGateway, listener v1.SSHListener) ([]strin
 	if reason, msg := validateAuditAndPDB(gw); reason != "" {
 		return nil, nil, nil, reason, msg
 	}
+	if reason, msg := validateConnectionLimits(gw); reason != "" {
+		return nil, nil, nil, reason, msg
+	}
 	return proxyAddrs, ftbIgnores, rateLimit, "", ""
+}
+
+// validateConnectionLimits mirrors the CRD bounds so objects admitted without
+// CEL (or by older API servers) still fail closed instead of crash-looping the proxy.
+func validateConnectionLimits(gw *v1.SSHGateway) (string, string) {
+	if cl := gw.Spec.ConnectionLimits; cl != nil {
+		maxConns := effectiveLimit(cl.MaxConnections, defaultProxyMaxConnections)
+		maxUnauth := effectiveLimit(cl.MaxUnauthConnections, min(defaultProxyMaxUnauthConnections, maxConns))
+		maxPerIP := effectiveLimit(cl.MaxUnauthPerIP, min(defaultProxyMaxUnauthPerIP, maxUnauth))
+		switch {
+		case cl.MaxConnections < 0 || cl.MaxConnections > maxProxyConnections:
+			return v1.SSHReasonInvalid, "connectionLimits.maxConnections must be between 1 and 262144"
+		case cl.MaxUnauthConnections < 0 || maxUnauth > maxConns:
+			return v1.SSHReasonInvalid, "connectionLimits.maxUnauthConnections must be between 1 and maxConnections"
+		case cl.MaxUnauthPerIP < 0 || maxPerIP > maxUnauth:
+			return v1.SSHReasonInvalid, "connectionLimits.maxUnauthPerIP must be between 1 and maxUnauthConnections"
+		case cl.MaxSessionsPerConnection < 0 || cl.MaxSessionsPerConnection > maxProxySessionsPerConn:
+			return v1.SSHReasonInvalid, "connectionLimits.maxSessionsPerConnection must be between 1 and 256"
+		}
+	}
+	if um := gw.Spec.UpstreamMultiplexing; um != nil {
+		if um.MaxSessionsPerConnection < 0 || um.MaxSessionsPerConnection > maxUpstreamMuxSessions {
+			return v1.SSHReasonInvalid, "upstreamMultiplexing.maxSessionsPerConnection must be between 1 and 64"
+		}
+		if um.IdleTimeout != nil {
+			d := um.IdleTimeout.Duration
+			if d < minUpstreamMuxIdleTimeout || d > maxUpstreamMuxIdleTimeout {
+				return v1.SSHReasonInvalid, "upstreamMultiplexing.idleTimeout must be between 1s and 1h"
+			}
+		}
+	}
+	return "", ""
+}
+
+func effectiveLimit(v, def int32) int32 {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+func appendConnectionLimitArgs(args []string, gw *v1.SSHGateway) []string {
+	if cl := gw.Spec.ConnectionLimits; cl != nil {
+		for _, f := range [...]struct {
+			flag string
+			val  int32
+		}{
+			{"--max-connections", cl.MaxConnections},
+			{"--max-unauth-connections", cl.MaxUnauthConnections},
+			{"--max-unauth-per-ip", cl.MaxUnauthPerIP},
+			{"--max-sessions-per-connection", cl.MaxSessionsPerConnection},
+		} {
+			if f.val > 0 {
+				args = append(args, f.flag, strconv.Itoa(int(f.val)))
+			}
+		}
+	}
+	if um := gw.Spec.UpstreamMultiplexing; um != nil && um.Enabled {
+		args = append(args, "--upstream-mux")
+		if um.MaxSessionsPerConnection > 0 {
+			args = append(args, "--upstream-mux-max-sessions", strconv.Itoa(int(um.MaxSessionsPerConnection)))
+		}
+		if um.IdleTimeout != nil {
+			args = append(args, "--upstream-mux-idle-timeout", um.IdleTimeout.Duration.String())
+		}
+	}
+	return args
 }
 
 func validateRateLimit(rl *v1.SSHGatewayRateLimitSpec) (*sshgateway.RateLimit, string, string) {
@@ -715,6 +794,12 @@ func (r *SSHGatewayReconciler) reconcilePlannedConfigShards(
 	shards []plannedShard,
 ) error {
 	keep := make(map[string]struct{}, len(shards))
+	changed := false
+	defer func() {
+		if changed {
+			r.nudgeGatewayPods(ctx, gw, shards)
+		}
+	}()
 	// Upsert non-zero shards before shard 0 so scaling up creates new shard
 	// ConfigMaps before shard 0 shrinks, while scaling down updates shard 0
 	// before stale shards are deleted below.
@@ -724,9 +809,11 @@ func (r *SSHGatewayReconciler) reconcilePlannedConfigShards(
 		}
 		cmName := naming.SSHGatewayConfigShardName(gw.Name, shards[i].Index)
 		keep[cmName] = struct{}{}
-		if err := r.reconcilePlannedConfigShard(ctx, gw, cmName, &shards[i]); err != nil {
+		updated, err := r.reconcilePlannedConfigShard(ctx, gw, cmName, &shards[i])
+		if err != nil {
 			return err
 		}
+		changed = changed || updated
 	}
 	for i := range shards {
 		if shards[i].Index != 0 {
@@ -734,9 +821,11 @@ func (r *SSHGatewayReconciler) reconcilePlannedConfigShards(
 		}
 		cmName := naming.SSHGatewayConfigShardName(gw.Name, shards[i].Index)
 		keep[cmName] = struct{}{}
-		if err := r.reconcilePlannedConfigShard(ctx, gw, cmName, &shards[i]); err != nil {
+		updated, err := r.reconcilePlannedConfigShard(ctx, gw, cmName, &shards[i])
+		if err != nil {
 			return err
 		}
+		changed = changed || updated
 	}
 
 	if r.StateCache != nil && r.StateCache.CanSkipOrphanShardList(gw.Name, len(shards)) {
@@ -763,6 +852,7 @@ func (r *SSHGatewayReconciler) reconcilePlannedConfigShards(
 		})); err != nil {
 			return err
 		}
+		changed = true
 	}
 	if r.StateCache != nil {
 		r.StateCache.MarkShardsApplied(gw.Name, len(shards))
@@ -775,29 +865,29 @@ func (r *SSHGatewayReconciler) reconcilePlannedConfigShard(
 	gw *v1.SSHGateway,
 	cmName string,
 	shard *plannedShard,
-) error {
+) (bool, error) {
 	key := types.NamespacedName{Namespace: gw.Namespace, Name: cmName}
 	existing := &corev1.ConfigMap{}
 	err := r.Get(ctx, key, existing)
 	exists := err == nil
 	if exists && plannedConfigMapMatches(gw, existing, shard) {
-		return nil
+		return false, nil
 	}
 	if err != nil && !apierrors.IsNotFound(err) {
-		return err
+		return false, err
 	}
 	if exists {
 		if ownErr := checkResourceOwnership(gw, existing, kindConfigMap); ownErr != nil {
-			return ownErr
+			return false, ownErr
 		}
 	}
 	data, err := shard.Materialize()
 	if err != nil {
-		return err
+		return false, err
 	}
 	desired := proxyPlannedConfigShardMap(gw, cmName, shard, data)
 	if err := controllerutil.SetControllerReference(gw, desired, r.Scheme); err != nil {
-		return err
+		return false, err
 	}
 	var current *corev1.ConfigMap
 	if exists {
@@ -807,7 +897,53 @@ func (r *SSHGatewayReconciler) reconcilePlannedConfigShard(
 		// cannot skip orphan cleanup on a subsequent reconcile.
 		r.StateCache.MarkShardsDirty(gw.Name)
 	}
-	return upsertConfigMap(ctx, r.Client, current, desired)
+	if err := upsertConfigMap(ctx, r.Client, current, desired); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// configRevision derives a stable digest of the full planned shard set.
+func configRevision(shards []plannedShard) string {
+	h := sha256.New()
+	for i := range shards {
+		_, _ = fmt.Fprintf(h, "%d:%s:%s\n", shards[i].Index, shards[i].ConfigHash, shards[i].DataDigest)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// nudgeGatewayPods annotates running gateway proxy Pods with the new config
+// revision so kubelet immediately resyncs their projected shard ConfigMap
+// volumes. Pod template annotations are never touched (no rollout). Failures
+// are logged and ignored: kubelet's periodic sync remains the fallback.
+func (r *SSHGatewayReconciler) nudgeGatewayPods(ctx context.Context, gw *v1.SSHGateway, shards []plannedShard) {
+	log := logf.FromContext(ctx)
+	reader := r.liveReader()
+	pods := &metav1.PartialObjectMetadataList{}
+	pods.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("PodList"))
+	if err := reader.List(ctx, pods,
+		client.InNamespace(gw.Namespace),
+		client.MatchingLabels(proxyLabels(gw)),
+	); err != nil {
+		log.V(1).Info("Skipped gateway pod config nudge", "sshgateway", gw.Name, "error", err.Error())
+		return
+	}
+	rev := configRevision(shards)
+	patch := []byte(fmt.Sprintf(`{"metadata":{"annotations":{%q:%q}}}`, naming.AnnotationConfigRevision, rev))
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.DeletionTimestamp != nil || pod.Annotations[naming.AnnotationConfigRevision] == rev {
+			continue
+		}
+		target := &metav1.PartialObjectMetadata{}
+		target.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Pod"))
+		target.Namespace = pod.Namespace
+		target.Name = pod.Name
+		if err := r.Patch(ctx, target, client.RawPatch(types.MergePatchType, patch)); err != nil {
+			log.V(1).Info("Failed to nudge gateway pod config sync",
+				"sshgateway", gw.Name, "pod", pod.Name, "error", err.Error())
+		}
+	}
 }
 
 func plannedConfigMapMatches(gw *v1.SSHGateway, existing *corev1.ConfigMap, shard *plannedShard) bool {
@@ -1504,6 +1640,7 @@ func proxyArgs(gw *v1.SSHGateway, cfg validatedGatewayConfig, gracePeriod int64,
 	if failToBanEnabled(gw) {
 		args = appendFailToBanArgs(args, gw.Spec.FailToBan, cfg.failToBanIgnores)
 	}
+	args = appendConnectionLimitArgs(args, gw)
 	if auditEnabled(gw) {
 		args = append(args,
 			"--audit-dir", proxyRecordingsDir,

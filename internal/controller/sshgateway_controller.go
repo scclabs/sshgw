@@ -150,6 +150,7 @@ func (r *SSHGatewayReconciler) planShards(gwName string, plan sshgateway.Plan) (
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete,namespace=system
 // +kubebuilder:rbac:groups="",resources=services;configmaps,verbs=get;list;watch;create;update;patch;delete,namespace=system
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch,namespace=system
+// +kubebuilder:rbac:groups="",resources=pods,verbs=list;patch,namespace=system
 
 // Reconcile serves the SSHGateway in the gateway namespace and reconciles its
 // data-plane resources (Deployment, Services, sharded ConfigMaps, host key

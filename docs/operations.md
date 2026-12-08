@@ -110,6 +110,8 @@ OpenSSH 与 Go `ssh.ServerConfig.AddHostKey` 为每种主机密钥算法仅保�
   - `manager.gatewayMaxConcurrentReconciles` / `--gateway-max-concurrent-reconciles`（默认 `4`）控制多网关并发规划数；
   - `manager.maxConcurrentReconciles` / `--max-concurrent-reconciles`（默认 `8`）控制 `SSHRoute` 状态调谐并发数；
   - `manager.kubeAPIQPS` / `--kube-api-qps`（默认 `50`）与 `manager.kubeAPIBurst` / `--kube-api-burst`（默认 `100`）控制访问 apiserver 的客户端限流；
+  - 网关数据面容量：默认 `spec.resources.limits.memory=128Mi` 时，单副本可稳定承载约 600–1000 个并发代理会话。需要更高并发时，按每连接约 `128Ki`（大流量会话最高约 `512Ki`）同时调高 `spec.resources.limits.memory` 与 `spec.connectionLimits.maxConnections`，并可把 `spec.replicas` 扩到最多 `128`。
+  - 高频短连接（Git over SSH、Ansible 等）：可开启 `spec.upstreamMultiplexing.enabled=true` 复用上游 SSH 连接，并通过 `sshgw_proxy_upstream_session_opens_total{mode="reused"}` 观察复用率。
   - `manager.resources.limits.memory`：默认 `128Mi` 适合中小规模集群；当集群存在万级 `SSHRoute` 或大量外部公钥 `Secret`/`ConfigMap` 时，建议提升至 `256Mi`–`512Mi`（高可用多副本部署建议同时开启 `manager.pdb.enabled=true`）。
 
 ## 排障

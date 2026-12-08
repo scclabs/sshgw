@@ -36,6 +36,12 @@ const (
 	// AnnotationConfigHash records a hash of rendered gateway routing config on
 	// sharded ConfigMaps for fast drift comparison.
 	AnnotationConfigHash = "sshgw.scclabs.dev/config-hash"
+	// AnnotationConfigRevision is patched onto running gateway proxy Pods (never
+	// the Pod template, so no rollout) whenever routing shard ConfigMaps change.
+	// The Pod update makes kubelet resync projected ConfigMap volumes right away
+	// instead of waiting for its periodic sync, without granting the data plane
+	// any API credentials.
+	AnnotationConfigRevision = "sshgw.scclabs.dev/config-revision"
 	// AnnotationRotateIdentity triggers a controlled identity key rotation step
 	// ("prepare", "promote", or "finalize") on the sshgw-identity Secret.
 	AnnotationRotateIdentity = "sshgw.scclabs.dev/rotate-identity"

@@ -1789,3 +1789,106 @@ func assertServiceCacheTransform(t *testing.T) {
 		t.Fatalf("outside gwNS Service transform invalid: %+v", extSvc)
 	}
 }
+
+func TestProxyArgsConnectionLimitsAndUpstreamMux(t *testing.T) {
+	gw := makeUnitGateway("limits-gw")
+	gw.Spec.ConnectionLimits = &v1.SSHGatewayConnectionLimitsSpec{
+		MaxConnections:           20000,
+		MaxUnauthConnections:     2048,
+		MaxUnauthPerIP:           64,
+		MaxSessionsPerConnection: 32,
+	}
+	gw.Spec.UpstreamMultiplexing = &v1.SSHGatewayUpstreamMultiplexingSpec{
+		Enabled:                  true,
+		MaxSessionsPerConnection: 6,
+		IdleTimeout:              new(metav1.Duration{Duration: 2 * time.Minute}),
+	}
+	cl := newTestFakeClient(t, gw)
+	r := &SSHGatewayReconciler{Client: cl, Scheme: cl.Scheme(), GatewayNamespace: configNamespace}
+	vcfg, reason, msg, err := r.validateGatewaySpec(t.Context(), gw)
+	if err != nil || reason != "" {
+		t.Fatalf("validateGatewaySpec() = (%q, %q, %v), want valid", reason, msg, err)
+	}
+	gwResName := naming.SSHGatewayName(gw.Name)
+	args := proxyDeployment(gw, gwResName, testGatewayImage, vcfg, naming.SSHHostKeySecret(gwResName), testHostKeyHash).
+		Spec.Template.Spec.Containers[0].Args
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--max-connections 20000",
+		"--max-unauth-connections 2048",
+		"--max-unauth-per-ip 64",
+		"--max-sessions-per-connection 32",
+		"--upstream-mux --upstream-mux-max-sessions 6 --upstream-mux-idle-timeout 2m0s",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("args missing %q: %v", want, args)
+		}
+	}
+
+	// Defaults render no extra flags and multiplexing stays off.
+	plain := makeUnitGateway("plain-gw")
+	plain.Spec.UpstreamMultiplexing = &v1.SSHGatewayUpstreamMultiplexingSpec{MaxSessionsPerConnection: 4}
+	if got := appendConnectionLimitArgs(nil, plain); len(got) != 0 {
+		t.Fatalf("disabled multiplexing must not render flags, got %v", got)
+	}
+
+	for name, mutate := range map[string]func(*v1.SSHGateway){
+		"unauth exceeds conns": func(g *v1.SSHGateway) {
+			g.Spec.ConnectionLimits = &v1.SSHGatewayConnectionLimitsSpec{MaxConnections: 100, MaxUnauthConnections: 200}
+		},
+		"default unauth exceeds small conns": func(g *v1.SSHGateway) {
+			g.Spec.ConnectionLimits = &v1.SSHGatewayConnectionLimitsSpec{MaxConnections: 100, MaxUnauthPerIP: 101}
+		},
+		"sessions too large": func(g *v1.SSHGateway) {
+			g.Spec.ConnectionLimits = &v1.SSHGatewayConnectionLimitsSpec{MaxSessionsPerConnection: 1000}
+		},
+		"mux sessions too large": func(g *v1.SSHGateway) {
+			g.Spec.UpstreamMultiplexing = &v1.SSHGatewayUpstreamMultiplexingSpec{Enabled: true, MaxSessionsPerConnection: 65}
+		},
+		"mux idle too short": func(g *v1.SSHGateway) {
+			g.Spec.UpstreamMultiplexing = &v1.SSHGatewayUpstreamMultiplexingSpec{
+				Enabled: true, IdleTimeout: new(metav1.Duration{Duration: time.Millisecond}),
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := makeUnitGateway("bad-limits")
+			mutate(bad)
+			if reason, _ := validateConnectionLimits(bad); reason != v1.SSHReasonInvalid {
+				t.Fatalf("validateConnectionLimits() reason = %q, want Invalid", reason)
+			}
+		})
+	}
+}
+
+func TestNudgeGatewayPodsAnnotatesOnlyMatchingLivePods(t *testing.T) {
+	gw := makeUnitGateway("nudge-gw")
+	mkPod := func(name string, lbls map[string]string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: configNamespace, Name: name, Labels: lbls}}
+	}
+	gwPod := mkPod("gw-pod", proxyLabels(gw))
+	other := mkPod("other-pod", map[string]string{"app": "x"})
+	cl := newTestFakeClient(t, gw, gwPod, other)
+	r := &SSHGatewayReconciler{Client: cl, Scheme: cl.Scheme(), GatewayNamespace: configNamespace}
+
+	shards := []plannedShard{{Index: 0, ConfigHash: "h0", DataDigest: "d0"}}
+	r.nudgeGatewayPods(t.Context(), gw, shards)
+
+	got := &corev1.Pod{}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(gwPod), got); err != nil {
+		t.Fatal(err)
+	}
+	rev := configRevision(shards)
+	if got.Annotations[naming.AnnotationConfigRevision] != rev {
+		t.Fatalf("gateway pod annotation = %q, want %q", got.Annotations[naming.AnnotationConfigRevision], rev)
+	}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(other), got); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.Annotations[naming.AnnotationConfigRevision]; ok {
+		t.Fatal("unrelated pod must not be annotated")
+	}
+	if configRevision(shards) == configRevision([]plannedShard{{Index: 0, ConfigHash: "h1", DataDigest: "d0"}}) {
+		t.Fatal("config revision must change with shard content")
+	}
+}

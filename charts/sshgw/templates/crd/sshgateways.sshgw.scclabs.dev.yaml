@@ -1054,6 +1054,52 @@ spec:
                   by the sshgw proxy.
                 maxLength: 4096
                 type: string
+              connectionLimits:
+                description: |-
+                  connectionLimits tunes per-pod sshgw proxy concurrency caps. Raise them
+                  together with resources.limits.memory (budget roughly 128Ki per idle
+                  proxied connection and up to 512Ki per bulk-transfer session).
+                properties:
+                  maxConnections:
+                    description: |-
+                      maxConnections caps concurrent downstream TCP connections per pod.
+                      Defaults to 4096.
+                    format: int32
+                    maximum: 262144
+                    minimum: 1
+                    type: integer
+                  maxSessionsPerConnection:
+                    description: |-
+                      maxSessionsPerConnection caps concurrent session channels per downstream
+                      SSH connection. Defaults to 16.
+                    format: int32
+                    maximum: 256
+                    minimum: 1
+                    type: integer
+                  maxUnauthConnections:
+                    description: |-
+                      maxUnauthConnections caps concurrent unauthenticated SSH handshakes per pod.
+                      Defaults to 512.
+                    format: int32
+                    maximum: 65536
+                    minimum: 1
+                    type: integer
+                  maxUnauthPerIP:
+                    description: |-
+                      maxUnauthPerIP caps concurrent unauthenticated SSH handshakes per source
+                      IP (/32 IPv4, /64 IPv6) per pod. Defaults to 32.
+                    format: int32
+                    maximum: 4096
+                    minimum: 1
+                    type: integer
+                type: object
+                x-kubernetes-validations:
+                - message: maxUnauthConnections must not exceed maxConnections
+                  rule: '!has(self.maxUnauthConnections) || !has(self.maxConnections)
+                    || self.maxUnauthConnections <= self.maxConnections'
+                - message: maxUnauthPerIP must not exceed maxUnauthConnections
+                  rule: '!has(self.maxUnauthPerIP) || !has(self.maxUnauthConnections)
+                    || self.maxUnauthPerIP <= self.maxUnauthConnections'
               deniedCIDRs:
                 description: |-
                   deniedCIDRs blocks incoming client source IPv4/IPv6 CIDRs at the gateway
@@ -1908,7 +1954,7 @@ spec:
                 description: replicas is the number of sshgw proxy gateway pods to
                   run. Defaults to 1.
                 format: int32
-                maximum: 32
+                maximum: 128
                 minimum: 1
                 type: integer
               resources:
@@ -2217,6 +2263,31 @@ spec:
                   type: object
                 maxItems: 16
                 type: array
+              upstreamMultiplexing:
+                description: |-
+                  upstreamMultiplexing lets sessions from different clients that resolve to
+                  the same backend address, backend user, pinned host key, and gateway
+                  identity share authenticated upstream SSH connections. Disabled by default
+                  to keep per-client backend connection isolation.
+                properties:
+                  enabled:
+                    description: enabled turns on upstream SSH connection sharing.
+                    type: boolean
+                  idleTimeout:
+                    description: |-
+                      idleTimeout closes a shared upstream connection after it carried no
+                      sessions for this long (1s..1h). Defaults to 60s.
+                    type: string
+                  maxSessionsPerConnection:
+                    description: |-
+                      maxSessionsPerConnection caps concurrent session channels carried by one
+                      shared upstream connection. Keep it below the backend sshd MaxSessions
+                      (OpenSSH default 10). Defaults to 8.
+                    format: int32
+                    maximum: 64
+                    minimum: 1
+                    type: integer
+                type: object
             required:
             - listeners
             type: object

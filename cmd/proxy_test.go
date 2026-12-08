@@ -54,6 +54,10 @@ func TestParseProxyArgsDefaultsAndFlags(t *testing.T) {
 		"--max-connections", "1024",
 		"--max-unauth-connections", "128",
 		"--max-unauth-per-ip", "16",
+		"--max-sessions-per-connection", "4",
+		"--upstream-mux",
+		"--upstream-mux-max-sessions", "6",
+		"--upstream-mux-idle-timeout", "2m",
 		"--banner-text", "hello",
 		"--log-level", "debug",
 		"--log-format", "text",
@@ -78,6 +82,10 @@ func TestParseProxyArgsDefaultsAndFlags(t *testing.T) {
 	}
 	if cfg.MaxUnauthPerIP != 16 || cfg.FailToBan.MaxTrackedIPs != 4096 || !cfg.FailToBan.LogOnly {
 		t.Fatalf("unexpected limits/failtoban: maxUnauthPerIP=%d ftb=%+v", cfg.MaxUnauthPerIP, cfg.FailToBan)
+	}
+	if cfg.MaxSessionsPerConn != 4 || !cfg.UpstreamMux.Enabled || cfg.UpstreamMux.MaxSessionsPerConn != 6 ||
+		cfg.UpstreamMux.IdleTimeout != 2*time.Minute {
+		t.Fatalf("unexpected session/mux limits: sessions=%d mux=%+v", cfg.MaxSessionsPerConn, cfg.UpstreamMux)
 	}
 	wantPP := []netip.Prefix{netip.MustParsePrefix(testCIDR10), netip.MustParsePrefix("192.0.2.1/32")}
 	if !cfg.ProxyProtocol.Enabled || !slices.Equal(cfg.ProxyProtocol.AllowedPrefixes, wantPP) ||
@@ -118,6 +126,9 @@ func TestParseProxyArgsRejectsInvalidInputs(t *testing.T) {
 		{name: "negative unauth", args: []string{"--max-unauth-connections", "-1"}, wantErr: testWantPositive},
 		{name: "zero unauth per ip", args: []string{"--max-unauth-per-ip", "0"}, wantErr: testWantPositive},
 		{name: "zero max failures", args: []string{"--failtoban-max-failures", "0"}, wantErr: testWantPositive},
+		{name: "zero sessions per conn", args: []string{"--max-sessions-per-connection", "0"}, wantErr: "within"},
+		{name: "huge mux sessions", args: []string{"--upstream-mux-max-sessions", "65"}, wantErr: "within"},
+		{name: "zero mux idle", args: []string{"--upstream-mux-idle-timeout", "0s"}, wantErr: testWantPositive},
 		{name: "zero ftb tracked ips", args: []string{"--failtoban-max-tracked-ips", "0"}, wantErr: testWantPositive},
 		{
 			name:    "explicit empty proxy protocol allowed",

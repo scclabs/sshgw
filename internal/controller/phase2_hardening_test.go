@@ -890,7 +890,7 @@ func assertOrphanShardScaleCleanup(
 		SizeBytes:  len(partialBytes),
 		Data:       partialBytes,
 	}
-	if err := r.reconcilePlannedConfigShard(t.Context(), gw, shard1Key.Name, &partialShard); err != nil {
+	if _, err := r.reconcilePlannedConfigShard(t.Context(), gw, shard1Key.Name, &partialShard); err != nil {
 		t.Fatalf("reconcilePlannedConfigShard(partial) err = %v", err)
 	}
 	if stateCache.CanSkipOrphanShardList(gw.Name, 1) {
