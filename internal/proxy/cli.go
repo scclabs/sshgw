@@ -1,0 +1,555 @@
+package proxy
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/netip"
+	neturl "net/url"
+	"os"
+	"os/signal"
+	"runtime/debug"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/scclabs/sshgw/pkg/sshgateway"
+)
+
+const (
+	// DefaultIdentityKeyPath is the default container mount path for the backend identity key.
+	DefaultIdentityKeyPath = "/etc/sshgw/identity/" + sshgateway.SSHIdentityPrivateKeyKey
+	// DefaultMaxUnauthPerIP bounds concurrent unauthenticated handshakes per source IP bucket.
+	DefaultMaxUnauthPerIP = 32
+	// DefaultFailToBanMaxTrackedIPs bounds the number of tracked IP buckets in FailToBan.
+	DefaultFailToBanMaxTrackedIPs = 16384
+	// DefaultSnapshotPollInterval is the default polling interval for pulling signed snapshots.
+	DefaultSnapshotPollInterval = 5 * time.Second
+
+	minCgroupMemLimitBytes = 16 << 20
+	maxCgroupMemLimitBytes = 1 << 50
+	cgroupMemLimitPercent  = 85
+)
+
+// RunCLI parses flags, initializes the proxy server, and runs until shutdown.
+// It returns a POSIX exit code (0 on clean shutdown or --help, non-zero on error).
+func RunCLI(args []string) int {
+	cfg, logger, err := ParseCLIArgsWithOutput(args, os.Stderr, os.Stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		if logger == nil {
+			logger = slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+		}
+		logger.Error("Invalid proxy flags", "error", err)
+		return 1
+	}
+
+	if k8sPrefix, ok := kubernetesServiceHostPrefix(); ok {
+		if !slices.Contains(cfg.BlockedUpstreamCIDRs, k8sPrefix) {
+			cfg.BlockedUpstreamCIDRs = append(cfg.BlockedUpstreamCIDRs, k8sPrefix)
+		}
+	}
+
+	configureMemoryLimit(logger)
+
+	srv, err := NewServer(cfg)
+	if err != nil {
+		logger.Error("Failed to initialize sshgw proxy server", "error", err)
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	if err := srv.Run(ctx); err != nil {
+		logger.Error("Failed to run sshgw proxy server", "error", err)
+		return 1
+	}
+	return 0
+}
+
+// ParseCLIArgs parses sshgw proxy CLI arguments and returns a validated ServerConfig and logger.
+func ParseCLIArgs(args []string, errOut io.Writer) (ServerConfig, *slog.Logger, error) {
+	return ParseCLIArgsWithOutput(args, errOut, os.Stderr)
+}
+
+// ParseCLIArgsWithOutput parses proxy CLI arguments with configurable flag help and log outputs.
+func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConfig, *slog.Logger, error) {
+	fs := flag.NewFlagSet("proxy", flag.ContinueOnError)
+	if errOut != nil {
+		fs.SetOutput(errOut)
+	}
+	if logOut == nil {
+		logOut = os.Stderr
+	}
+
+	var (
+		listenAddr             string
+		probeAddr              string
+		metricsAddr            string
+		configDir              string
+		hostKeyDir             string
+		identityKeyPath        string
+		loginGraceTime         time.Duration
+		upstreamDialTimeout    time.Duration
+		shutdownDrainTimeout   time.Duration
+		idleTimeout            time.Duration
+		maxConnections         int
+		maxUnauthConnections   int
+		maxUnauthPerIP         int
+		maxSessionsPerConn     int
+		upstreamMux            bool
+		upstreamMuxMaxSessions int
+		upstreamMuxIdle        time.Duration
+		bannerText             string
+		logLevel               string
+		logFormat              string
+		proxyProtoAllowed      string
+		proxyProtoTimeout      time.Duration
+		failToBanEnabled       bool
+		failToBanMaxFailures   int
+		failToBanBanDuration   time.Duration
+		failToBanMaxTrackedIPs int
+		failToBanLogOnly       bool
+		failToBanIgnoreCIDRs   string
+		auditDir               string
+		auditFormat            string
+		auditGatewaySubdir     string
+		auditUsernameSubdir    bool
+		auditMaxSessionBytes   int64
+		auditMaxOpenFiles      int
+		snapshotURL            string
+		snapshotVerifyPubKey   string
+		snapshotCacheDir       string
+		snapshotPollInterval   time.Duration
+		blockedUpstreamIPs     string
+	)
+
+	fs.StringVar(&listenAddr, "listen-addr", ":2222", "SSH TCP listen address.")
+	fs.StringVar(&probeAddr, "probe-addr", ":18081", "HTTP /healthz and /readyz probe listen address.")
+	fs.StringVar(&metricsAddr, "metrics-addr", "", "Optional HTTP /metrics listen address.")
+	fs.StringVar(&configDir, "config-dir", "/etc/sshgw/config", "Directory holding sharded routes-NN.dat files.")
+	fs.StringVar(&hostKeyDir, "host-key-dir", "/etc/sshgw/hostkeys", "Directory holding ssh_host_* private keys.")
+	fs.StringVar(&identityKeyPath, "identity-key", DefaultIdentityKeyPath,
+		"Path to the backend identity private key.")
+	fs.DurationVar(&loginGraceTime, "login-grace-time", 30*time.Second,
+		"Maximum duration allowed for downstream SSH handshake and public-key authentication.")
+	fs.DurationVar(&upstreamDialTimeout, "upstream-dial-timeout", 10*time.Second,
+		"Maximum duration allowed for dialing and handshaking with an upstream SSH backend.")
+	fs.DurationVar(&shutdownDrainTimeout, "shutdown-drain-timeout", 290*time.Second,
+		"Maximum duration to drain active SSH sessions after SIGTERM/SIGINT.")
+	fs.DurationVar(&idleTimeout, "idle-timeout", 0,
+		"Maximum idle duration for an authenticated SSH connection with no session activity (0 disables).")
+	fs.IntVar(&maxConnections, "max-connections", 4096, "Maximum concurrent TCP connections.")
+	fs.IntVar(&maxUnauthConnections, "max-unauth-connections", 512,
+		"Maximum concurrent unauthenticated SSH handshakes.")
+	fs.IntVar(&maxUnauthPerIP, "max-unauth-per-ip", DefaultMaxUnauthPerIP,
+		"Maximum concurrent unauthenticated SSH handshakes per source IP (/32 IPv4, /64 IPv6).")
+	fs.IntVar(&maxSessionsPerConn, "max-sessions-per-connection", 16,
+		"Maximum concurrent session channels per downstream SSH connection.")
+	fs.BoolVar(&upstreamMux, "upstream-mux", false,
+		"Share authenticated upstream SSH connections across downstream sessions to the same backend, "+
+			"user, pinned host key, and gateway identity.")
+	fs.IntVar(&upstreamMuxMaxSessions, "upstream-mux-max-sessions", 8,
+		"Maximum concurrent session channels per shared upstream SSH connection (keep below backend sshd MaxSessions).")
+	fs.DurationVar(&upstreamMuxIdle, "upstream-mux-idle-timeout", 60*time.Second,
+		"Idle duration after which a shared upstream SSH connection without sessions is closed.")
+	fs.StringVar(&bannerText, "banner-text", "", "Optional SSH pre-authentication banner text.")
+	fs.StringVar(&logLevel, "log-level", "info", "Log level (debug, info, warn, error).")
+	fs.StringVar(&logFormat, "log-format", "json", "Log format (json, text).")
+	fs.StringVar(&proxyProtoAllowed, "proxy-protocol-allowed", "",
+		"Comma-separated CIDR allowlist enabling strict HAProxy PROXY protocol v1/v2.")
+	fs.DurationVar(&proxyProtoTimeout, "proxy-protocol-timeout", 200*time.Millisecond,
+		"Read timeout for the PROXY protocol header.")
+	fs.BoolVar(&failToBanEnabled, "failtoban-enabled", false, "Enable bounded-memory brute-force banning.")
+	fs.IntVar(&failToBanMaxFailures, "failtoban-max-failures", 5,
+		"Consecutive auth failures before banning a source IP (/32 IPv4, /64 IPv6).")
+	fs.DurationVar(&failToBanBanDuration, "failtoban-ban-duration", time.Hour,
+		"Ban duration after exceeding --failtoban-max-failures.")
+	fs.IntVar(&failToBanMaxTrackedIPs, "failtoban-max-tracked-ips", DefaultFailToBanMaxTrackedIPs,
+		"Maximum tracked source IP buckets in FailToBan.")
+	fs.BoolVar(&failToBanLogOnly, "failtoban-log-only", false, "Log FailToBan matches without rejecting.")
+	fs.StringVar(&failToBanIgnoreCIDRs, "failtoban-ignore-cidrs", "",
+		"Comma-separated CIDRs exempt from FailToBan.")
+	fs.StringVar(&auditDir, "audit-dir", "", "Directory for session screen recordings (enables audit when set).")
+	fs.StringVar(&auditFormat, "audit-format", AuditFormatAsciicast,
+		"Session recording format (asciicast, typescript).")
+	fs.StringVar(&auditGatewaySubdir, "audit-gateway-subdir", "",
+		"Optional gateway subdirectory under --audit-dir for multi-gateway isolation.")
+	fs.BoolVar(&auditUsernameSubdir, "audit-username-subdir", false,
+		"Store session recordings in per-username subdirectories.")
+	fs.Int64Var(&auditMaxSessionBytes, "audit-max-session-bytes", DefaultAuditMaxSessionBytes,
+		"Maximum size of one session recording; sessions exceeding it are terminated (0 disables the cap).")
+	fs.IntVar(&auditMaxOpenFiles, "audit-max-open-files", DefaultAuditMaxOpenFiles,
+		"Maximum concurrent open audit recording files.")
+	fs.StringVar(&snapshotURL, "snapshot-url", "",
+		"Optional HTTP/HTTPS manifest URL for pulling signed binary shard snapshots.")
+	fs.StringVar(&snapshotVerifyPubKey, "snapshot-verify-pubkey", "",
+		"Ed25519 public key (file path, base64, hex, or ssh-ed25519) verifying pulled snapshot manifests.")
+	fs.StringVar(&snapshotCacheDir, "snapshot-cache-dir", "",
+		"Local cache directory (tmpfs LKG) for verified pulled binary shard snapshots.")
+	fs.DurationVar(&snapshotPollInterval, "snapshot-poll-interval", DefaultSnapshotPollInterval,
+		"Polling interval for checking updated snapshot manifests.")
+	fs.StringVar(&blockedUpstreamIPs, "blocked-upstream-ips", "",
+		"Comma-separated upstream IP addresses or CIDRs blocked from proxy dialing.")
+
+	if err := fs.Parse(args); err != nil {
+		return ServerConfig{}, nil, err
+	}
+	if fs.NArg() > 0 {
+		return ServerConfig{}, nil, fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+
+	logger, err := newProxyLogger(logLevel, logFormat, logOut)
+	if err != nil {
+		return ServerConfig{}, nil, err
+	}
+
+	if err := validateProxyLimits(
+		loginGraceTime, upstreamDialTimeout, shutdownDrainTimeout, proxyProtoTimeout,
+		failToBanBanDuration, snapshotPollInterval,
+		maxConnections, maxUnauthConnections, maxUnauthPerIP, failToBanMaxFailures,
+		failToBanMaxTrackedIPs, auditMaxOpenFiles,
+	); err != nil {
+		return ServerConfig{}, logger, err
+	}
+	if err := validateSessionLimits(
+		maxSessionsPerConn, upstreamMuxMaxSessions, upstreamMuxIdle,
+	); err != nil {
+		return ServerConfig{}, logger, err
+	}
+
+	parsedAuditFormat, err := validateAuditAndIdleFlags(idleTimeout, auditMaxSessionBytes, auditFormat, auditGatewaySubdir)
+	if err != nil {
+		return ServerConfig{}, logger, err
+	}
+
+	ppPrefixes, ftbIgnore, blockedPrefixes, err := parseNetworkCLIFlags(
+		fs, proxyProtoAllowed, failToBanIgnoreCIDRs, blockedUpstreamIPs,
+	)
+	if err != nil {
+		return ServerConfig{}, logger, err
+	}
+
+	trimmedSnapshotURL, trimmedSnapshotPubKey, trimmedSnapshotCacheDir, err := parseSnapshotCLIFlags(
+		snapshotURL, snapshotVerifyPubKey, snapshotCacheDir,
+	)
+	if err != nil {
+		return ServerConfig{}, logger, err
+	}
+
+	trimmedAuditDir := strings.TrimSpace(auditDir)
+	return ServerConfig{
+		ListenAddr:           listenAddr,
+		ProbeAddr:            probeAddr,
+		MetricsAddr:          metricsAddr,
+		ConfigDir:            configDir,
+		HostKeyDir:           hostKeyDir,
+		IdentityKeyPath:      identityKeyPath,
+		LoginGraceTime:       loginGraceTime,
+		UpstreamDialTimeout:  upstreamDialTimeout,
+		ShutdownDrainTimeout: shutdownDrainTimeout,
+		IdleTimeout:          idleTimeout,
+		MaxConnections:       maxConnections,
+		MaxUnauthConnections: maxUnauthConnections,
+		MaxUnauthPerIP:       maxUnauthPerIP,
+		MaxSessionsPerConn:   maxSessionsPerConn,
+		UpstreamMux: UpstreamMuxConfig{
+			Enabled:            upstreamMux,
+			MaxSessionsPerConn: upstreamMuxMaxSessions,
+			IdleTimeout:        upstreamMuxIdle,
+		},
+		BannerText: bannerText,
+		ProxyProtocol: ProxyProtocolConfig{
+			Enabled:           len(ppPrefixes) > 0,
+			AllowedPrefixes:   ppPrefixes,
+			ReadHeaderTimeout: proxyProtoTimeout,
+		},
+		FailToBan: FailToBanConfig{
+			Enabled:       failToBanEnabled,
+			MaxFailures:   failToBanMaxFailures,
+			BanDuration:   failToBanBanDuration,
+			MaxTrackedIPs: failToBanMaxTrackedIPs,
+			LogOnly:       failToBanLogOnly,
+			IgnoreCIDRs:   ftbIgnore,
+		},
+		Audit: AuditConfig{
+			Enabled:          trimmedAuditDir != "",
+			Dir:              trimmedAuditDir,
+			Format:           parsedAuditFormat,
+			GatewaySubdir:    auditGatewaySubdir,
+			UsernameAsSubdir: auditUsernameSubdir,
+			MaxSessionBytes:  auditMaxSessionBytes,
+			MaxOpenFiles:     auditMaxOpenFiles,
+		},
+		SnapshotURL:          trimmedSnapshotURL,
+		SnapshotVerifyPubKey: trimmedSnapshotPubKey,
+		SnapshotCacheDir:     trimmedSnapshotCacheDir,
+		SnapshotPollInterval: snapshotPollInterval,
+		BlockedUpstreamCIDRs: blockedPrefixes,
+		Logger:               logger,
+	}, logger, nil
+}
+
+func validateAuditAndIdleFlags(
+	idleTimeout time.Duration,
+	auditMaxSessionBytes int64,
+	auditFormat, auditGatewaySubdir string,
+) (string, error) {
+	if idleTimeout < 0 {
+		return "", errors.New("invalid --idle-timeout: must be >= 0")
+	}
+	if auditMaxSessionBytes < 0 {
+		return "", errors.New("invalid --audit-max-session-bytes: must be >= 0")
+	}
+	parsedAuditFormat, err := parseAuditFormat(auditFormat)
+	if err != nil {
+		return "", err
+	}
+	if err := ValidateAuditGatewaySubdir(auditGatewaySubdir); err != nil {
+		return "", fmt.Errorf("invalid --audit-gateway-subdir flag: %w", err)
+	}
+	return parsedAuditFormat, nil
+}
+
+func parseNetworkCLIFlags(
+	fs *flag.FlagSet,
+	proxyProtoAllowed, failToBanIgnoreCIDRs, blockedUpstreamIPs string,
+) (ppPrefixes, ftbIgnore, blockedPrefixes []netip.Prefix, err error) {
+	ppPrefixes, err = ParseCIDRCSVFlag(proxyProtoAllowed)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("invalid --proxy-protocol-allowed flag: %w", err)
+	}
+	for _, pfx := range ppPrefixes {
+		if pfx.Bits() == 0 {
+			return nil, nil, nil,
+				fmt.Errorf("invalid --proxy-protocol-allowed flag: wildcard prefix %s is not permitted", pfx)
+		}
+	}
+	if isFlagSet(fs, "proxy-protocol-allowed") && len(ppPrefixes) == 0 {
+		return nil, nil, nil,
+			errors.New("invalid --proxy-protocol-allowed flag: must contain at least one CIDR or IP")
+	}
+
+	ftbIgnore, err = ParseCIDRCSVFlag(failToBanIgnoreCIDRs)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("invalid --failtoban-ignore-cidrs flag: %w", err)
+	}
+
+	blockedPrefixes, err = ParseCIDRCSVFlag(blockedUpstreamIPs)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("invalid --blocked-upstream-ips flag: %w", err)
+	}
+	if isFlagSet(fs, "blocked-upstream-ips") && len(blockedPrefixes) == 0 {
+		return nil, nil, nil,
+			errors.New("invalid --blocked-upstream-ips flag: must contain at least one CIDR or IP")
+	}
+	return ppPrefixes, ftbIgnore, blockedPrefixes, nil
+}
+
+func parseSnapshotCLIFlags(
+	snapshotURL, snapshotVerifyPubKey, snapshotCacheDir string,
+) (trimmedURL, trimmedPubKey, trimmedCacheDir string, err error) {
+	trimmedURL = strings.TrimSpace(snapshotURL)
+	trimmedPubKey = strings.TrimSpace(snapshotVerifyPubKey)
+	trimmedCacheDir = strings.TrimSpace(snapshotCacheDir)
+	if trimmedURL == "" {
+		return "", trimmedPubKey, trimmedCacheDir, nil
+	}
+	parsedURL, err := neturl.Parse(trimmedURL)
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
+		return "", "", "", fmt.Errorf("invalid --snapshot-url %q: must be a valid http or https URL", snapshotURL)
+	}
+	if trimmedPubKey == "" {
+		return "", "", "", errors.New("--snapshot-verify-pubkey is required when --snapshot-url is set")
+	}
+	return trimmedURL, trimmedPubKey, trimmedCacheDir, nil
+}
+
+func kubernetesServiceHostPrefix() (netip.Prefix, bool) {
+	raw := strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_HOST"))
+	if raw == "" {
+		return netip.Prefix{}, false
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return netip.Prefix{}, false
+	}
+	addr = addr.Unmap()
+	return netip.PrefixFrom(addr, addr.BitLen()), true
+}
+
+func validateProxyLimits(
+	loginGrace, upstreamDial, shutdownDrain, proxyProtoTimeout, ftbBanDur, snapshotPollInterval time.Duration,
+	maxConns, maxUnauth, maxUnauthPerIP, ftbMaxFailures, ftbMaxTracked, auditMaxOpenFiles int,
+) error {
+	durations := [...]struct {
+		name string
+		val  time.Duration
+	}{
+		{"login-grace-time", loginGrace},
+		{"upstream-dial-timeout", upstreamDial},
+		{"shutdown-drain-timeout", shutdownDrain},
+		{"proxy-protocol-timeout", proxyProtoTimeout},
+		{"failtoban-ban-duration", ftbBanDur},
+		{"snapshot-poll-interval", snapshotPollInterval},
+	}
+	for _, d := range durations {
+		if d.val <= 0 {
+			return fmt.Errorf("--%s must be positive, got %s", d.name, d.val)
+		}
+	}
+	ints := [...]struct {
+		name string
+		val  int
+	}{
+		{"max-connections", maxConns},
+		{"max-unauth-connections", maxUnauth},
+		{"max-unauth-per-ip", maxUnauthPerIP},
+		{"failtoban-max-failures", ftbMaxFailures},
+		{"failtoban-max-tracked-ips", ftbMaxTracked},
+		{"audit-max-open-files", auditMaxOpenFiles},
+	}
+	for _, iv := range ints {
+		if iv.val <= 0 {
+			return fmt.Errorf("--%s must be positive, got %d", iv.name, iv.val)
+		}
+	}
+	return nil
+}
+
+func validateSessionLimits(maxSessionsPerConn, muxMaxSessions int, muxIdle time.Duration) error {
+	if maxSessionsPerConn < 1 || maxSessionsPerConn > 256 {
+		return fmt.Errorf("--max-sessions-per-connection must be within [1, 256], got %d", maxSessionsPerConn)
+	}
+	if muxMaxSessions < 1 || muxMaxSessions > 64 {
+		return fmt.Errorf("--upstream-mux-max-sessions must be within [1, 64], got %d", muxMaxSessions)
+	}
+	if muxIdle <= 0 {
+		return fmt.Errorf("--upstream-mux-idle-timeout must be positive, got %s", muxIdle)
+	}
+	return nil
+}
+
+func isFlagSet(fs *flag.FlagSet, name string) bool {
+	found := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
+}
+
+func newProxyLogger(levelStr, format string, out io.Writer) (*slog.Logger, error) {
+	var lvl slog.Level
+	switch strings.ToLower(strings.TrimSpace(levelStr)) {
+	case "debug":
+		lvl = slog.LevelDebug
+	case "info":
+		lvl = slog.LevelInfo
+	case "warn":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	default:
+		return nil, fmt.Errorf("invalid --log-level %q (want debug, info, warn, or error)", levelStr)
+	}
+	opts := &slog.HandlerOptions{Level: lvl}
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "json":
+		return slog.New(slog.NewJSONHandler(out, opts)), nil
+	case "text":
+		return slog.New(slog.NewTextHandler(out, opts)), nil
+	default:
+		return nil, fmt.Errorf("invalid --log-format %q (want json or text)", format)
+	}
+}
+
+func parseAuditFormat(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case AuditFormatAsciicast:
+		return AuditFormatAsciicast, nil
+	case AuditFormatTypescript:
+		return AuditFormatTypescript, nil
+	default:
+		return "", fmt.Errorf("invalid --audit-format %q (want asciicast or typescript)", raw)
+	}
+}
+
+// ParseCIDRCSVFlag parses a comma-separated list of IP addresses or CIDR prefixes.
+func ParseCIDRCSVFlag(raw string) ([]netip.Prefix, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	tokens := make([]string, 0, strings.Count(raw, ",")+1)
+	for tok := range strings.SplitSeq(raw, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return nil, fmt.Errorf("empty entry in CIDR list %q", raw)
+		}
+		tokens = append(tokens, tok)
+	}
+	cidrs, err := sshgateway.ParseIPOrCIDRToCIDRList(tokens)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netip.Prefix, 0, len(cidrs))
+	for _, c := range cidrs {
+		pfx, err := netip.ParsePrefix(c)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, pfx)
+	}
+	return out, nil
+}
+
+// ParseCgroupMemoryLimit parses cgroup memory.max / memory.limit_in_bytes contents and
+// computes an 85% GOMEMLIMIT target.
+func ParseCgroupMemoryLimit(raw []byte) (rawLimit, softLimit int64, ok bool) {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "max" {
+		return 0, 0, false
+	}
+	limit, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || limit < minCgroupMemLimitBytes || limit >= maxCgroupMemLimitBytes {
+		return 0, 0, false
+	}
+	return limit, (limit * cgroupMemLimitPercent) / 100, true
+}
+
+func configureMemoryLimit(logger *slog.Logger) {
+	if strings.TrimSpace(os.Getenv("GOMEMLIMIT")) != "" {
+		return
+	}
+	for _, cfgPath := range [...]string{
+		"/sys/fs/cgroup/memory.max",
+		"/sys/fs/cgroup/memory/memory.limit_in_bytes",
+	} {
+		raw, err := os.ReadFile(cfgPath)
+		if err != nil {
+			continue
+		}
+		rawLimit, softLimit, ok := ParseCgroupMemoryLimit(raw)
+		if !ok {
+			continue
+		}
+		debug.SetMemoryLimit(softLimit)
+		logger.Info(
+			"Configured Go soft memory limit from cgroup",
+			"path", cfgPath,
+			"cgroup_bytes", rawLimit,
+			"gomemlimit_bytes", softLimit,
+		)
+		return
+	}
+}

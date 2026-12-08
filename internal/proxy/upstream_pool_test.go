@@ -10,8 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/scclabs/sshgw/pkg/sshgateway"
@@ -220,13 +218,13 @@ func TestCoalescingPipe_BatchesUnderBackpressureAndPreservesOrder(t *testing.T) 
 	}()
 
 	fw := &countingRecorderFile{}
-	rec, err := newSessionRecorder(AuditFormatTypescript, fw, time.Now(), nil)
+	rec, err := newSessionRecorderWithMeta(AuditFormatTypescript, fw, time.Now(), SessionMetadata{}, nil)
 	if err != nil {
-		t.Fatalf("newSessionRecorder: %v", err)
+		t.Fatalf("newSessionRecorderWithMeta: %v", err)
 	}
 	slow := &slowWriter{delay: time.Millisecond}
-	if err := copyAuditedCoalesced(slow, src, rec); err != nil {
-		t.Fatalf("copyAuditedCoalesced: %v", err)
+	if err := copyAuditedCoalescedWithTouch(slow, src, rec, nil); err != nil {
+		t.Fatalf("copyAuditedCoalescedWithTouch: %v", err)
 	}
 	if slow.buf.String() != want.String() {
 		t.Fatalf("forwarded output mismatch: got %d bytes want %d", slow.buf.Len(), want.Len())
@@ -254,12 +252,12 @@ func TestCoalescingPipe_FailClosedNeverForwardsUnrecordedBytes(t *testing.T) {
 	}()
 	diskErr := errors.New("no space left on device")
 	fw := &failingAuditWriter{failAfter: 1, err: diskErr}
-	rec, err := newSessionRecorder(AuditFormatTypescript, fw, time.Now(), nil)
+	rec, err := newSessionRecorderWithMeta(AuditFormatTypescript, fw, time.Now(), SessionMetadata{}, nil)
 	if err != nil {
-		t.Fatalf("newSessionRecorder: %v", err)
+		t.Fatalf("newSessionRecorderWithMeta: %v", err)
 	}
 	var dst bytes.Buffer
-	err = copyAuditedCoalesced(&dst, src, rec)
+	err = copyAuditedCoalescedWithTouch(&dst, src, rec, nil)
 	if !errors.Is(err, diskErr) {
 		t.Fatalf("copy error = %v, want disk error", err)
 	}
@@ -294,18 +292,10 @@ func (s *slowWriter) Write(p []byte) (int, error) {
 	return s.buf.Write(p)
 }
 
-func metricValue(t *testing.T, c prometheus.Metric) float64 {
+func metricValue(t *testing.T, c interface{ Value() float64 }) float64 {
 	t.Helper()
-	var m dto.Metric
-	if err := c.Write(&m); err != nil {
-		t.Fatalf("read metric: %v", err)
+	if c == nil {
+		t.Fatal("nil metric")
 	}
-	switch {
-	case m.Gauge != nil:
-		return m.Gauge.GetValue()
-	case m.Counter != nil:
-		return m.Counter.GetValue()
-	}
-	t.Fatal("unsupported metric type")
-	return 0
+	return c.Value()
 }

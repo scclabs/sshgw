@@ -4,11 +4,93 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"syscall"
 )
 
 // auditBatchMaxBytes bounds how much upstream output may be queued (and thus
 // coalesced into a single recording frame) ahead of the audited writer.
 const auditBatchMaxBytes = 64 * 1024
+
+type adaptiveIOBuf struct {
+	initSize    int
+	bufPtr      *[]byte
+	pool        *sync.Pool
+	isBulk      bool
+	fullStreak  int
+	smallStreak int
+}
+
+func newAdaptiveIOBuf(initSize int) adaptiveIOBuf {
+	bufPtr, pool := acquireIOBuf(initSize)
+	return adaptiveIOBuf{
+		initSize: initSize,
+		bufPtr:   bufPtr,
+		pool:     pool,
+		isBulk:   initSize >= bulkIOBufSize,
+	}
+}
+
+func (b *adaptiveIOBuf) slice() []byte {
+	return *b.bufPtr
+}
+
+func (b *adaptiveIOBuf) observe(n int) {
+	curLen := len(*b.bufPtr)
+	if !b.isBulk {
+		if n == curLen {
+			b.fullStreak++
+			if b.fullStreak >= promoteFullReads {
+				b.pool.Put(b.bufPtr)
+				b.bufPtr, b.pool = acquireIOBuf(bulkIOBufSize)
+				b.isBulk = true
+				b.fullStreak = 0
+				b.smallStreak = 0
+			}
+		} else {
+			b.fullStreak = 0
+		}
+		return
+	}
+	if n < demoteReadThreshold {
+		b.smallStreak++
+		if b.smallStreak >= demoteSmallReads {
+			b.pool.Put(b.bufPtr)
+			b.bufPtr, b.pool = acquireIOBuf(b.initSize)
+			b.isBulk = false
+			b.smallStreak = 0
+			b.fullStreak = 0
+		}
+	} else {
+		b.smallStreak = 0
+	}
+}
+
+func (b *adaptiveIOBuf) release() {
+	if b.bufPtr != nil && b.pool != nil {
+		b.pool.Put(b.bufPtr)
+		b.bufPtr = nil
+		b.pool = nil
+	}
+}
+
+func waitReadableIfSocket(r io.Reader) {
+	sc, ok := r.(syscall.Conn)
+	if !ok {
+		return
+	}
+	rc, err := sc.SyscallConn()
+	if err != nil {
+		return
+	}
+	waited := false
+	_ = rc.Read(func(uintptr) bool {
+		if !waited {
+			waited = true
+			return false
+		}
+		return true
+	})
+}
 
 // coalescingPipe is a bounded single-producer/single-consumer byte queue.
 // The producer appends whatever it reads; the consumer takes everything queued
@@ -24,10 +106,18 @@ type coalescingPipe struct {
 	stopped bool
 }
 
-func newCoalescingPipe() *coalescingPipe {
-	p := &coalescingPipe{buf: make([]byte, 0, mediumIOBufSize)}
+func newCoalescingPipe() (*coalescingPipe, *[]byte) {
+	bufPtr := mediumIOBufPool.Get().(*[]byte)
+	p := &coalescingPipe{buf: (*bufPtr)[:0]}
 	p.cond.L = &p.mu
-	return p
+	return p, bufPtr
+}
+
+func returnMediumPoolBuf(b []byte, origPtr *[]byte) {
+	if cap(b) == mediumIOBufSize && origPtr != nil {
+		*origPtr = b[:mediumIOBufSize]
+		mediumIOBufPool.Put(origPtr)
+	}
 }
 
 // put queues b, blocking while the queue is full. It returns false once the
@@ -77,31 +167,33 @@ func (p *coalescingPipe) take(spare []byte) ([]byte, error) {
 }
 
 // stop unblocks the producer permanently.
-func (p *coalescingPipe) stop() {
+func (p *coalescingPipe) stop() []byte {
 	p.mu.Lock()
 	p.stopped = true
+	rem := p.buf
+	p.buf = nil
 	p.cond.Broadcast()
 	p.mu.Unlock()
-}
-
-// copyAuditedCoalesced copies upstream stdout to dst. Every byte is recorded by
-// rec BEFORE it is forwarded (fail-closed): a recording failure stops the copy
-// before any unrecorded output reaches the client. A helper goroutine reads
-// from src; it exits once src is closed, which bridgeSession always guarantees.
-func copyAuditedCoalesced(dst io.Writer, src io.Reader, rec *SessionRecorder) error {
-	return copyAuditedCoalescedWithTouch(dst, src, rec, nil)
+	return rem
 }
 
 func copyAuditedCoalescedWithTouch(dst io.Writer, src io.Reader, rec *SessionRecorder, onData func()) error {
-	p := newCoalescingPipe()
+	p, pipeBufPtr := newCoalescingPipe()
+	sparePtr := mediumIOBufPool.Get().(*[]byte)
+	spare := (*sparePtr)[:0]
+
 	go func() {
-		bufPtr, pool := acquireIOBuf(bulkIOBufSize)
-		defer pool.Put(bufPtr)
-		buf := *bufPtr
+		waitReadableIfSocket(src)
+		ab := newAdaptiveIOBuf(smallIOBufSize)
+		defer ab.release()
 		for {
+			buf := ab.slice()
 			n, err := src.Read(buf)
-			if n > 0 && !p.put(buf[:n]) {
-				return
+			if n > 0 {
+				if !p.put(buf[:n]) {
+					return
+				}
+				ab.observe(n)
 			}
 			if err != nil {
 				p.closeWithError(err)
@@ -109,9 +201,12 @@ func copyAuditedCoalescedWithTouch(dst io.Writer, src io.Reader, rec *SessionRec
 			}
 		}
 	}()
-	defer p.stop()
+	defer func() {
+		rem := p.stop()
+		returnMediumPoolBuf(rem, pipeBufPtr)
+		returnMediumPoolBuf(spare, sparePtr)
+	}()
 
-	spare := make([]byte, 0, mediumIOBufSize)
 	for {
 		batch, err := p.take(spare)
 		if batch == nil {
