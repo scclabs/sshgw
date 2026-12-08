@@ -22,10 +22,11 @@ manager:
     # tag: ""
     pullPolicy: IfNotPresent
 
-  ## Arguments
+  ## Extra arguments appended to the manager command line.
+  ## --leader-elect is always rendered (rolling updates briefly run two
+  ## managers); pass "--leader-elect=false" here only for local debugging.
   ##
-  args:
-    - --leader-elect
+  args: []
 
   ## Maximum concurrent reconciles for the SSHGateway controller
   ##

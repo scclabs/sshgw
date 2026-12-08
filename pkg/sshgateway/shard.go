@@ -68,6 +68,10 @@ func RouteShardFileName(index int) string {
 // RouteEntry describes one accepted SSHRoute rule for compact sharded
 // serialization to the native sshgw proxy engine.
 type RouteEntry struct {
+	// RouteKey is the "<namespace>/<name>" of the SSHRoute that produced this
+	// entry. It is planning metadata only: it is never serialized into shards
+	// nor part of the shard content hash.
+	RouteKey       string
 	Usernames      []string
 	Backend        string
 	BackendUser    string

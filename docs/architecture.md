@@ -28,7 +28,7 @@ Deployment sshgw-<gateway>  (sshgw-proxy: 原生 Go SSH 代理引擎, 纯公钥�
 | 资源 | 作用域 | 简称 | 作用 |
 | --- | --- | --- | --- |
 | `SSHGatewayClass` | 集群级 | `sgc` | 声明由哪个控制器处理；`controllerName` 必须为 `sshgw.scclabs.dev/ssh-gateway`，其他值被忽略。 |
-| `SSHGateway` | 命名空间级 | `sgw` | 一个独立的原生 `sshgw proxy` 数据面实例（名称须为 ≤49 字符的 DNS 标签）。位于 `--gateway-namespace` 且归属本控制器的**所有 `SSHGateway` 均可并行独立服务**，互不共享主机密钥与路由表；不在网关命名空间的网关置为 `Accepted=False`（`NotGatewayNamespace`）。 |
+| `SSHGateway` | 命名空间级 | `sgw` | 一个独立的原生 `sshgw proxy` 数据面实例（名称须为 ≤49 字符的 DNS 标签）。位于 `--gateway-namespace` 且归属本控制器的**所有 `SSHGateway` 均可并行独立服务**，互不共享主机密钥与路由表；不在网关命名空间的网关置为 `Accepted=False`（`NotGatewayNamespace`）。已在服网关若被拒（`Accepted=False`，如 `extraHostKeySecretName` 被删除或配置非法），控制器会把其数据面 `Deployment` 缩容到 0 以 fail-closed 停止使用旧路由表，保留 `Service`、分片 `ConfigMap` 与主机密钥，恢复 `Accepted=True` 后自动扩回。 |
 | `SSHRoute` | 命名空间级 | `sroute` | 一条或多条 用户名 → 后端 `sshd` 转发规则，可挂载到 1–8 个父网关，支持外部公钥源、来源 CIDR ACL、临时停用与定时过期。 |
 | `SSHReferenceGrant` | 命名空间级 | `srg` | 置于目标后端 `Service` 所在命名空间，显式授权指定来源命名空间的 `SSHRoute` 跨命名空间引用特定或全部 `Service`，并可选限定允许的后端 `usernames` 与 `ports`。 |
 | `SSHAccessPolicy` | 命名空间级 | `sap` | 置于目标后端 `Service` 所在命名空间，对访问本命名空间全部或指定 `Service` 的连接（含跨命名空间路由）强制叠加来源 IP 白/黑名单，支持单条 CIDR `expiresAt` 自动回收与 `AllowList` 空表/异常 fail-closed。 |
@@ -67,7 +67,7 @@ Deployment sshgw-<gateway>  (sshgw-proxy: 原生 Go SSH 代理引擎, 纯公钥�
 - **确定性 2 的幂次哈希分片**：路由按每条规则的首个用户名计算 FNV-1a 哈希，分配到 `1, 2, 4, 8, 16, 32` 个桶之一（单分片上限 `768 KiB`，最多 32 分片）。编辑单条路由仅改写其所属的 1 个分片 `ConfigMap`，避免全量分片漂移与 32x etcd 写放大；数据面也仅增量重解析发生变化的单个分片。
 - **无锁热重载与 90s 多分片同步宽限窗**：Deployment 将分片 0（必选，映射 `routes-00.dat`）与分片 `1..31`（`optional: true`，映射 `routes-01.dat..routes-31.dat`）预先声明在 Projected Volume 中，挂载至 `/etc/sshgw/config`；分片数在 `1..32` 间增减时 **Deployment 模板完全不变，不会触发 Pod 重启**。代理进程**每 1 秒**仅读取各分片前 65 字节 SHA-256 修订哈希（空转零全量读盘，仅在哈希变化时增量重解析受影响的单个分片并以 O(N/S) 无锁切换快照），并**每 2 秒**检查 `/etc/sshgw/hostkeys`（自动跳过 `.pub` 等非私钥文件）与 `/etc/sshgw/identity/ssh-privatekey`，通过 `atomic.Pointer` 无锁原子切换完整路由与密钥快照；当 kubelet 异步同步多个分片 ConfigMap 导致瞬时分片数不一致（sync skew）时，数据面保留最后一份完好快照（LKG）最长 90 秒等待同步对齐，超时仍不完整则 fail-closed 并标记 `/readyz` 为未就绪。
 - **路由秒级生效**：分片 `ConfigMap` 内容变化（新增、更新或删除分片）后，控制器向该网关正在运行的 Pod 合并补丁注解 `sshgw.scclabs.dev/config-revision`（只改 Pod 本身，不改 Pod 模板，不会触发滚动更新）。Pod 更新会让 kubelet 立即重新同步 Projected ConfigMap 卷，而不是等待其周期同步（通常最长约 60 秒）；数据面仍然不挂载 ServiceAccount token、不访问 apiserver。补丁失败只记录日志，kubelet 周期同步作为兜底。控制器为此仅在网关命名空间获得 `pods` 的 `list`/`patch` 权限。
-- **单租户防 DoS 隔离**：单条规则设有 `64 KiB` 序列化上限（`MaxRuleBytes`），超限路由在规划阶段被单独拒绝为 `ConfigTooLarge`，不会拖垮共享网关；若整个网关仍超出 32 分片上限，网关保持 `Accepted=True` 以及当前在服的 `Ready`/`Addresses`/指纹，仅将 `Programmed` 置为 `False`（`ConfigTooLarge`）。
+- **单租户防 DoS 隔离**：单条规则设有 `64 KiB` 序列化上限（`MaxRuleBytes`），超限路由在规划阶段被单独拒绝为 `ConfigTooLarge`，不会拖垮共享网关；规划阶段还会按 32 分片逐桶精确校验（预留 16 KiB 给分片 0 的网关头），某个哈希桶溢出时（用户名哈希倾斜或跨桶重复的大公钥集）仅拒绝该桶内**最新创建**的路由（`ConfigTooLarge`，用户名仍保留占用），网关其余路由、路由删除与公钥吊销照常下发。仅当分片编码仍意外失败时，网关才保持 `Accepted=True` 以及当前在服的 `Ready`/`Addresses`/指纹，并将 `Programmed` 置为 `False`（`ConfigTooLarge`）。
 
 ### 网关身份密钥 `sshgw-identity` 与信任边界
 
@@ -101,7 +101,7 @@ Deployment sshgw-<gateway>  (sshgw-proxy: 原生 Go SSH 代理引擎, 纯公钥�
 | `authorizedKeysFrom` 引用的同命名空间 `ConfigMap`/`Secret` 或指定 key 缺失 | `ResolvedRefs=False`，`AuthorizedKeysSourceNotFound`（`secretRef` 统一报错以防 Secret 存在性探测） |
 | 公钥内容非法（含 options、证书、DSA、RSA 不在 2048–8192 位、解析为空或单规则去重后超过 256 把） | `Accepted=False`，`InvalidAuthorizedKeys` |
 | `allowedCIDRs`/`deniedCIDRs` 非法 | `Accepted=False`，`InvalidCIDR` |
-| 单条规则序列化超过 `64 KiB`（`MaxRuleBytes`） | `Accepted=False`，`ConfigTooLarge` |
+| 单条规则序列化超过 `64 KiB`（`MaxRuleBytes`），或所在分片桶/网关总容量已满（拒绝最新路由） | `Accepted=False`，`ConfigTooLarge` |
 | 后端地址或用户名语法非法 | `Accepted=False`，`Invalid` |
 | 用户名已被同网关内更早创建的路由占用，或同一路由跨规则重复声明 | `Accepted=False`，`UsernameConflict` |
 

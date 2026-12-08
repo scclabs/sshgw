@@ -37,11 +37,11 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | --- | --- | --- |
 | `nameOverride` / `fullnameOverride` | `""` | 部分或完全覆盖 Chart 派生资源名前缀。 |
 | `manager.enabled` | `true` | 是否安装控制器 Deployment、ServiceAccount、控制器 RBAC（`manager-role`/`leader-election-role`/`metrics-auth-role`/`metrics-reader`）、指标 Service、控制器 `ServiceMonitor`、控制器 PDB 与控制器 `NetworkPolicy`（不影响 CRD、`gatewayClass`、`rbac.helpers` 与 `prometheus.gatewayMonitor`）。 |
-| `manager.replicas` | `1` | 控制器副本数；多副本需保留 `--leader-elect`，建议开启 `manager.pdb.enabled=true`。 |
+| `manager.replicas` | `1` | 控制器副本数；Chart 始终渲染 `--leader-elect`（滚动更新期间也会短暂并存两个副本），多副本时建议开启 `manager.pdb.enabled=true`。 |
 | `manager.image.repository` | `ghcr.io/scclabs/sshgw` | 控制器镜像。 |
 | `manager.image.tag` | `""`（回落到 `Chart.appVersion`） | 镜像 tag（当 `repository` 含 `@sha256:` 摘要时忽略）。 |
 | `manager.image.pullPolicy` | `IfNotPresent` | 拉取策略。 |
-| `manager.args` | `["--leader-elect"]` | 追加到控制器的参数（经 `tpl` 渲染并自动加引号；位于自动生成的参数之后，可用于覆盖标志）。 |
+| `manager.args` | `[]` | 追加到控制器的参数（经 `tpl` 渲染并自动加引号；位于自动生成的参数之后，可用于覆盖标志）。`--leader-elect` 始终自动渲染，覆盖本列表不会再丢失 Leader 选举；仅本地调试可传入 `--leader-elect=false` 关闭。 |
 | `manager.gatewayMaxConcurrentReconciles` | `4` | `SSHGateway` 控制器最大并发调谐数，渲染为 `--gateway-max-concurrent-reconciles`。 |
 | `manager.maxConcurrentReconciles` | `8` | `SSHRoute` 控制器最大并发调谐数，渲染为 `--max-concurrent-reconciles`。 |
 | `manager.kubeAPIQPS` / `manager.kubeAPIBurst` | `50` / `100` | Kubernetes API 客户端 QPS 与突发上限，渲染为 `--kube-api-qps` 与 `--kube-api-burst`。 |
@@ -108,7 +108,7 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | `sshgw_proxy_config_routes` | Gauge | — | 当前生效快照中的已编译路由总数。 |
 | `sshgw_proxy_config_shards` | Gauge | — | 当前生效快照中的配置分片数。 |
 | `sshgw_proxy_config_reload_errors_total` | Counter | — | 路由分片重载错误或瞬时多分片同步漂移次数。 |
-| `sshgw_proxy_audit_write_errors_total` | Counter | — | 审计会话录屏文件创建或写入失败（触发 fail-closed 拒绝/中止会话）的累计次数。 |
+| `sshgw_proxy_audit_write_errors_total` | Counter | — | 审计会话录屏文件创建、写入失败或单会话录屏超过 `--audit-max-session-bytes`（触发 fail-closed 拒绝/中止会话）的累计次数。 |
 | `sshgw_proxy_handshake_duration_seconds` | Histogram | — | 下游 SSH 握手与公钥认证耗时分布（秒）。 |
 | `sshgw_proxy_upstream_pool_connections` | Gauge | — | 上游连接复用池（`spec.upstreamMultiplexing.enabled=true`）当前持有的共享上游 SSH 连接数。 |
 | `sshgw_proxy_upstream_session_opens_total` | Counter | `mode` | 复用模式下打开的上游会话通道数，按 `dialed`（新建上游连接）/`reused`（复用已有连接）区分。 |

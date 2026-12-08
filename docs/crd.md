@@ -135,7 +135,7 @@ spec:
 | `spec.rateLimit.maxTrackedIPs` | `8192` | 内存限流表最大追踪桶数上限（64–65536），超限时 O(K) 优先保留已限流桶并清理过期/低频项，防止随机 IP 洪水引发 OOM。 |
 | `spec.rateLimit.ignoreIPs` | 空 | 额外豁免限流的 IP/CIDR（≤64，单项 ≤64 字符）。 |
 | `spec.extraHostKeySecretName` | 空 | 网关命名空间内附加主机密钥 `type: Opaque` Secret 名（DNS 子域名，≤253，不得为 `sshgw-identity`、主主机密钥 Secret 或其他 `SSHGateway` 持有的 `sshgw-*-hostkey` Secret）。支持标准非 Ed25519 键名 `ssh_host_ecdsa_key` 或 `ssh_host_rsa_key`（同时兼容旧键名 `ssh_host_ed25519_key`）。因 OpenSSH/Go `AddHostKey` 每种算法仅保留一把主机密钥，**必须使用与主 ed25519 密钥不同的算法（ECDSA 或 RSA）**；传入 ed25519 会被拒绝。密钥变化时数据面自动热重载并同步更新 `sshgw.scclabs.dev/hostkey-hash`。 |
-| `spec.audit.enabled` | `false` | 是否启用会话录屏审计（写入容器 `/var/log/sshgw/recordings`，基于 `os.Root` 沙箱隔离，同时采集 `stdout` 与 `stderr`，打开或写入失败时 fail-closed 拒绝/中止会话）。 |
+| `spec.audit.enabled` | `false` | 是否启用会话录屏审计（写入容器 `/var/log/sshgw/recordings`，基于 `os.Root` 沙箱隔离，同时采集 `stdout` 与 `stderr`，打开或写入失败、或单会话录屏超过 `64Mi`（数据面 `--audit-max-session-bytes`）时 fail-closed 拒绝/中止会话）。 |
 | `spec.audit.format` | `asciicast` | 录屏格式：`asciicast`（v2 `.cast`，带时间戳与窗口缩放，可用 `asciinema play` 回放）或 `typescript`（纯终端输出文本记录，不含 timing 文件）。 |
 | `spec.audit.usernameAsSubdir` | `true` | 是否按客户端登录用户名创建子目录。 |
 | `spec.audit.persistentVolumeClaimName` | 空 | 持久化录屏的 PVC 名（DNS 子域名，≤253）；多副本需 `ReadWriteMany` PVC。**CEL 校验**：启用时与 `emptyDir` 必须二选一。 |
@@ -289,7 +289,7 @@ Secret 缺失、键名不是 `ssh_host_ed25519_key` 或密钥格式非法时，�
 | `configSizeBytes` | 路由表配置总字节数。 |
 | `conditions` | `Accepted`、`Programmed`、`Ready`（`Ready=True` 表示至少 1 个可用副本）。 |
 
-`SSHGateway` 常见异常 reason：`NotGatewayNamespace`（不在网关命名空间）、`Invalid`（名称超长或配置项非法，如 `selector`、`externalHost`、`loadBalancerIP`、`loginGraceTime`、`bannerText`、`proxyProtocol`、`failToBan`、`extraHostKeySecretName` 等）、`InvalidCIDR`、`ConfigTooLarge`（总路由表超出 32 × 768 KiB 分片上限；此时网关保持 `Accepted=True` 以及当前在服的 `Ready`/`Addresses`/指纹，仅将 `Programmed` 置为 `False`）。若已有主主机密钥或 `sshgw-identity` 私钥损坏，控制器绝不自动重建，而是置 `Programmed=False` 并发出 Warning 事件。
+`SSHGateway` 常见异常 reason：`NotGatewayNamespace`（不在网关命名空间）、`Invalid`（名称超长或配置项非法，如 `selector`、`externalHost`、`loadBalancerIP`、`loginGraceTime`、`bannerText`、`proxyProtocol`、`failToBan`、`extraHostKeySecretName` 等）、`InvalidCIDR`、`ConfigTooLarge`（分片编码意外超出 32 × 768 KiB 上限；此时网关保持 `Accepted=True` 以及当前在服的 `Ready`/`Addresses`/指纹，仅将 `Programmed` 置为 `False`。常规的分片桶溢出只会以 `ConfigTooLarge` 拒绝最新创建的路由）。已在服网关被拒（`Accepted=False`）时控制器会将其数据面 `Deployment` 缩容到 0（fail-closed），修复后自动恢复。若已有主主机密钥或 `sshgw-identity` 私钥损坏，控制器绝不自动重建，而是置 `Programmed=False` 并发出 Warning 事件。
 
 ### `SSHRoute.status`
 
@@ -298,7 +298,7 @@ Secret 缺失、键名不是 `ssh_host_ed25519_key` 或密钥格式非法时，�
 | `endpoint` | 首个可用父网关生成的 SSH URI（仅在 `Accepted=True` 且 `ResolvedRefs=True` 时生成；默认 22 端口省略 `:22`），如 `ssh://alice@ssh.example.com:2222`。 |
 | `parents[]` | 每个去重后的父网关一条状态，含 `parentRef`、`controllerName`、`endpoint` 及条件列表（`Accepted`、`ResolvedRefs`，配置 `expiresAt` 时另含 `Expired`）。多规则路由中 `ResolvedRefs` 独立评估所有启用规则。 |
 
-`SSHRoute` 常见 reason：`Accepted`、`NoMatchingParent`、`ParentNotAccepted`、`NotAllowedByListeners`、`Disabled`、`Expired`、`NotExpired`、`Invalid`、`InvalidAuthorizedKeys`、`InvalidCIDR`、`ConfigTooLarge`（单条规则超过 64 KiB `MaxRuleBytes`，或超出网关总容量 `MaxTotalConfigBytes`）、`UsernameConflict`、`ResolvedRefs`、`RefNotPermitted`、`BackendNotFound`、`HostKeyNotFound`、`AuthorizedKeysSourceNotFound`。
+`SSHRoute` 常见 reason：`Accepted`、`NoMatchingParent`、`ParentNotAccepted`、`NotAllowedByListeners`、`Disabled`、`Expired`、`NotExpired`、`Invalid`、`InvalidAuthorizedKeys`、`InvalidCIDR`、`ConfigTooLarge`（单条规则超过 64 KiB `MaxRuleBytes`，或超出网关总容量 `MaxTotalConfigBytes`，或用户名所在分片桶已满——按创建时间拒绝最新路由）、`UsernameConflict`、`ResolvedRefs`、`RefNotPermitted`、`BackendNotFound`、`HostKeyNotFound`、`AuthorizedKeysSourceNotFound`。
 
 常用查询：
 

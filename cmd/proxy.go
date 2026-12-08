@@ -96,6 +96,7 @@ func parseProxyArgs(args []string, errOut io.Writer) (proxy.ServerConfig, *slog.
 		auditDir               string
 		auditFormat            string
 		auditUsernameSubdir    bool
+		auditMaxSessionBytes   int64
 	)
 
 	fs.StringVar(&listenAddr, "listen-addr", ":2222", "SSH TCP listen address.")
@@ -147,6 +148,8 @@ func parseProxyArgs(args []string, errOut io.Writer) (proxy.ServerConfig, *slog.
 		"Session recording format (asciicast, typescript).")
 	fs.BoolVar(&auditUsernameSubdir, "audit-username-subdir", false,
 		"Store session recordings in per-username subdirectories.")
+	fs.Int64Var(&auditMaxSessionBytes, "audit-max-session-bytes", proxy.DefaultAuditMaxSessionBytes,
+		"Maximum size of one session recording; sessions exceeding it are terminated (0 disables the cap).")
 
 	if err := fs.Parse(args); err != nil {
 		return proxy.ServerConfig{}, nil, err
@@ -170,6 +173,10 @@ func parseProxyArgs(args []string, errOut io.Writer) (proxy.ServerConfig, *slog.
 		maxSessionsPerConn, upstreamMuxMaxSessions, upstreamMuxIdle,
 	); err != nil {
 		return proxy.ServerConfig{}, logger, err
+	}
+
+	if auditMaxSessionBytes < 0 {
+		return proxy.ServerConfig{}, logger, errors.New("invalid --audit-max-session-bytes: must be >= 0")
 	}
 
 	parsedAuditFormat, err := parseAuditFormat(auditFormat)
@@ -229,6 +236,7 @@ func parseProxyArgs(args []string, errOut io.Writer) (proxy.ServerConfig, *slog.
 			Dir:              trimmedAuditDir,
 			Format:           parsedAuditFormat,
 			UsernameAsSubdir: auditUsernameSubdir,
+			MaxSessionBytes:  auditMaxSessionBytes,
 		},
 		Logger: logger,
 	}, logger, nil

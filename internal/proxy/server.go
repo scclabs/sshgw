@@ -668,6 +668,12 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 	s.failToBan.RecordSuccess(clientIP)
 	s.metrics.authSuccess.Inc()
 
+	// A handshake that completes after Shutdown began must not open a new
+	// upstream session that would only stretch the drain window.
+	if s.draining.Load() {
+		return
+	}
+
 	if s.upstreams != nil {
 		// Multiplexed mode: upstream session channels are opened lazily on
 		// shared pooled connections; downstream teardown never closes them.
@@ -786,6 +792,13 @@ func (s *Server) authenticateDownstream(
 
 	downConn, downChans, downReqs, err := ssh.NewServerConn(conn, &srvCfg)
 	if err != nil {
+		// x/crypto/ssh caches the callback result of the signature-less key
+		// query, so a client that got PK_OK and then sent a bad signature (or
+		// disconnected) leaves lastReason at success: never report a failed
+		// handshake as a successful authentication.
+		if lastReason == authResultSuccess {
+			lastReason = authResultHandshakeError
+		}
 		return nil, nil, nil, nil, lastReason, err
 	}
 

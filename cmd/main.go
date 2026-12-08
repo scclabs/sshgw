@@ -197,10 +197,12 @@ func buildMetricsServerOptions(cfg managerConfig) metricsserver.Options {
 
 func runManager(cfg managerConfig) error {
 	restCfg := ctrl.GetConfigOrDie()
-	if restCfg.QPS == 0 && cfg.kubeAPIQPS > 0 {
+	// controller-runtime leaves QPS/Burst at -1 (client-go defaults) when unset,
+	// so apply the flags whenever the kubeconfig did not set a positive value.
+	if restCfg.QPS <= 0 && cfg.kubeAPIQPS > 0 {
 		restCfg.QPS = float32(cfg.kubeAPIQPS)
 	}
-	if restCfg.Burst == 0 && cfg.kubeAPIBurst > 0 {
+	if restCfg.Burst <= 0 && cfg.kubeAPIBurst > 0 {
 		restCfg.Burst = cfg.kubeAPIBurst
 	}
 
