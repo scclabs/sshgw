@@ -15,6 +15,9 @@ type BuilderOptions struct {
 	// MaxUsernamesPerNamespace caps distinct claimed usernames per route
 	// namespace in deterministic route order. Zero or negative means unlimited.
 	MaxUsernamesPerNamespace int
+	// RequireHardwareKey enforces FIDO2/U2F hardware-backed public keys across
+	// every route planned for the gateway.
+	RequireHardwareKey bool
 }
 
 // builderChangeLogLimit bounds the per-revision shard change log retained by a
@@ -487,7 +490,7 @@ func (b *Builder) processQueue() {
 		if bc == nil {
 			bc = newBuildCache()
 		}
-		out := evaluateRoute(e, seen, nsUsed, b.opts.MaxUsernamesPerNamespace, scratch, bc)
+		out := evaluateRoute(e, seen, nsUsed, b.opts.MaxUsernamesPerNamespace, b.opts.RequireHardwareKey, scratch, bc)
 		e.lastSeen = seen
 		e.lastNSUsed = nsUsed
 		e.stale = false
@@ -503,6 +506,7 @@ func evaluateRoute(
 	e *builderEntry,
 	seen []bool,
 	nsUsed, maxPerNS int,
+	requireHardwareKey bool,
 	claimed map[string]bool,
 	bc *buildCache,
 ) builderOutcome {
@@ -514,7 +518,7 @@ func evaluateRoute(
 	}
 	route := e.route
 	var out builderOutcome
-	single, multi, count, p, bad, canReserve := prepareRoute(route, claimed, bc)
+	single, multi, count, p, bad, canReserve := prepareRoute(route, claimed, bc, requireHardwareKey)
 	switch {
 	case bad:
 		out.bad = true
@@ -557,15 +561,16 @@ func evaluateRoute(
 			usernames := make([]string, len(pr.rule.Usernames))
 			copy(usernames, pr.rule.Usernames)
 			entry := RouteEntry{
-				RouteKey:       e.problemKey,
-				Usernames:      usernames,
-				Backend:        pr.rule.Backend,
-				BackendUser:    pr.rule.BackendUser,
-				WireKeysB64:    pr.wireKeysB64,
-				HostKeyLine:    pr.hostKeyLine,
-				AllowedCIDRs:   pr.allowedCIDRs,
-				DeniedCIDRs:    pr.deniedCIDRs,
-				AccessPolicies: pr.accessPolicies,
+				RouteKey:           e.problemKey,
+				Usernames:          usernames,
+				Backend:            pr.rule.Backend,
+				BackendUser:        pr.rule.BackendUser,
+				WireKeysB64:        pr.wireKeysB64,
+				HostKeyLine:        pr.hostKeyLine,
+				AllowedCIDRs:       pr.allowedCIDRs,
+				DeniedCIDRs:        pr.deniedCIDRs,
+				AccessPolicies:     pr.accessPolicies,
+				RequireHardwareKey: pr.rule.RequireHardwareKey,
 			}
 			bucket := ShardIndexForKey(ShardKey(entry), MaxConfigShards)
 			out.shardBits |= 1 << bucket
@@ -786,7 +791,7 @@ func routeEntriesEqual(a, b []RouteEntry) bool {
 
 func routeEntryEqual(a, b *RouteEntry) bool {
 	if a.RouteKey != b.RouteKey || a.Backend != b.Backend || a.BackendUser != b.BackendUser ||
-		a.HostKeyLine != b.HostKeyLine ||
+		a.HostKeyLine != b.HostKeyLine || a.RequireHardwareKey != b.RequireHardwareKey ||
 		!slices.Equal(a.Usernames, b.Usernames) || !slices.Equal(a.WireKeysB64, b.WireKeysB64) ||
 		!slices.Equal(a.AllowedCIDRs, b.AllowedCIDRs) || !slices.Equal(a.DeniedCIDRs, b.DeniedCIDRs) ||
 		len(a.AccessPolicies) != len(b.AccessPolicies) {

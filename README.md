@@ -64,6 +64,7 @@ kubectl -n sshgw-system get configmap -l sshgw.scclabs.dev/ssh-gateway=main
 | [`docs/operations.md`](docs/operations.md) | 接入验证、指纹与事件排查、三阶段身份密钥/双主机密钥无损轮换、审计、规模调优与卸载清理 |
 | [`docs/development.md`](docs/development.md) | 目录结构、开发与基准测试命令、CI 校验、Kind 隔离 e2e 注意与发布流程 |
 | [`docs/implementation-plan.md`](docs/implementation-plan.md) | 下一代极简高性能架构实施方案（外部解耦、设计简化、历史清理、契约对齐、10000× 性能/资源/规模演进、零权限泄露与零 Bug 保障） |
+| [`docs/leaked-key-defense-plan.md`](docs/leaked-key-defense-plan.md) | 用户密钥泄露直连入侵纵深防御与旁路异地/异常登录检测落地执行方案（Day 1 基线加固与 30 秒断流 SOP、增量代码改造清单、GeoIP/ASN 检测规则与最小权限自动熔断） |
 
 ## 许可证
 

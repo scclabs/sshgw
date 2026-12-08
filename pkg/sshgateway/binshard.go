@@ -42,9 +42,10 @@ const (
 	maxBinaryShardBytes = 64 << 20
 	binInvalidIdx       = ^uint32(0)
 
-	binFlagHasRateLimit           uint16 = 1 << 0
-	binRouteFlagResolvedClusterIP uint32 = 1 << 0
-	binPolicyFlagDenyAll          uint32 = 1 << 0
+	binFlagHasRateLimit            uint16 = 1 << 0
+	binRouteFlagResolvedClusterIP  uint32 = 1 << 0
+	binRouteFlagRequireHardwareKey uint32 = 1 << 1
+	binPolicyFlagDenyAll           uint32 = 1 << 0
 )
 
 const (
@@ -548,6 +549,17 @@ func (b *BinaryShard) ResolvedClusterIP(ref BinaryRouteRef) bool {
 	}
 	flags := binary.LittleEndian.Uint32(b.buf[ro : ro+4])
 	return (flags & binRouteFlagResolvedClusterIP) != 0
+}
+
+// RequireHardwareKey reports whether the route requires FIDO2/U2F hardware-backed
+// public keys (sk-ssh-ed25519@openssh.com or sk-ecdsa-sha2-nistp256@openssh.com).
+func (b *BinaryShard) RequireHardwareKey(ref BinaryRouteRef) bool {
+	ro, ok := b.routeOffset(ref)
+	if !ok {
+		return false
+	}
+	flags := binary.LittleEndian.Uint32(b.buf[ro : ro+4])
+	return (flags & binRouteFlagRequireHardwareKey) != 0
 }
 
 // ExpiresAtUnix returns the route expiration timestamp in UNIX seconds (0 means none).
@@ -1561,6 +1573,9 @@ func (e *binEncoder) addRoute(entry RouteEntry) error {
 	var rFlags uint32
 	if entry.ResolvedClusterIP || isIPBackendAddr(entry.Backend) {
 		rFlags |= binRouteFlagResolvedClusterIP
+	}
+	if entry.RequireHardwareKey {
+		rFlags |= binRouteFlagRequireHardwareKey
 	}
 	beOff, beLen := e.internString(entry.Backend)
 	buOff, buLen := e.internString(entry.BackendUser)

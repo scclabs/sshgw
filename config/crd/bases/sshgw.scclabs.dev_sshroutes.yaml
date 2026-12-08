@@ -271,6 +271,12 @@ spec:
                       maxItems: 16
                       minItems: 1
                       type: array
+                    requireHardwareKey:
+                      description: |-
+                        requireHardwareKey restricts public-key authentication for this rule to
+                        FIDO2/U2F hardware-backed key types (sk-ssh-ed25519@openssh.com and
+                        sk-ecdsa-sha2-nistp256@openssh.com) with mandatory user-presence touch.
+                      type: boolean
                   required:
                   - backendRefs
                   - matches

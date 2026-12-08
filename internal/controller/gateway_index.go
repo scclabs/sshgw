@@ -1137,8 +1137,8 @@ func isNamespaceWatched(gatewayNamespace, watchNamespace, ns string) bool {
 	return watchNamespace == "" || ns == watchNamespace || ns == gatewayNamespace
 }
 
-func gatewayPlanSignature(gatewayNamespace string, listener v1.SSHListener, maxUsernamesPerNS int) string {
-	return listenerSignature(gatewayNamespace, listener) + "|" + strconv.Itoa(maxUsernamesPerNS)
+func gatewayPlanSignature(gatewayNamespace string, listener v1.SSHListener, maxUsernamesPerNS int, requireHardwareKey bool) string {
+	return listenerSignature(gatewayNamespace, listener) + "|" + strconv.Itoa(maxUsernamesPerNS) + "|" + strconv.FormatBool(requireHardwareKey)
 }
 
 func listenerSignature(gatewayNamespace string, listener v1.SSHListener) string {

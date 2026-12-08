@@ -400,7 +400,7 @@ func planSSHGatewayWithCache(
 		// concurrent watch event that bumps an epoch after this point is
 		// guaranteed to be observed on the follow-up reconcile.
 		snapEpochs = stateCache.snapshotEpochs()
-		sig := gatewayPlanSignature(gatewayNamespace, listener, maxUsers)
+		sig := gatewayPlanSignature(gatewayNamespace, listener, maxUsers, gw.Spec.RequireHardwareKey)
 		if gwState.listenerSig != sig {
 			gwState.listenerSig = sig
 			clear(gwState.routes)
@@ -412,6 +412,7 @@ func planSSHGatewayWithCache(
 			gwState.builder = sshgateway.NewBuilder(sshgateway.BuilderOptions{
 				OmitClaimedUsernames:     true,
 				MaxUsernamesPerNamespace: maxUsers,
+				RequireHardwareKey:       gw.Spec.RequireHardwareKey,
 			})
 			gwState.backendNSCounts = nil
 		}
@@ -520,6 +521,7 @@ func planSSHGatewayWithCache(
 	if gwState == nil {
 		plan := sshgateway.BuildWithOptions(attached, sshgateway.BuildOptions{
 			MaxUsernamesPerNamespace: maxUsers,
+			RequireHardwareKey:       gw.Spec.RequireHardwareKey,
 		})
 		enrichPlanRouteEntries(&plan, userExpiresAt)
 		return gatewayPlanResult{
@@ -897,7 +899,7 @@ func resolveRouteForGatewayDetailed(
 			sshgateway.Problem{}, nextExpiry, nil
 	}
 
-	acceptProb, refProb := evaluateRouteProblems(route, rules)
+	acceptProb, refProb := evaluateRouteProblemsWithGateway(route, rules, gw != nil && gw.Spec.RequireHardwareKey)
 
 	if acceptProb.Reason == "" {
 		conflictProb, contenderExpiry, err := checkUsernameConflictO1(
@@ -921,6 +923,14 @@ func evaluateRouteProblems(
 	route *v1.SSHRoute,
 	rules []sshgateway.Rule,
 ) (sshgateway.Problem, sshgateway.Problem) {
+	return evaluateRouteProblemsWithGateway(route, rules, false)
+}
+
+func evaluateRouteProblemsWithGateway(
+	route *v1.SSHRoute,
+	rules []sshgateway.Rule,
+	gwRequireHardwareKey bool,
+) (sshgateway.Problem, sshgateway.Problem) {
 	var refProb sshgateway.Problem
 	for i := range rules {
 		if rules[i].Disabled {
@@ -933,7 +943,7 @@ func evaluateRouteProblems(
 	}
 
 	// Happy path: all active rule refs resolved — delegate directly to
-	// sshgateway.ValidateRoute once to avoid duplicate key/CIDR parsing.
+	// sshgateway.ValidateRouteWithOptions once to avoid duplicate key/CIDR parsing.
 	if refProb.Reason == "" {
 		gwRoute := sshgateway.Route{
 			Namespace: route.Namespace,
@@ -941,7 +951,9 @@ func evaluateRouteProblems(
 			Created:   route.CreationTimestamp.Time,
 			Rules:     rules,
 		}
-		if p, bad := sshgateway.ValidateRoute(gwRoute); bad {
+		if p, bad := sshgateway.ValidateRouteWithOptions(gwRoute, sshgateway.BuildOptions{
+			RequireHardwareKey: gwRequireHardwareKey,
+		}); bad {
 			if isUnresolvedReason(p.Reason) {
 				return sshgateway.Problem{}, p
 			}
@@ -956,12 +968,15 @@ func evaluateRouteProblems(
 	var acceptProb sshgateway.Problem
 	seenUsers := make(map[string]bool, len(rules))
 	for i := range rules {
-		rule := &rules[i]
+		rule := rules[i]
 		if rule.Disabled {
 			continue
 		}
-		if evaluateRuleRefProblem(rule).Reason == "" {
-			if err := sshgateway.ValidateRouteRule(*rule); err != nil {
+		if gwRequireHardwareKey {
+			rule.RequireHardwareKey = true
+		}
+		if evaluateRuleRefProblem(&rule).Reason == "" {
+			if err := sshgateway.ValidateRouteRule(rule); err != nil {
 				var ve sshgateway.RouteValidationError
 				if errors.As(err, &ve) && !isUnresolvedReason(ve.Reason) {
 					acceptProb = ve.Problem()
@@ -988,17 +1003,18 @@ func evaluateRouteProblems(
 		}
 		skippedAuthFrom := rule.RefNotPermitted && len(route.Spec.Rules[i].AuthorizedKeysFrom) > 0
 		err := sshgateway.ValidateRouteInputs(sshgateway.RouteInputs{
-			Usernames:         rule.Usernames,
-			Hostname:          host,
-			Port:              port,
-			BackendUser:       rule.BackendUser,
-			AuthorizedKeys:    rule.AuthorizedKeys,
-			AuthorizedKeySets: rule.AuthorizedKeySets,
-			AllowedCIDRs:      rule.AllowedCIDRs,
-			DeniedCIDRs:       rule.DeniedCIDRs,
-			AccessPolicies:    rule.AccessPolicies,
-			HostKey:           rule.HostKey,
-			AllowEmptyKeys:    skippedAuthFrom || rule.AuthKeysSourceError != "",
+			Usernames:          rule.Usernames,
+			Hostname:           host,
+			Port:               port,
+			BackendUser:        rule.BackendUser,
+			AuthorizedKeys:     rule.AuthorizedKeys,
+			AuthorizedKeySets:  rule.AuthorizedKeySets,
+			AllowedCIDRs:       rule.AllowedCIDRs,
+			DeniedCIDRs:        rule.DeniedCIDRs,
+			AccessPolicies:     rule.AccessPolicies,
+			HostKey:            rule.HostKey,
+			AllowEmptyKeys:     skippedAuthFrom || rule.AuthKeysSourceError != "",
+			RequireHardwareKey: rule.RequireHardwareKey,
 		})
 		if err != nil {
 			if ve, ok := errors.AsType[sshgateway.RouteValidationError](err); ok {
@@ -1127,7 +1143,10 @@ func checkUsernameConflictO1(
 	prob := sshgateway.CheckRouteConflictAndQuota(
 		selfRoute,
 		compRoutes,
-		sshgateway.BuildOptions{MaxUsernamesPerNamespace: maxUsers},
+		sshgateway.BuildOptions{
+			MaxUsernamesPerNamespace: maxUsers,
+			RequireHardwareKey:       gw != nil && gw.Spec.RequireHardwareKey,
+		},
 	)
 	return prob, earliestExpiry, nil
 }
@@ -1353,9 +1372,10 @@ func resolveRulesDetailed(
 		r := &route.Spec.Rules[idx]
 		noProbe := route.Spec.Disabled || r.Disabled
 		rule := sshgateway.Rule{
-			Disabled:     r.Disabled,
-			AllowedCIDRs: r.AllowedCIDRs,
-			DeniedCIDRs:  r.DeniedCIDRs,
+			Disabled:           r.Disabled,
+			AllowedCIDRs:       r.AllowedCIDRs,
+			DeniedCIDRs:        r.DeniedCIDRs,
+			RequireHardwareKey: r.RequireHardwareKey,
 		}
 		if len(r.Matches) > 0 {
 			rule.Usernames = make([]string, 0, len(r.Matches))

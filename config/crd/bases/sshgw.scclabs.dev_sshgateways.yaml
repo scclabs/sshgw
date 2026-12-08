@@ -1385,6 +1385,24 @@ spec:
                 description: loginGraceTime bounds the SSH authentication handshake
                   timeout (1s..10m).
                 type: string
+              maxConcurrentSessionsPerUser:
+                description: |-
+                  maxConcurrentSessionsPerUser caps the number of concurrent authenticated
+                  SSH connections per username on each gateway pod (1..4096). When omitted,
+                  no per-user concurrency cap is enforced.
+                format: int32
+                maximum: 4096
+                minimum: 1
+                type: integer
+              maxSessionDuration:
+                description: |-
+                  maxSessionDuration enforces a hard upper bound on how long any
+                  authenticated SSH connection may remain open regardless of activity
+                  (1m..168h). When omitted, connections have no fixed maximum lifetime.
+                type: string
+                x-kubernetes-validations:
+                - message: maxSessionDuration must be between 1m and 168h
+                  rule: duration(self) >= duration('1m') && duration(self) <= duration('168h')
               maxUsernamesPerNamespace:
                 description: |-
                   maxUsernamesPerNamespace caps the total number of distinct SSH usernames
@@ -2009,6 +2027,13 @@ spec:
                 maximum: 4096
                 minimum: 1
                 type: integer
+              requireHardwareKey:
+                description: |-
+                  requireHardwareKey restricts public-key authentication across all routes
+                  attached to this gateway to FIDO2/U2F hardware-backed key types
+                  (sk-ssh-ed25519@openssh.com and sk-ecdsa-sha2-nistp256@openssh.com) with
+                  mandatory user-presence touch.
+                type: boolean
               resources:
                 description: |-
                   resources sets compute resource requests and limits for the sshgw-proxy container.

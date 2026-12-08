@@ -112,7 +112,9 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | `sshgw_proxy_config_reload_errors_total` | Counter | — | 路由分片重载错误或瞬时多分片同步漂移次数。 |
 | `sshgw_proxy_audit_write_errors_total` | Counter | — | 审计会话录屏文件创建、写入失败或单会话录屏超过 `spec.audit.maxSessionSize`（默认 `64Mi`，`--audit-max-session-bytes`）触发 fail-closed 拒绝/中止会话的累计次数。 |
 | `sshgw_proxy_idle_timeouts_total` | Counter | — | 因超过 `spec.idleTimeout`（`--idle-timeout`）被主动关闭的空闲已认证 SSH 连接总数。 |
-| `sshgw_proxy_revoked_sessions_total` | Counter | — | 因授权变更、路由摘除、CIDR 策略收敛或身份密钥轮换被主动吊销关闭的活跃 SSH 连接总数。 |
+| `sshgw_proxy_max_session_duration_timeouts_total` | Counter | — | 因达到 `spec.maxSessionDuration`（`--max-session-duration`）硬性最长存活时长被强制关闭的已认证 SSH 连接总数。 |
+| `sshgw_proxy_revoked_sessions_total` | Counter | — | 因授权变更、路由摘除、CIDR 策略收敛、会话到期或身份密钥轮换被主动吊销关闭的活跃 SSH 连接总数。 |
+| `sshgw_proxy_user_session_limit_rejects_total` | Counter | — | 因超出 `spec.maxConcurrentSessionsPerUser`（`--max-concurrent-sessions-per-user`）单用户并发连接上限被拒绝的已认证 SSH 连接总数。 |
 | `sshgw_proxy_handshake_duration_seconds` | Histogram | — | 下游 SSH 握手与公钥认证耗时分布（秒）。 |
 | `sshgw_proxy_upstream_pool_connections` | Gauge | — | 上游连接复用池（`spec.upstreamMultiplexing.enabled=true`）当前持有的共享上游 SSH 连接数。 |
 | `sshgw_proxy_upstream_session_opens_total` | Counter | `mode` | 复用模式下打开的上游会话通道数，按 `dialed`（新建上游连接）/`reused`（复用已有连接）区分。 |

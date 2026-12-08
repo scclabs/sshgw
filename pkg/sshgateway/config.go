@@ -134,6 +134,10 @@ type Rule struct {
 	// AuthKeysParseError is non-empty when an authorizedKeysFrom source fails
 	// key parsing or validation.
 	AuthKeysParseError string
+	// RequireHardwareKey restricts public-key authentication for this rule to
+	// FIDO2/U2F hardware-backed key types (sk-ssh-ed25519@openssh.com and
+	// sk-ecdsa-sha2-nistp256@openssh.com).
+	RequireHardwareKey bool
 }
 
 // Problem explains why a route cannot be served.
@@ -154,6 +158,9 @@ type BuildOptions struct {
 	// MaxUsernamesPerNamespace caps distinct claimed usernames per route
 	// namespace in deterministic route order. Zero or negative means unlimited.
 	MaxUsernamesPerNamespace int
+	// RequireHardwareKey enforces FIDO2/U2F hardware-backed public keys across
+	// every route planned for the gateway.
+	RequireHardwareKey bool
 }
 
 // Plan is the desired routing state of one gateway: its accepted RouteEntries,
@@ -311,6 +318,8 @@ type RouteInputs struct {
 	// AllowEmptyKeys permits an empty key list while an authorizedKeysFrom
 	// source reference is transiently missing or blocked.
 	AllowEmptyKeys bool
+	// RequireHardwareKey enforces FIDO2/U2F hardware-backed public keys only.
+	RequireHardwareKey bool
 }
 
 // ValidateRouteInputs validates a route rule's local inputs (hostname, port,
@@ -340,7 +349,9 @@ func ValidateRouteInputs(in RouteInputs) error {
 	if !in.AllowEmptyKeys || len(in.AuthorizedKeys) > 0 || len(in.AuthorizedKeySets) > 0 {
 		var keyProb Problem
 		var keyBad bool
-		_, _, wireBytes, keyProb, keyBad = prepareRuleAuthorizedKeys(in.AuthorizedKeys, in.AuthorizedKeySets)
+		_, _, wireBytes, keyProb, keyBad = prepareRuleAuthorizedKeys(
+			in.AuthorizedKeys, in.AuthorizedKeySets, in.RequireHardwareKey,
+		)
 		if keyBad {
 			return RouteValidationError(keyProb)
 		}
@@ -431,11 +442,12 @@ func prepareRoute(
 	route Route,
 	claimed map[string]bool,
 	bc *buildCache,
+	requireHardwareKey bool,
 ) (single preparedRule, multi []preparedRule, count int, prob Problem, bad, canReserve bool) {
 	if route.Disabled {
 		return preparedRule{}, nil, 0,
 			Problem{Reason: ReasonDisabled, Message: "the route is disabled"},
-			true, disabledRouteCanReserve(route, claimed, bc)
+			true, disabledRouteCanReserve(route, claimed, bc, requireHardwareKey)
 	}
 	if route.Expired {
 		msg := "the route has expired"
@@ -452,10 +464,13 @@ func prepareRoute(
 	// Fast path: single active rule avoids allocating a []preparedRule slice.
 	if len(route.Rules) == 1 {
 		r := route.Rules[0]
+		if requireHardwareKey {
+			r.RequireHardwareKey = true
+		}
 		if r.Disabled {
 			return preparedRule{}, nil, 0,
 				Problem{Reason: ReasonDisabled, Message: "all rules in the route are disabled"},
-				true, disabledRouteCanReserve(route, claimed, bc)
+				true, disabledRouteCanReserve(route, claimed, bc, requireHardwareKey)
 		}
 		var seen map[string]bool
 		if len(r.Usernames) > 1 {
@@ -480,7 +495,11 @@ func prepareRoute(
 			continue
 		}
 		activeCount++
-		pr, p, ruleBad, ruleReserve := prepareRule(route.Rules[i], claimed, seen, bc)
+		r := route.Rules[i]
+		if requireHardwareKey {
+			r.RequireHardwareKey = true
+		}
+		pr, p, ruleBad, ruleReserve := prepareRule(r, claimed, seen, bc)
 		if ruleBad {
 			if !hasBad {
 				firstProb = p
@@ -498,7 +517,7 @@ func prepareRoute(
 	if activeCount == 0 {
 		return preparedRule{}, nil, 0,
 			Problem{Reason: ReasonDisabled, Message: "all rules in the route are disabled"},
-			true, disabledRouteCanReserve(route, claimed, bc)
+			true, disabledRouteCanReserve(route, claimed, bc, requireHardwareKey)
 	}
 	if hasBad {
 		return preparedRule{}, nil, 0, firstProb, true, reservable
@@ -640,7 +659,7 @@ func prepareRule(
 ) (preparedRule, Problem, bool, bool) {
 	refProb, refBad, refReservable := checkRuleRefs(rule)
 	wireB64, keysetSig, wireBytes, keyProb, keyBad := prepareRuleAuthorizedKeys(
-		rule.AuthorizedKeys, rule.AuthorizedKeySets,
+		rule.AuthorizedKeys, rule.AuthorizedKeySets, rule.RequireHardwareKey,
 	)
 	if refBad {
 		// Even when a reference is transiently missing, never reserve usernames if
@@ -718,19 +737,25 @@ func disabledRuleCanReserve(rule Rule, claimed, seen map[string]bool, bc *buildC
 	if rule.Backend != "" && !isValidBackendAddr(rule.Backend) {
 		return false
 	}
-	if _, _, _, _, keyBad := prepareRuleAuthorizedKeys(rule.AuthorizedKeys, rule.AuthorizedKeySets); keyBad {
+	if _, _, _, _, keyBad := prepareRuleAuthorizedKeys(
+		rule.AuthorizedKeys, rule.AuthorizedKeySets, rule.RequireHardwareKey,
+	); keyBad {
 		return false
 	}
 	return ruleLocalFieldsValid(rule, claimed, seen, bc)
 }
 
-func disabledRouteCanReserve(route Route, claimed map[string]bool, bc *buildCache) bool {
+func disabledRouteCanReserve(route Route, claimed map[string]bool, bc *buildCache, requireHardwareKey bool) bool {
 	if len(route.Rules) == 0 {
 		return false
 	}
 	seen := make(map[string]bool, len(route.Rules))
 	for i := range route.Rules {
-		if !disabledRuleCanReserve(route.Rules[i], claimed, seen, bc) {
+		r := route.Rules[i]
+		if requireHardwareKey {
+			r.RequireHardwareKey = true
+		}
+		if !disabledRuleCanReserve(r, claimed, seen, bc) {
 			return false
 		}
 	}
@@ -791,9 +816,18 @@ func prepareAccessPolicies(in []AccessPolicy, bc *buildCache) ([]AccessPolicy, [
 	return out, keys, nil
 }
 
+func hardwareKeyRequiredProblem() Problem {
+	return Problem{
+		Reason: ReasonInvalidAuthorizedKeys,
+		Message: "hardware-backed FIDO2 public key (" +
+			"sk-ssh-ed25519@openssh.com or sk-ecdsa-sha2-nistp256@openssh.com) is required",
+	}
+}
+
 func prepareRuleAuthorizedKeys(
 	rawKeys []string,
 	keySets []AuthorizedKeySet,
+	requireHardwareKey bool,
 ) ([]string, string, int, Problem, bool) {
 	if len(rawKeys) == 0 && len(keySets) == 0 {
 		return nil, "", 0, Problem{
@@ -810,6 +844,9 @@ func prepareRuleAuthorizedKeys(
 				Message: fmt.Sprintf("authorized key: %v", err),
 			}, true
 		}
+		if requireHardwareKey && !ck.isHardwareKey {
+			return nil, "", 0, hardwareKeyRequiredProblem(), true
+		}
 		return ck.singleWireKeys, ck.wireKeyB64, len(ck.wireKeyB64), Problem{}, false
 	}
 	// Fast path: single pre-validated AuthorizedKeySet.
@@ -824,14 +861,18 @@ func prepareRuleAuthorizedKeys(
 		if len(ks.wireKeysB64) > MaxAuthorizedKeysPerRule {
 			return nil, "", 0, tooManyKeysProblem(), true
 		}
+		if requireHardwareKey && !ks.allHardwareKeys {
+			return nil, "", 0, hardwareKeyRequiredProblem(), true
+		}
 		return ks.wireKeysB64, ks.keysetSig, ks.wireBytes, Problem{}, false
 	}
-	return mergeRuleKeys(rawKeys, keySets)
+	return mergeRuleKeys(rawKeys, keySets, requireHardwareKey)
 }
 
 func mergeRuleKeys(
 	rawKeys []string,
 	keySets []AuthorizedKeySet,
+	requireHardwareKey bool,
 ) ([]string, string, int, Problem, bool) {
 	totalIn := len(rawKeys)
 	for i := range keySets {
@@ -866,11 +907,17 @@ func mergeRuleKeys(
 				Message: fmt.Sprintf("authorized key: %v", err),
 			}, true
 		}
+		if requireHardwareKey && !ck.isHardwareKey {
+			return nil, "", 0, hardwareKeyRequiredProblem(), true
+		}
 		if p, bad := addWire(ck.wireKeyB64); bad {
 			return nil, "", 0, p, true
 		}
 	}
 	for i := range keySets {
+		if requireHardwareKey && !keySets[i].allHardwareKeys {
+			return nil, "", 0, hardwareKeyRequiredProblem(), true
+		}
 		for _, b64 := range keySets[i].wireKeysB64 {
 			if p, bad := addWire(b64); bad {
 				return nil, "", 0, p, true
@@ -900,7 +947,14 @@ func tooManyKeysProblem() Problem {
 // reference grants, backends, host keys, authorized keys, CIDRs, usernames,
 // intra-route username uniqueness, and per-rule size budget).
 func ValidateRoute(route Route) (Problem, bool) {
-	_, _, _, p, bad, _ := prepareRoute(route, nil, nil)
+	_, _, _, p, bad, _ := prepareRoute(route, nil, nil, false)
+	return p, bad
+}
+
+// ValidateRouteWithOptions checks a single route's local validity with gateway
+// policy options such as RequireHardwareKey.
+func ValidateRouteWithOptions(route Route, opts BuildOptions) (Problem, bool) {
+	_, _, _, p, bad, _ := prepareRoute(route, nil, nil, opts.RequireHardwareKey)
 	return p, bad
 }
 
@@ -1083,22 +1137,23 @@ func buildPlan(routes []Route, opts BuildOptions) (Plan, map[string]int) {
 		allUsernames = append(allUsernames, pr.rule.Usernames...)
 		uEnd := len(allUsernames)
 		plan.Routes = append(plan.Routes, RouteEntry{
-			RouteKey:       routeKey,
-			Usernames:      allUsernames[uStart:uEnd:uEnd],
-			Backend:        pr.rule.Backend,
-			BackendUser:    pr.rule.BackendUser,
-			WireKeysB64:    pr.wireKeysB64,
-			HostKeyLine:    pr.hostKeyLine,
-			AllowedCIDRs:   pr.allowedCIDRs,
-			DeniedCIDRs:    pr.deniedCIDRs,
-			AccessPolicies: pr.accessPolicies,
+			RouteKey:           routeKey,
+			Usernames:          allUsernames[uStart:uEnd:uEnd],
+			Backend:            pr.rule.Backend,
+			BackendUser:        pr.rule.BackendUser,
+			WireKeysB64:        pr.wireKeysB64,
+			HostKeyLine:        pr.hostKeyLine,
+			AllowedCIDRs:       pr.allowedCIDRs,
+			DeniedCIDRs:        pr.deniedCIDRs,
+			AccessPolicies:     pr.accessPolicies,
+			RequireHardwareKey: pr.rule.RequireHardwareKey,
 		})
 		return len(pr.rule.Usernames)
 	}
 
 	for i := range ordered {
 		route := ordered[i]
-		single, multi, count, p, bad, canReserve := prepareRoute(route, claimed, bc)
+		single, multi, count, p, bad, canReserve := prepareRoute(route, claimed, bc, opts.RequireHardwareKey)
 		if bad {
 			plan.Problems[key(route)] = p
 			if !route.Expired && canReserve {
