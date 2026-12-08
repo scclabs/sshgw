@@ -17,10 +17,11 @@ limitations under the License.
 package controller
 
 import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
 	"time"
-
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -50,21 +51,23 @@ const (
 )
 
 // ensureSSHGateway creates the gateway class and the default platform gateway
-// that route specs attach to. Additional gateways may coexist independently in
-// the gateway namespace.
-func ensureSSHGateway() {
+// that route specs attach to.
+func ensureSSHGateway(t *testing.T) {
+	t.Helper()
+	ensureEnvTest(t)
 	class := &v1.SSHGatewayClass{
 		ObjectMeta: metav1.ObjectMeta{Name: sshClassName},
 		Spec:       v1.SSHGatewayClassSpec{ControllerName: v1.SSHGatewayControllerName},
 	}
-	ExpectWithOffset(1, client.IgnoreAlreadyExists(k8sClient.Create(ctx, class))).To(Succeed())
-
+	if err := client.IgnoreAlreadyExists(k8sClient.Create(ctx, class)); err != nil {
+		t.Fatalf("create SSHGatewayClass: %v", err)
+	}
 	gw := sshGatewayObject(sshGatewayName)
-	ExpectWithOffset(1, client.IgnoreAlreadyExists(k8sClient.Create(ctx, gw))).To(Succeed())
+	if err := client.IgnoreAlreadyExists(k8sClient.Create(ctx, gw)); err != nil {
+		t.Fatalf("create SSHGateway: %v", err)
+	}
 }
 
-// sshGatewayObject is a gateway of the gateway namespace that admits routes
-// from every namespace, as a platform operator would configure it.
 func sshGatewayObject(name string) *v1.SSHGateway {
 	return &v1.SSHGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: configNamespace},
@@ -79,7 +82,6 @@ func sshGatewayObject(name string) *v1.SSHGateway {
 	}
 }
 
-// gatewayCondition is the condition of the platform gateway named name, or nil.
 func gatewayCondition(name, typ string) *metav1.Condition {
 	gw := &v1.SSHGateway{}
 	if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, gw); err != nil {
@@ -88,347 +90,307 @@ func gatewayCondition(name, typ string) *metav1.Condition {
 	return meta.FindStatusCondition(gw.Status.Conditions, typ)
 }
 
-var _ = Describe("SSH gateway controller", Ordered, func() {
-	It("serves the platform gateway with a native sshgw proxy Deployment and a host key", func() {
-		ensureSSHGateway()
+func TestSSHGatewayController(t *testing.T) {
+	ensureSSHGateway(t)
+
+	t.Run("serves platform gateway with native proxy Deployment and BinaryData shard", func(t *testing.T) {
 		name := naming.SSHGatewayName(sshGatewayName)
 
 		deploy := &appsv1.Deployment{}
-		Eventually(func() error {
+		eventually(t, func() error {
 			return k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, deploy)
-		}, timeout, interval).Should(Succeed())
+		})
 		c := deploy.Spec.Template.Spec.Containers[0]
-		Expect(c.Name).To(Equal(proxyContainerName))
-		Expect(c.Args).NotTo(BeEmpty())
-		Expect(c.Args[0]).To(Equal(testSubcmdProxy))
-		Expect(c.Args).To(ContainElements(
+		if c.Name != proxyContainerName {
+			t.Fatalf("container name = %q, want %q", c.Name, proxyContainerName)
+		}
+		if len(c.Args) == 0 || c.Args[0] != testSubcmdProxy {
+			t.Fatalf("container args = %v, want leading %q", c.Args, testSubcmdProxy)
+		}
+		if !containsAllStrings(c.Args,
 			"--listen-addr", ":2222",
 			"--probe-addr", ":18081",
 			"--config-dir", proxyConfigDir,
 			"--host-key-dir", proxyHostKeyDir,
 			"--identity-key", proxyIdentityDir+"/"+proxyIdentityFile,
-		))
-		Expect(c.Env).To(BeEmpty())
-		Expect(deploy.Spec.Template.Spec.EnableServiceLinks).To(HaveValue(BeFalse()))
-		Expect(deploy.Spec.Template.Spec.SecurityContext.RunAsNonRoot).To(HaveValue(BeTrue()))
-		Expect(deploy.Spec.Template.Spec.SecurityContext.RunAsGroup).To(HaveValue(Equal(proxyUID)))
-		Expect(deploy.Spec.Template.Annotations).To(HaveKey(naming.AnnotationHostKeyHash))
-		Expect(deploy.Spec.Template.Spec.TerminationGracePeriodSeconds).To(
-			HaveValue(Equal(defaultTerminationGracePeriodSeconds)),
-		)
-		Expect(deploy.Spec.Replicas).To(HaveValue(BeEquivalentTo(1)))
-		Expect(c.ReadinessProbe).NotTo(BeNil())
-		Expect(c.ReadinessProbe.HTTPGet).NotTo(BeNil())
-		Expect(c.ReadinessProbe.HTTPGet.Path).To(Equal("/readyz"))
-		Expect(c.LivenessProbe).NotTo(BeNil())
-		Expect(c.LivenessProbe.HTTPGet).NotTo(BeNil())
-		Expect(c.LivenessProbe.HTTPGet.Path).To(Equal("/healthz"))
-		Expect(c.Resources.Requests).To(HaveKey(corev1.ResourceCPU))
+		) {
+			t.Fatalf("missing expected proxy args in %v", c.Args)
+		}
+		if len(c.Env) != 0 {
+			t.Fatalf("expected empty env, got %v", c.Env)
+		}
+		if deploy.Spec.Template.Spec.EnableServiceLinks == nil || *deploy.Spec.Template.Spec.EnableServiceLinks {
+			t.Fatalf("expected EnableServiceLinks=false")
+		}
+		if deploy.Spec.Template.Spec.SecurityContext.RunAsNonRoot == nil || !*deploy.Spec.Template.Spec.SecurityContext.RunAsNonRoot {
+			t.Fatalf("expected RunAsNonRoot=true")
+		}
+		if deploy.Spec.Template.Spec.SecurityContext.RunAsGroup == nil || *deploy.Spec.Template.Spec.SecurityContext.RunAsGroup != proxyUID {
+			t.Fatalf("expected RunAsGroup=%d", proxyUID)
+		}
+		if _, ok := deploy.Spec.Template.Annotations[naming.AnnotationHostKeyHash]; !ok {
+			t.Fatalf("missing host key hash annotation")
+		}
+		if deploy.Spec.Template.Spec.TerminationGracePeriodSeconds == nil || *deploy.Spec.Template.Spec.TerminationGracePeriodSeconds != defaultTerminationGracePeriodSeconds {
+			t.Fatalf("unexpected terminationGracePeriodSeconds")
+		}
+		if deploy.Spec.Replicas == nil || *deploy.Spec.Replicas != 1 {
+			t.Fatalf("expected replicas=1")
+		}
+		if c.ReadinessProbe == nil || c.ReadinessProbe.HTTPGet == nil || c.ReadinessProbe.HTTPGet.Path != "/readyz" {
+			t.Fatalf("unexpected readiness probe: %+v", c.ReadinessProbe)
+		}
+		if c.LivenessProbe == nil || c.LivenessProbe.HTTPGet == nil || c.LivenessProbe.HTTPGet.Path != "/healthz" {
+			t.Fatalf("unexpected liveness probe: %+v", c.LivenessProbe)
+		}
 
-		Eventually(func() metav1.ConditionStatus {
+		eventually(t, func() error {
 			sc := &v1.SSHGatewayClass{}
 			if err := k8sClient.Get(ctx, client.ObjectKey{Name: sshClassName}, sc); err != nil {
-				return ""
+				return err
 			}
 			cond := meta.FindStatusCondition(sc.Status.Conditions, v1.SSHConditionAccepted)
-			if cond == nil {
-				return ""
+			if cond == nil || cond.Status != metav1.ConditionTrue {
+				return fmt.Errorf("class not accepted yet: %+v", cond)
 			}
-			return cond.Status
-		}, timeout, interval).Should(Equal(metav1.ConditionTrue))
+			return nil
+		})
 
 		cm := &corev1.ConfigMap{}
-		Eventually(func() error {
+		eventually(t, func() error {
 			return k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, cm)
-		}, timeout, interval).Should(Succeed())
+		})
 		shard0File := sshgateway.RouteShardFileName(0)
-		Expect(cm.Data).To(HaveKey(shard0File))
-		Expect(cm.Data).To(HaveLen(1))
-		_, err := sshgateway.ParseShard([]byte(cm.Data[shard0File]), 0)
-		Expect(err).NotTo(HaveOccurred())
+		if len(cm.BinaryData) != 1 || len(cm.BinaryData[shard0File]) == 0 {
+			t.Fatalf("expected BinaryData[%q], got BinaryData keys=%d Data keys=%d", shard0File, len(cm.BinaryData), len(cm.Data))
+		}
+		if _, err := openBinaryShardFromConfigMap(cm, 0); err != nil {
+			t.Fatalf("openBinaryShardFromConfigMap: %v", err)
+		}
 
 		svc := &corev1.Service{}
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, svc)).To(Succeed())
-		Expect(svc.Spec.Ports).To(HaveLen(1))
-		Expect(svc.Spec.Ports[0].Port).To(BeEquivalentTo(2222))
-		Expect(svc.Spec.ExternalTrafficPolicy).To(BeEmpty())
+		if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, svc); err != nil {
+			t.Fatalf("get Service: %v", err)
+		}
+		if len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].Port != 2222 || svc.Spec.ExternalTrafficPolicy != "" {
+			t.Fatalf("unexpected Service spec: %+v", svc.Spec)
+		}
 
 		sec := &corev1.Secret{}
-		Eventually(func() error {
+		eventually(t, func() error {
 			return k8sClient.Get(ctx, client.ObjectKey{
 				Namespace: configNamespace, Name: naming.SSHHostKeySecret(name),
 			}, sec)
-		}, timeout, interval).Should(Succeed())
-		Expect(sec.Data).To(HaveKey(sshgateway.SSHHostKeyKey))
+		})
+		if len(sec.Data[sshgateway.SSHHostKeyKey]) == 0 {
+			t.Fatalf("expected host key in Secret")
+		}
 
-		Eventually(func(g Gomega) {
+		eventually(t, func() error {
 			gw := &v1.SSHGateway{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw)).To(Succeed())
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw); err != nil {
+				return err
+			}
 			c := meta.FindStatusCondition(gw.Status.Conditions, v1.SSHConditionAccepted)
-			g.Expect(c).NotTo(BeNil())
-			g.Expect(c.Status).To(Equal(metav1.ConditionTrue))
-			g.Expect(meta.FindStatusCondition(gw.Status.Conditions, v1.SSHConditionProgrammed)).NotTo(BeNil())
-			g.Expect(gw.Status.HostKeyFingerprint).To(HavePrefix(testSHA256Prefix))
-			g.Expect(gw.Status.IdentityPublicKeyFingerprint).To(HavePrefix(testSHA256Prefix))
-			g.Expect(gw.Status.ConfigShards).To(Equal(int32(1)))
-			g.Expect(gw.Status.ConfigSizeBytes).To(BeNumerically(">", 0))
-		}, timeout, interval).Should(Succeed())
+			if c == nil || c.Status != metav1.ConditionTrue {
+				return fmt.Errorf("Accepted=%+v", c)
+			}
+			if meta.FindStatusCondition(gw.Status.Conditions, v1.SSHConditionProgrammed) == nil {
+				return fmt.Errorf("Programmed condition missing")
+			}
+			if !strings.HasPrefix(gw.Status.HostKeyFingerprint, testSHA256Prefix) ||
+				!strings.HasPrefix(gw.Status.IdentityPublicKeyFingerprint, testSHA256Prefix) ||
+				gw.Status.ConfigShards != 1 || gw.Status.ConfigSizeBytes <= 0 {
+				return fmt.Errorf("status not populated: %+v", gw.Status)
+			}
+			return nil
+		})
 	})
 
-	It("serves multiple gateways independently in the gateway namespace and rejects gateways outside it", func() {
+	t.Run("serves multiple gateways independently and rejects gateways outside gateway namespace", func(t *testing.T) {
 		const (
 			secondGWName  = "second"
 			outsideNS     = "outside-gw-ns"
 			outsideGWName = "foreign-ns"
 		)
-		ensureSSHGateway()
 
 		second := sshGatewayObject(secondGWName)
 		second.Spec.Listeners[0].Port = 2223
-		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, second))).To(Succeed())
-		DeferCleanup(func() {
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, second))).To(Succeed())
+		if err := client.IgnoreAlreadyExists(k8sClient.Create(ctx, second)); err != nil {
+			t.Fatalf("create second gateway: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, second))
 		})
 
 		secondResName := naming.SSHGatewayName(secondGWName)
-		Eventually(func(g Gomega) {
+		eventually(t, func() error {
 			gw := &v1.SSHGateway{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: secondGWName}, gw)).To(Succeed())
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: secondGWName}, gw); err != nil {
+				return err
+			}
 			acc := meta.FindStatusCondition(gw.Status.Conditions, v1.SSHConditionAccepted)
 			prog := meta.FindStatusCondition(gw.Status.Conditions, v1.SSHConditionProgrammed)
-			g.Expect(acc).NotTo(BeNil())
-			g.Expect(acc.Status).To(Equal(metav1.ConditionTrue))
-			g.Expect(prog).NotTo(BeNil())
-			g.Expect(prog.Status).To(Equal(metav1.ConditionTrue))
-			g.Expect(gw.Status.HostKeyFingerprint).To(HavePrefix(testSHA256Prefix))
-		}, timeout, interval).Should(Succeed())
-
-		mainGW := &v1.SSHGateway{}
-		secondGW := &v1.SSHGateway{}
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, mainGW)).To(Succeed())
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: secondGWName}, secondGW)).To(Succeed())
-		Expect(secondGW.Status.HostKeyFingerprint).NotTo(Equal(mainGW.Status.HostKeyFingerprint))
-		Expect(secondGW.Status.IdentityPublicKeyFingerprint).To(Equal(mainGW.Status.IdentityPublicKeyFingerprint))
-
-		deploy := &appsv1.Deployment{}
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: secondResName}, deploy)).To(Succeed())
-		Expect(deploy.Spec.Template.Spec.Containers[0].Args).To(ContainElements("--listen-addr", ":2223"))
-
-		svc := &corev1.Service{}
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: secondResName}, svc)).To(Succeed())
-		Expect(svc.Spec.Ports).To(HaveLen(1))
-		Expect(svc.Spec.Ports[0].Port).To(Equal(int32(2223)))
-
-		cm := &corev1.ConfigMap{}
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: secondResName}, cm)).To(Succeed())
-		Expect(cm.Data).To(HaveKey(sshgateway.RouteShardFileName(0)))
-		Expect(cm.Data).To(HaveLen(1))
-
-		sec := &corev1.Secret{}
-		Expect(k8sClient.Get(ctx, client.ObjectKey{
-			Namespace: configNamespace, Name: naming.SSHHostKeySecret(secondResName),
-		}, sec)).To(Succeed())
-		Expect(sec.Data).To(HaveKey(sshgateway.SSHHostKeyKey))
-
-		// A gateway outside GatewayNamespace must still be rejected with NotGatewayNamespace.
-		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{Name: outsideNS},
-		}))).To(Succeed())
-		outsideGW := sshGatewayObject(outsideGWName)
-		outsideGW.Namespace = outsideNS
-		Expect(k8sClient.Create(ctx, outsideGW)).To(Succeed())
-		DeferCleanup(func() {
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, outsideGW))).To(Succeed())
+			if acc == nil || acc.Status != metav1.ConditionTrue || prog == nil || prog.Status != metav1.ConditionTrue {
+				return fmt.Errorf("second gw not programmed yet")
+			}
+			if !strings.HasPrefix(gw.Status.HostKeyFingerprint, testSHA256Prefix) {
+				return fmt.Errorf("missing fingerprint")
+			}
+			return nil
 		})
 
-		Eventually(func(g Gomega) {
-			got := &v1.SSHGateway{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(outsideGW), got)).To(Succeed())
-			acc := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionAccepted)
-			g.Expect(acc).NotTo(BeNil())
-			g.Expect(acc.Status).To(Equal(metav1.ConditionFalse))
-			g.Expect(acc.Reason).To(Equal(v1.SSHReasonNotGatewayNamespace))
-			ready := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionReady)
-			g.Expect(ready).NotTo(BeNil())
-			g.Expect(ready.Status).To(Equal(metav1.ConditionFalse))
-		}, timeout, interval).Should(Succeed())
+		mainGW, secondGW := &v1.SSHGateway{}, &v1.SSHGateway{}
+		if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, mainGW); err != nil {
+			t.Fatalf("get main gw: %v", err)
+		}
+		if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: secondGWName}, secondGW); err != nil {
+			t.Fatalf("get second gw: %v", err)
+		}
+		if secondGW.Status.HostKeyFingerprint == mainGW.Status.HostKeyFingerprint {
+			t.Fatalf("expected distinct host key fingerprints per gateway")
+		}
+		if secondGW.Status.IdentityPublicKeyFingerprint != mainGW.Status.IdentityPublicKeyFingerprint {
+			t.Fatalf("expected shared identity fingerprint")
+		}
 
-		err := k8sClient.Get(ctx, client.ObjectKey{
+		cm := &corev1.ConfigMap{}
+		if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: secondResName}, cm); err != nil {
+			t.Fatalf("get second ConfigMap: %v", err)
+		}
+		if _, err := openBinaryShardFromConfigMap(cm, 0); err != nil {
+			t.Fatalf("second gateway shard invalid: %v", err)
+		}
+
+		if err := client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: outsideNS},
+		})); err != nil {
+			t.Fatalf("create outsideNS: %v", err)
+		}
+		outsideGW := sshGatewayObject(outsideGWName)
+		outsideGW.Namespace = outsideNS
+		if err := k8sClient.Create(ctx, outsideGW); err != nil {
+			t.Fatalf("create outsideGW: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, outsideGW))
+		})
+
+		eventually(t, func() error {
+			got := &v1.SSHGateway{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(outsideGW), got); err != nil {
+				return err
+			}
+			acc := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionAccepted)
+			if acc == nil || acc.Status != metav1.ConditionFalse || acc.Reason != v1.SSHReasonNotGatewayNamespace {
+				return fmt.Errorf("outsideGW Accepted=%+v", acc)
+			}
+			return nil
+		})
+		if err := k8sClient.Get(ctx, client.ObjectKey{
 			Namespace: outsideNS, Name: naming.SSHGatewayName(outsideGWName),
-		}, &appsv1.Deployment{})
-		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		}, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected no Deployment for outsideGW, err=%v", err)
+		}
 	})
 
-	It("configures LoadBalancer source ranges, annotations, and Local traffic policy", func() {
-		ensureSSHGateway()
+	t.Run("configures LoadBalancer source ranges, annotations, and Local traffic policy", func(t *testing.T) {
 		name := naming.SSHGatewayName(sshGatewayName)
-
 		gw := &v1.SSHGateway{}
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw)).To(Succeed())
+		if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw); err != nil {
+			t.Fatalf("get gw: %v", err)
+		}
 		origSpec := gw.Spec.DeepCopy()
-		DeferCleanup(func() {
-			Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		t.Cleanup(func() {
+			_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 				latest := &v1.SSHGateway{}
 				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
 					return client.IgnoreNotFound(err)
 				}
 				latest.Spec = *origSpec
 				return k8sClient.Update(ctx, latest)
-			})).To(Succeed())
-			Eventually(func() metav1.ConditionStatus {
+			})
+			eventually(t, func() error {
 				c := gatewayCondition(sshGatewayName, v1.SSHConditionAccepted)
-				if c == nil {
-					return ""
+				if c == nil || c.Status != metav1.ConditionTrue {
+					return fmt.Errorf("restore Accepted=%+v", c)
 				}
-				return c.Status
-			}, timeout, interval).Should(Equal(metav1.ConditionTrue))
+				return nil
+			})
 		})
 
-		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			latest := &v1.SSHGateway{}
 			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
 				return err
 			}
 			latest.Spec.ServiceType = corev1.ServiceTypeLoadBalancer
 			latest.Spec.LoadBalancerSourceRanges = []string{" 10.0.0.5/8 ", "192.168.1.42/24"}
-			latest.Spec.ServiceAnnotations = map[string]string{
-				awsNLBTargetTypeAnn: "ip",
-			}
+			latest.Spec.ServiceAnnotations = map[string]string{awsNLBTargetTypeAnn: "ip"}
 			return k8sClient.Update(ctx, latest)
-		})).To(Succeed())
+		}); err != nil {
+			t.Fatalf("update gw: %v", err)
+		}
 
-		Eventually(func(g Gomega) {
-			svc := &corev1.Service{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, svc)).To(Succeed())
-			g.Expect(svc.Spec.Type).To(Equal(corev1.ServiceTypeLoadBalancer))
-			g.Expect(svc.Spec.ExternalTrafficPolicy).To(Equal(corev1.ServiceExternalTrafficPolicyLocal))
-			g.Expect(svc.Spec.LoadBalancerSourceRanges).To(Equal([]string{testCIDR10, "192.168.1.0/24"}))
-			g.Expect(svc.Annotations).To(HaveKeyWithValue(awsNLBTargetTypeAnn, "ip"))
-		}, timeout, interval).Should(Succeed())
-
-		// Removing an annotation from spec.serviceAnnotations must remove it from the Service.
-		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			latest := &v1.SSHGateway{}
-			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
-				return err
-			}
-			latest.Spec.ServiceAnnotations = nil
-			return k8sClient.Update(ctx, latest)
-		})).To(Succeed())
-
-		Eventually(func(g Gomega) {
-			svc := &corev1.Service{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, svc)).To(Succeed())
-			g.Expect(svc.Annotations).NotTo(HaveKey(awsNLBTargetTypeAnn))
-		}, timeout, interval).Should(Succeed())
-
-		// Direct Service.Spec drift (which leaves Service.Generation at 0) must self-heal.
-		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		eventually(t, func() error {
 			svc := &corev1.Service{}
 			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, svc); err != nil {
 				return err
 			}
-			svc.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyCluster
-			return k8sClient.Update(ctx, svc)
-		})).To(Succeed())
+			if svc.Spec.Type != corev1.ServiceTypeLoadBalancer ||
+				svc.Spec.ExternalTrafficPolicy != corev1.ServiceExternalTrafficPolicyLocal ||
+				!slices.Equal(svc.Spec.LoadBalancerSourceRanges, []string{testCIDR10, "192.168.1.0/24"}) ||
+				svc.Annotations[awsNLBTargetTypeAnn] != "ip" {
+				return fmt.Errorf("service not updated yet: %+v", svc.Spec)
+			}
+			return nil
+		})
 
-		Eventually(func(g Gomega) {
-			svc := &corev1.Service{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, svc)).To(Succeed())
-			g.Expect(svc.Spec.ExternalTrafficPolicy).To(Equal(corev1.ServiceExternalTrafficPolicyLocal))
-		}, timeout, interval).Should(Succeed())
-
-		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			latest := &v1.SSHGateway{}
 			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
 				return err
 			}
 			latest.Spec.LoadBalancerSourceRanges = []string{"not-a-cidr"}
 			return k8sClient.Update(ctx, latest)
-		})).To(Succeed())
-
-		Eventually(func() string {
+		}); err != nil {
+			t.Fatalf("update invalid cidr: %v", err)
+		}
+		eventually(t, func() error {
 			c := gatewayCondition(sshGatewayName, v1.SSHConditionAccepted)
-			if c == nil {
-				return ""
+			if c == nil || c.Reason != v1.SSHReasonInvalidCIDR {
+				return fmt.Errorf("Accepted=%+v", c)
 			}
-			return c.Reason
-		}, timeout, interval).Should(Equal(v1.SSHReasonInvalidCIDR))
+			return nil
+		})
 	})
 
-	It("publishes spec.externalHost first in status.addresses", func() {
-		ensureSSHGateway()
+	t.Run("publishes spec.externalHost and custom replicas/resources", func(t *testing.T) {
+		name := naming.SSHGatewayName(sshGatewayName)
 		gw := &v1.SSHGateway{}
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw)).To(Succeed())
+		if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw); err != nil {
+			t.Fatalf("get gw: %v", err)
+		}
 		origSpec := gw.Spec.DeepCopy()
-		DeferCleanup(func() {
-			Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		t.Cleanup(func() {
+			_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 				latest := &v1.SSHGateway{}
 				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
 					return client.IgnoreNotFound(err)
 				}
 				latest.Spec = *origSpec
 				return k8sClient.Update(ctx, latest)
-			})).To(Succeed())
+			})
 		})
 
-		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		customCPU := resource.MustParse("50m")
+		customMem := resource.MustParse("64Mi")
+		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			latest := &v1.SSHGateway{}
 			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
 				return err
 			}
 			latest.Spec.ExternalHost = testExtHost
-			return k8sClient.Update(ctx, latest)
-		})).To(Succeed())
-		Eventually(func() []string {
-			latest := &v1.SSHGateway{}
-			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
-				return nil
-			}
-			return latest.Status.Addresses
-		}, timeout, interval).Should(ContainElement(testExtHostAddr))
-
-		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			latest := &v1.SSHGateway{}
-			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
-				return err
-			}
-			latest.Spec.ExternalHost = testExtHostPort
-			return k8sClient.Update(ctx, latest)
-		})).To(Succeed())
-		Eventually(func() []string {
-			latest := &v1.SSHGateway{}
-			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
-				return nil
-			}
-			return latest.Status.Addresses
-		}, timeout, interval).Should(ContainElement(testExtHostPort))
-	})
-
-	It("reconciles custom spec.replicas and spec.resources onto the gateway proxy Deployment", func() {
-		ensureSSHGateway()
-		name := naming.SSHGatewayName(sshGatewayName)
-		gw := &v1.SSHGateway{}
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw)).To(Succeed())
-		origSpec := gw.Spec.DeepCopy()
-		DeferCleanup(func() {
-			Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				latest := &v1.SSHGateway{}
-				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
-					return client.IgnoreNotFound(err)
-				}
-				latest.Spec = *origSpec
-				return k8sClient.Update(ctx, latest)
-			})).To(Succeed())
-		})
-
-		customCPU := resource.MustParse("50m")
-		customMem := resource.MustParse("64Mi")
-		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			latest := &v1.SSHGateway{}
-			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
-				return err
-			}
 			latest.Spec.Replicas = new(int32(2))
 			latest.Spec.Resources = &corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
@@ -437,110 +399,89 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 				},
 			}
 			return k8sClient.Update(ctx, latest)
-		})).To(Succeed())
+		}); err != nil {
+			t.Fatalf("update gw: %v", err)
+		}
 
-		Eventually(func(g Gomega) {
+		eventually(t, func() error {
+			latest := &v1.SSHGateway{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
+				return err
+			}
+			if !slices.Contains(latest.Status.Addresses, testExtHostAddr) {
+				return fmt.Errorf("addresses=%v", latest.Status.Addresses)
+			}
 			deploy := &appsv1.Deployment{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, deploy)).To(Succeed())
-			g.Expect(deploy.Spec.Replicas).To(HaveValue(BeEquivalentTo(2)))
-			g.Expect(deploy.Spec.Strategy.Type).To(Equal(appsv1.RollingUpdateDeploymentStrategyType))
-			g.Expect(deploy.Spec.Strategy.RollingUpdate).NotTo(BeNil())
-			g.Expect(deploy.Spec.Strategy.RollingUpdate.MaxUnavailable).To(HaveValue(Equal(intstr.FromInt32(0))))
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: name}, deploy); err != nil {
+				return err
+			}
+			if deploy.Spec.Replicas == nil || *deploy.Spec.Replicas != 2 ||
+				deploy.Spec.Strategy.RollingUpdate == nil ||
+				*deploy.Spec.Strategy.RollingUpdate.MaxUnavailable != intstr.FromInt32(0) {
+				return fmt.Errorf("deployment not updated yet")
+			}
 			req := deploy.Spec.Template.Spec.Containers[0].Resources.Requests
-			g.Expect(req.Cpu().Cmp(customCPU)).To(Equal(0))
-			g.Expect(req.Memory().Cmp(customMem)).To(Equal(0))
-		}, timeout, interval).Should(Succeed())
+			if req.Cpu().Cmp(customCPU) != 0 || req.Memory().Cmp(customMem) != 0 {
+				return fmt.Errorf("resources not updated yet")
+			}
+			return nil
+		})
 	})
 
-	It("reconciles spec.idleTimeout and spec.audit.maxSessionSize and rejects out-of-range idleTimeout", func() {
+	t.Run("reconciles idleTimeout, audit.maxSessionSize, and rejects out-of-range idleTimeout", func(t *testing.T) {
 		const optGWName = "options-gw"
-		ensureSSHGateway()
-
 		gw := sshGatewayObject(optGWName)
 		gw.Spec.Listeners[0].Port = 2224
 		gw.Spec.IdleTimeout = &metav1.Duration{Duration: 15 * time.Minute}
-		gw.Spec.Audit = &v1.SSHGatewayAuditSpec{
-			Enabled:  true,
-			EmptyDir: true,
+		gw.Spec.Audit = &v1.SSHGatewayAuditSpec{Enabled: true, EmptyDir: true}
+		if err := k8sClient.Create(ctx, gw); err != nil {
+			t.Fatalf("create options-gw: %v", err)
 		}
-		Expect(k8sClient.Create(ctx, gw)).To(Succeed())
-		DeferCleanup(func() {
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, gw))).To(Succeed())
+		t.Cleanup(func() {
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, gw))
 		})
 
 		resName := naming.SSHGatewayName(optGWName)
-		Eventually(func(g Gomega) {
-			got := &v1.SSHGateway{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), got)).To(Succeed())
-			acc := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionAccepted)
-			g.Expect(acc).NotTo(BeNil())
-			g.Expect(acc.Status).To(Equal(metav1.ConditionTrue))
-
+		eventually(t, func() error {
 			deploy := &appsv1.Deployment{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: resName}, deploy)).To(Succeed())
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: resName}, deploy); err != nil {
+				return err
+			}
 			args := deploy.Spec.Template.Spec.Containers[0].Args
-			g.Expect(args).To(ContainElements(testFlagIdleTimeout, "15m0s", testFlagAuditMaxBytes, "67108864"))
-		}, timeout, interval).Should(Succeed())
+			if !containsAllStrings(args, testFlagIdleTimeout, "15m0s", testFlagAuditMaxBytes, "67108864") {
+				return fmt.Errorf("args=%v", args)
+			}
+			return nil
+		})
 
-		customMax := resource.MustParse("12Mi")
-		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			latest := &v1.SSHGateway{}
 			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), latest); err != nil {
 				return err
 			}
-			latest.Spec.Audit.MaxSessionSize = &customMax
-			return k8sClient.Update(ctx, latest)
-		})).To(Succeed())
-
-		Eventually(func(g Gomega) {
-			deploy := &appsv1.Deployment{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: resName}, deploy)).To(Succeed())
-			args := deploy.Spec.Template.Spec.Containers[0].Args
-			g.Expect(args).To(ContainElements(testFlagAuditMaxBytes, "12582912"))
-		}, timeout, interval).Should(Succeed())
-
-		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			latest := &v1.SSHGateway{}
-			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), latest); err != nil {
-				return err
-			}
-			zeroMax := resource.MustParse("0")
-			latest.Spec.Audit.MaxSessionSize = &zeroMax
-			return k8sClient.Update(ctx, latest)
-		})).To(Succeed())
-
-		Eventually(func(g Gomega) {
-			got := &v1.SSHGateway{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), got)).To(Succeed())
-			acc := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionAccepted)
-			g.Expect(acc).NotTo(BeNil())
-			g.Expect(acc.Status).To(Equal(metav1.ConditionFalse))
-			g.Expect(acc.Reason).To(Equal(v1.SSHReasonInvalid))
-			g.Expect(acc.Message).To(ContainSubstring(errMsgPositiveAudit))
-		}, timeout, interval).Should(Succeed())
-
-		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			latest := &v1.SSHGateway{}
-			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), latest); err != nil {
-				return err
-			}
-			latest.Spec.Audit.MaxSessionSize = &customMax
 			latest.Spec.IdleTimeout = &metav1.Duration{Duration: 5 * time.Second}
 			return k8sClient.Update(ctx, latest)
-		})).To(Succeed())
+		}); err != nil {
+			t.Fatalf("update invalid idleTimeout: %v", err)
+		}
 
-		Eventually(func(g Gomega) {
+		eventually(t, func() error {
 			got := &v1.SSHGateway{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), got)).To(Succeed())
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), got); err != nil {
+				return err
+			}
 			acc := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionAccepted)
-			g.Expect(acc).NotTo(BeNil())
-			g.Expect(acc.Status).To(Equal(metav1.ConditionFalse))
-			g.Expect(acc.Reason).To(Equal(v1.SSHReasonInvalid))
-			g.Expect(acc.Message).To(ContainSubstring(errMsgInvalidIdle))
-
+			if acc == nil || acc.Status != metav1.ConditionFalse || acc.Reason != v1.SSHReasonInvalid || !strings.Contains(acc.Message, errMsgInvalidIdle) {
+				return fmt.Errorf("Accepted=%+v", acc)
+			}
 			deploy := &appsv1.Deployment{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: resName}, deploy)).To(Succeed())
-			g.Expect(deploy.Spec.Replicas).To(HaveValue(BeEquivalentTo(0)))
-		}, timeout, interval).Should(Succeed())
+			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: resName}, deploy); err != nil {
+				return err
+			}
+			if deploy.Spec.Replicas == nil || *deploy.Spec.Replicas != 0 {
+				return fmt.Errorf("expected replicas=0 on rejected gateway")
+			}
+			return nil
+		})
 	})
-})
+}

@@ -46,7 +46,7 @@ func TestAdmits(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := admits(t.Context(), cl, tc.listener, configNamespace, tc.routeNS)
+			got, err := admitsCached(t.Context(), cl, tc.listener, configNamespace, tc.routeNS, "", nil, nil, nil, nil)
 			if err != nil {
 				t.Fatalf("admits: %v", err)
 			}
@@ -179,26 +179,26 @@ func TestGrantMatchesAndCollectAcceptedBackendNamespaces(t *testing.T) {
 			}},
 		},
 	}
-	if !grantMatches(exactGrant, testTenantNS, grantSvcA) {
-		t.Fatal("grantMatches(exact) = false, want true")
+	if !grantMatchesRef(exactGrant, testTenantNS, grantSvcA, "", 0) {
+		t.Fatal("grantMatchesRef(exact) = false, want true")
 	}
-	if grantMatches(exactGrant, testTenantNS, "sshd-b") {
-		t.Fatal("grantMatches(other svc) = true, want false")
+	if grantMatchesRef(exactGrant, testTenantNS, "sshd-b", "", 0) {
+		t.Fatal("grantMatchesRef(other svc) = true, want false")
 	}
-	if grantMatches(exactGrant, "other-ns", grantSvcA) {
-		t.Fatal("grantMatches(other ns) = true, want false")
+	if grantMatchesRef(exactGrant, "other-ns", grantSvcA, "", 0) {
+		t.Fatal("grantMatchesRef(other ns) = true, want false")
 	}
 
 	wildGrant := exactGrant.DeepCopy()
 	wildGrant.Spec.To[0].Name = nil
-	if !grantMatches(wildGrant, testTenantNS, "any-svc") {
-		t.Fatal("grantMatches(wildcard) = false, want true")
+	if !grantMatchesRef(wildGrant, testTenantNS, "any-svc", "", 0) {
+		t.Fatal("grantMatchesRef(wildcard) = false, want true")
 	}
 
 	deleting := wildGrant.DeepCopy()
 	deleting.DeletionTimestamp = new(metav1.Now())
-	if grantMatches(deleting, testTenantNS, "any-svc") {
-		t.Fatal("grantMatches(deleting) = true, want false")
+	if grantMatchesRef(deleting, testTenantNS, "any-svc", "", 0) {
+		t.Fatal("grantMatchesRef(deleting) = true, want false")
 	}
 
 	routes := []sshgateway.Route{

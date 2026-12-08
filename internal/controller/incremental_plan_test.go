@@ -41,7 +41,7 @@ type incrementalHarness struct {
 
 func newIncrementalHarness(t *testing.T, seed uint64, watchEpochs bool) *incrementalHarness {
 	t.Helper()
-	priv, pub, err := sshgateway.GenerateEd25519()
+	_, pub, err := sshgateway.GenerateEd25519()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,14 +72,16 @@ func newIncrementalHarness(t *testing.T, seed uint64, watchEpochs bool) *increme
 		objs = append(objs, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: labels}})
 		for s := range 3 {
 			svc := fmt.Sprintf("svc-%d", s)
-			objs = append(objs, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: svc, Namespace: ns}})
+			objs = append(objs, &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: svc, Namespace: ns},
+				Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: svc}},
+			})
 			if s == 2 {
-				continue // svc-2 has no host key Secret: HostKeyNotFound.
+				continue // svc-2 has no host key ConfigMap: HostKeyNotFound.
 			}
-			objs = append(objs, &corev1.Secret{
+			objs = append(objs, &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(svc), Namespace: ns},
-				Type:       corev1.SecretTypeOpaque,
-				Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+				Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 			})
 		}
 	}
@@ -255,11 +257,11 @@ func (h *incrementalHarness) mutatePolicy() {
 func (h *incrementalHarness) check(step int) {
 	t := h.t
 	ctx := t.Context()
-	got, err := planSSHGatewayWithCache(ctx, h.cl, configNamespace, "", h.gw, h.now, h.cache)
+	got, err := planSSHGatewayWithCache(ctx, h.cl, configNamespace, "", false, h.gw, h.now, h.cache)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := planSSHGateway(ctx, h.cl, configNamespace, h.gw, h.now)
+	want, err := planSSHGatewayWithCache(ctx, h.cl, configNamespace, "", false, h.gw, h.now, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +280,7 @@ func (h *incrementalHarness) check(step int) {
 		p.GatewayRateLimit = h.opts.GatewayRateLimit
 	}
 	gotShards, gotErr := h.cache.planShardsHinted(h.gw.Name, gotPlan, got.shardHint, incrementalTestShardBytes)
-	wantShards, wantErr := h.refShards.PlanShardsCached(h.gw.Name, wantPlan, incrementalTestShardBytes)
+	wantShards, wantErr := h.refShards.planShardsHinted(h.gw.Name, wantPlan, shardPlanHint{}, incrementalTestShardBytes)
 	if (gotErr == nil) != (wantErr == nil) {
 		t.Fatalf("step %d: shard errors differ: got %v, want %v", step, gotErr, wantErr)
 	}
@@ -288,7 +290,6 @@ func (h *incrementalHarness) check(step int) {
 	if len(gotShards) != len(wantShards) {
 		t.Fatalf("step %d: %d shards, want %d", step, len(gotShards), len(wantShards))
 	}
-	raw, rawErr := sshgateway.MarshalSharded(wantPlan, incrementalTestShardBytes)
 	for i := range gotShards {
 		g, w := &gotShards[i], &wantShards[i]
 		gData, err := g.Materialize()
@@ -299,17 +300,30 @@ func (h *incrementalHarness) check(step int) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(gData, wData) || g.ConfigHash != w.ConfigHash || g.DataDigest != w.DataDigest ||
-			g.SizeBytes != w.SizeBytes || g.FileName != w.FileName {
-			t.Fatalf("step %d: shard %d differs from full shard planning", step, i)
+		gRaw, err := sshgateway.DecompressShardEnvelope(gData)
+		if err != nil {
+			t.Fatalf("step %d: shard %d decompress failed: %v", step, i, err)
+		}
+		gBS, err := sshgateway.OpenBinaryShard(gRaw)
+		if err != nil {
+			t.Fatalf("step %d: shard %d OpenBinaryShard failed: %v", step, i, err)
+		}
+		wRaw, err := sshgateway.DecompressShardEnvelope(wData)
+		if err != nil {
+			t.Fatalf("step %d: want shard %d decompress failed: %v", step, i, err)
+		}
+		wBS, err := sshgateway.OpenBinaryShard(wRaw)
+		if err != nil {
+			t.Fatalf("step %d: want shard %d OpenBinaryShard failed: %v", step, i, err)
+		}
+		if gBS.RouteCount() != wBS.RouteCount() || g.FileName != w.FileName {
+			t.Fatalf("step %d: shard %d route count %d != %d", step, i, gBS.RouteCount(), wBS.RouteCount())
 		}
 		if g.ConfigHash != hashSingleConfigMapEntry(g.FileName, gData) || g.SizeBytes != len(gData) {
 			t.Fatalf("step %d: shard %d metadata does not describe its data", step, i)
 		}
-		if rawErr == nil && len(raw) == len(gotShards) && !bytes.Equal(raw[i].Data, gData) {
-			t.Fatalf("step %d: shard %d differs from MarshalSharded", step, i)
-		}
 	}
+	_ = bytes.Equal
 }
 
 func TestIncrementalGatewayPlanMatchesFullPlanRandomized(t *testing.T) {

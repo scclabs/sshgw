@@ -64,6 +64,7 @@ const (
 
 type depState struct {
 	rv           string
+	clusterIP    string
 	missing      bool
 	externalName bool
 	noSelector   bool
@@ -98,19 +99,25 @@ type cachedShard struct {
 	configHash string
 	dataDigest string
 	sizeBytes  int
+	routeCount int
+	gen        uint64
 }
 
-// plannedShard represents one sharded route-table ConfigMap entry. On a shard
-// cache hit, Data is nil and Materialize lazily marshals the shard only when
-// the cluster ConfigMap is missing or drifted.
+// plannedShard represents one sharded route-table ConfigMap entry (compressed
+// SSHGWBIN v1 envelope stored in BinaryData["routes-XX.dat"]). On a shard cache
+// hit, Data is nil and Materialize lazily encodes the shard only when the
+// cluster ConfigMap is missing or drifted.
 type plannedShard struct {
 	Index      int
 	FileName   string
 	ConfigHash string
 	DataDigest string
 	SizeBytes  int
+	RouteCount int
 	Data       []byte
+	ExtraData  map[string]string
 	shardCount int
+	gen        uint64
 	opts       sshgateway.ShardOptions
 	entries    []sshgateway.RouteEntry
 	// allEntries, when non-nil, holds the complete immutable plan route table
@@ -127,12 +134,25 @@ func (p *plannedShard) Materialize() ([]byte, error) {
 		p.entries = shardBucket(p.allEntries, p.Index, p.shardCount)
 		p.allEntries = nil
 	}
-	data, err := sshgateway.MarshalShard(p.Index, p.shardCount, p.opts, p.entries)
+	data, err := encodeBinaryShardEnvelope(p.Index, p.shardCount, p.gen, p.opts, p.entries)
 	if err != nil {
 		return nil, err
 	}
 	p.Data = data
 	return data, nil
+}
+
+func encodeBinaryShardEnvelope(
+	shardIdx, shardCount int,
+	gen uint64,
+	opts sshgateway.ShardOptions,
+	entries []sshgateway.RouteEntry,
+) ([]byte, error) {
+	bin, err := sshgateway.MarshalBinaryShard(shardIdx, shardCount, gen, opts, entries)
+	if err != nil {
+		return nil, err
+	}
+	return sshgateway.CompressShardEnvelope(bin), nil
 }
 
 type desiredSpecCacheKey struct {
@@ -141,18 +161,21 @@ type desiredSpecCacheKey struct {
 }
 
 type desiredDeployCacheKey struct {
-	uid                 types.UID
-	generation          int64
-	image               string
-	hostKeySecret       string
-	hostKeyHash         string
-	extraHostKeyDataKey string
+	uid                  types.UID
+	generation           int64
+	image                string
+	hostKeySecret        string
+	hostKeyHash          string
+	extraHostKeyDataKey  string
+	snapshotURL          string
+	snapshotVerifyPubKey string
 }
 
 type desiredNetPolCacheKey struct {
 	uid          types.UID
 	generation   int64
 	backendNSKey string
+	snapshotURL  string
 }
 
 type gatewayCachedState struct {
@@ -176,6 +199,8 @@ type gatewayCachedState struct {
 	shardsBuilder    *sshgateway.Builder
 	shardsRev        uint64
 	shardsOptsDigest [sha256.Size]byte
+	// deltaGen monotonically versions encoded SSHGWBIN v1 shards.
+	deltaGen uint64
 
 	// builder incrementally maintains the gateway plan across reconciles;
 	// nextBuildVersion allocates cachedRouteEntry.buildVersion values.
@@ -212,6 +237,9 @@ type GatewayStateCache struct {
 	watchEpochsEnabled atomic.Bool
 	depEpochs          [depKindCount]atomic.Uint64
 	routeEvents        chan event.GenericEvent
+	routeEventsMu      sync.Mutex
+	routeDirty         map[types.NamespacedName]struct{}
+	routeDraining      bool
 }
 
 // NewGatewayStateCache returns an empty GatewayStateCache safe for concurrent use.
@@ -219,6 +247,7 @@ func NewGatewayStateCache() *GatewayStateCache {
 	return &GatewayStateCache{
 		gateways:    make(map[string]*gatewayCachedState),
 		routeEvents: make(chan event.GenericEvent, routeEventsBufferSize),
+		routeDirty:  make(map[types.NamespacedName]struct{}),
 	}
 }
 
@@ -431,7 +460,16 @@ func (c *GatewayStateCache) emitRouteEvents(keys []types.NamespacedName) {
 	if c == nil || c.routeEvents == nil || len(keys) == 0 {
 		return
 	}
+	c.routeEventsMu.Lock()
+	if c.routeDirty == nil {
+		c.routeDirty = make(map[types.NamespacedName]struct{}, len(keys))
+	}
 	for _, k := range keys {
+		c.routeDirty[k] = struct{}{}
+	}
+	// Pump synchronously while the buffered channel has capacity so callers and
+	// tests see events immediately without waiting on goroutine scheduling.
+	for k := range c.routeDirty {
 		ev := event.GenericEvent{
 			Object: &v1.SSHRoute{
 				ObjectMeta: metav1.ObjectMeta{
@@ -442,7 +480,49 @@ func (c *GatewayStateCache) emitRouteEvents(keys []types.NamespacedName) {
 		}
 		select {
 		case c.routeEvents <- ev:
+			delete(c.routeDirty, k)
 		default:
+			goto overflow
+		}
+	}
+	c.routeEventsMu.Unlock()
+	return
+
+overflow:
+	if !c.routeDraining {
+		c.routeDraining = true
+		go c.drainRouteEvents()
+	}
+	c.routeEventsMu.Unlock()
+}
+
+func (c *GatewayStateCache) drainRouteEvents() {
+	for {
+		c.routeEventsMu.Lock()
+		var (
+			next types.NamespacedName
+			ok   bool
+		)
+		for k := range c.routeDirty {
+			next = k
+			delete(c.routeDirty, k)
+			ok = true
+			break
+		}
+		if !ok {
+			c.routeDraining = false
+			c.routeEventsMu.Unlock()
+			return
+		}
+		c.routeEventsMu.Unlock()
+
+		c.routeEvents <- event.GenericEvent{
+			Object: &v1.SSHRoute{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: next.Namespace,
+					Name:      next.Name,
+				},
+			},
 		}
 	}
 }
@@ -512,19 +592,21 @@ func (c *GatewayStateCache) desiredPDB(
 
 func (c *GatewayStateCache) desiredDeployment(
 	gw *v1.SSHGateway,
-	image, hostKeySecret, hostKeyHash, extraHostKeyDataKey string,
+	image, hostKeySecret, hostKeyHash, extraHostKeyDataKey, snapshotURL, snapshotVerifyPubKey string,
 	build func() *appsv1.Deployment,
 ) *appsv1.Deployment {
 	if c == nil || gw.Generation == 0 {
 		return build()
 	}
 	key := desiredDeployCacheKey{
-		uid:                 gw.UID,
-		generation:          gw.Generation,
-		image:               image,
-		hostKeySecret:       hostKeySecret,
-		hostKeyHash:         hostKeyHash,
-		extraHostKeyDataKey: extraHostKeyDataKey,
+		uid:                  gw.UID,
+		generation:           gw.Generation,
+		image:                image,
+		hostKeySecret:        hostKeySecret,
+		hostKeyHash:          hostKeyHash,
+		extraHostKeyDataKey:  extraHostKeyDataKey,
+		snapshotURL:          snapshotURL,
+		snapshotVerifyPubKey: snapshotVerifyPubKey,
 	}
 	st := c.getOrCreateGateway(gw.Name)
 	st.mu.Lock()
@@ -541,6 +623,7 @@ func (c *GatewayStateCache) desiredDeployment(
 func (c *GatewayStateCache) desiredNetworkPolicy(
 	gw *v1.SSHGateway,
 	backendNamespaces []string,
+	snapshotURL string,
 	build func() *networkingv1.NetworkPolicy,
 ) *networkingv1.NetworkPolicy {
 	if c == nil || gw.Generation == 0 {
@@ -550,6 +633,7 @@ func (c *GatewayStateCache) desiredNetworkPolicy(
 		uid:          gw.UID,
 		generation:   gw.Generation,
 		backendNSKey: strings.Join(backendNamespaces, "\x00"),
+		snapshotURL:  snapshotURL,
 	}
 	st := c.getOrCreateGateway(gw.Name)
 	st.mu.Lock()
@@ -563,24 +647,13 @@ func (c *GatewayStateCache) desiredNetworkPolicy(
 	return obj
 }
 
-// PlanShardsCached hash-partitions plan.Routes into a power-of-two number of
-// compact route shards ("routes-00.dat" .. "routes-31.dat"), re-marshaling only
-// buckets whose content hash changed since the previous reconcile and retaining
-// only compact shard metadata (zero raw payload bytes) in memory.
-func (c *GatewayStateCache) PlanShardsCached(
-	gwName string,
-	plan sshgateway.Plan,
-	maxShardBytes int,
-) ([]plannedShard, error) {
-	return c.planShardsHinted(gwName, plan, shardPlanHint{}, maxShardBytes)
-}
-
-// planShardsHinted is PlanShardsCached for a plan produced by
-// planSSHGatewayWithCache. When hint proves plan.Routes is the unmodified
-// output of gwState's incremental Builder, the size estimate is read from the
-// Builder's counters and only shards whose entries changed since the cached
-// shard metadata was computed are re-bucketed, re-hashed, and re-marshaled.
-// Any mismatch falls back to the full path.
+// planShardsHinted hash-partitions plan.Routes into compressed SSHGWBIN v1
+// shards ("routes-00.dat" .. "routes-31.dat"), re-encoding only buckets whose
+// content changed since the previous reconcile and retaining only compact shard
+// metadata (zero raw payload bytes) in memory. When hint proves plan.Routes is
+// the unmodified output of gwState's incremental Builder, the size estimate is
+// read from the Builder's counters and only dirty shards are re-bucketed and
+// re-encoded via DeltaBuilder.
 func (c *GatewayStateCache) planShardsHinted(
 	gwName string,
 	plan sshgateway.Plan,
@@ -609,7 +682,8 @@ func (c *GatewayStateCache) planShardsHinted(
 	prevBuilder, prevRev, prevOptsDigest := gwState.shardsBuilder, gwState.shardsRev, gwState.shardsOptsDigest
 	gwState.shardsBuilder, gwState.shardsRev = nil, 0
 	if len(entries) == 0 {
-		return planEmptyShardCached(gwState, opts, maxShardBytes, hasher)
+		gwState.deltaGen++
+		return planEmptyShardCached(gwState, opts, maxShardBytes, hasher, gwState.deltaGen)
 	}
 
 	incremental := hint.valid(gwState, entries)
@@ -631,13 +705,15 @@ func (c *GatewayStateCache) planShardsHinted(
 	shardCount := chooseInitialShardCount(gwState.shardCount, totalEst, maxShardBytes)
 
 	for {
+		gen := gwState.deltaGen + 1
 		nextCached, out, overflow, err := planPartitionedShards(
-			entries, opts, shardCount, maxShardBytes, gwState.shardCount, gwState.shards, hasher, dirty,
+			entries, opts, shardCount, maxShardBytes, gwState.shardCount, gwState.shards, hasher, dirty, gen,
 		)
 		if err != nil {
 			return nil, err
 		}
 		if !overflow {
+			gwState.deltaGen = gen
 			gwState.shardCount = shardCount
 			gwState.shards = nextCached
 			if incremental {
@@ -657,55 +733,63 @@ func (c *GatewayStateCache) planShardsHinted(
 	}
 }
 
-// MarshalShardsCached hash-partitions plan.Routes and returns materialized
-// ConfigShards for every bucket, delegating incremental cache management to
-// PlanShardsCached.
-func (c *GatewayStateCache) MarshalShardsCached(
-	gwName string,
-	plan sshgateway.Plan,
-	maxShardBytes int,
-) ([]sshgateway.ConfigShard, error) {
-	planned, err := c.PlanShardsCached(gwName, plan, maxShardBytes)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]sshgateway.ConfigShard, len(planned))
-	for i := range planned {
-		data, err := planned[i].Materialize()
-		if err != nil {
-			return nil, err
-		}
-		out[i] = sshgateway.ConfigShard{
-			Index:    planned[i].Index,
-			FileName: planned[i].FileName,
-			Data:     data,
-		}
-	}
-	return out, nil
-}
-
 func planShardsUncached(plan sshgateway.Plan, maxShardBytes int) ([]plannedShard, error) {
-	raw, err := sshgateway.MarshalSharded(plan, maxShardBytes)
-	if err != nil {
-		return nil, err
+	if maxShardBytes <= 0 {
+		maxShardBytes = sshgateway.DefaultMaxShardBytes
 	}
-	out := make([]plannedShard, len(raw))
-	for i, s := range raw {
-		fileName := s.FileName
-		if fileName == "" {
-			fileName = sshgateway.RouteShardFileName(s.Index)
-		}
-		out[i] = plannedShard{
-			Index:      s.Index,
-			FileName:   fileName,
-			ConfigHash: hashSingleConfigMapEntry(fileName, s.Data),
-			DataDigest: configMapDataDigestBytes(s.Data),
-			SizeBytes:  len(s.Data),
-			Data:       s.Data,
-			shardCount: len(raw),
-		}
+	opts := sshgateway.ShardOptions{
+		GatewayAllowedCIDRs: plan.GatewayAllowedCIDRs,
+		GatewayDeniedCIDRs:  plan.GatewayDeniedCIDRs,
+		GatewayRateLimit:    plan.GatewayRateLimit,
 	}
-	return out, nil
+	totalEst := sshgateway.EstimateRouteEntriesBytes(plan.Routes, opts)
+	shardCount := chooseInitialShardCount(0, totalEst, maxShardBytes)
+	for {
+		db := sshgateway.NewDeltaBuilder(shardCount)
+		db.SetGatewayPolicy(sshgateway.AccessPolicy{
+			AllowedCIDRs: opts.GatewayAllowedCIDRs,
+			DeniedCIDRs:  opts.GatewayDeniedCIDRs,
+		}, opts.GatewayRateLimit)
+		counts := make([]int, shardCount)
+		for i := range plan.Routes {
+			idx, _ := db.UpsertRoute(plan.Routes[i])
+			counts[idx]++
+		}
+		out := make([]plannedShard, shardCount)
+		overflow := false
+		for i := range shardCount {
+			data, err := db.EncodeShardEnvelope(i, 1)
+			if err != nil {
+				return nil, err
+			}
+			if len(data) > maxShardBytes {
+				overflow = true
+				break
+			}
+			fileName := sshgateway.RouteShardFileName(i)
+			out[i] = plannedShard{
+				Index:      i,
+				FileName:   fileName,
+				ConfigHash: hashSingleConfigMapEntry(fileName, data),
+				DataDigest: configMapDataDigestBytes(data),
+				SizeBytes:  len(data),
+				RouteCount: counts[i],
+				Data:       data,
+				shardCount: shardCount,
+				gen:        1,
+			}
+		}
+		if !overflow {
+			return out, nil
+		}
+		if shardCount >= sshgateway.MaxConfigShards {
+			return nil, fmt.Errorf(
+				"%w: route config exceeds %d-byte shard limit at maximum %d shards",
+				sshgateway.ErrConfigTooLarge, maxShardBytes, sshgateway.MaxConfigShards,
+			)
+		}
+		shardCount *= 2
+	}
 }
 
 func planEmptyShardCached(
@@ -713,6 +797,7 @@ func planEmptyShardCached(
 	opts sshgateway.ShardOptions,
 	maxShardBytes int,
 	hasher hash.Hash,
+	gen uint64,
 ) ([]plannedShard, error) {
 	fileName := sshgateway.RouteShardFileName(0)
 	dig := hashShard(hasher, 0, 1, opts, nil)
@@ -725,11 +810,13 @@ func planEmptyShardCached(
 			ConfigHash: prev.configHash,
 			DataDigest: prev.dataDigest,
 			SizeBytes:  prev.sizeBytes,
+			RouteCount: 0,
 			shardCount: 1,
+			gen:        prev.gen,
 			opts:       opts,
 		}}, nil
 	}
-	data, err := sshgateway.MarshalShard(0, 1, opts, nil)
+	data, err := encodeBinaryShardEnvelope(0, 1, gen, opts, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -742,6 +829,8 @@ func planEmptyShardCached(
 		configHash: hashSingleConfigMapEntry(fileName, data),
 		dataDigest: configMapDataDigestBytes(data),
 		sizeBytes:  len(data),
+		routeCount: 0,
+		gen:        gen,
 	}
 	gwState.shardCount = 1
 	gwState.shards = []cachedShard{meta}
@@ -751,8 +840,10 @@ func planEmptyShardCached(
 		ConfigHash: meta.configHash,
 		DataDigest: meta.dataDigest,
 		SizeBytes:  meta.sizeBytes,
+		RouteCount: 0,
 		Data:       data,
 		shardCount: 1,
+		gen:        gen,
 		opts:       opts,
 	}}, nil
 }
@@ -820,6 +911,7 @@ func planPartitionedShards(
 	prevShards []cachedShard,
 	hasher hash.Hash,
 	changed uint32,
+	gen uint64,
 ) ([]cachedShard, []plannedShard, bool, error) {
 	reusePrev := prevCount == shardCount && len(prevShards) == shardCount
 	need := sshgateway.AllShardsChanged
@@ -864,7 +956,9 @@ func planPartitionedShards(
 				ConfigHash: prev.configHash,
 				DataDigest: prev.dataDigest,
 				SizeBytes:  prev.sizeBytes,
+				RouteCount: prev.routeCount,
 				shardCount: shardCount,
+				gen:        prev.gen,
 				opts:       shardOpts,
 				allEntries: entries,
 			}
@@ -880,13 +974,15 @@ func planPartitionedShards(
 				ConfigHash: prev.configHash,
 				DataDigest: prev.dataDigest,
 				SizeBytes:  prev.sizeBytes,
+				RouteCount: prev.routeCount,
 				shardCount: shardCount,
+				gen:        prev.gen,
 				opts:       shardOpts,
 				entries:    buckets[i],
 			}
 			continue
 		}
-		data, err := sshgateway.MarshalShard(i, shardCount, shardOpts, buckets[i])
+		data, err := encodeBinaryShardEnvelope(i, shardCount, gen, shardOpts, buckets[i])
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -898,6 +994,8 @@ func planPartitionedShards(
 			configHash: hashSingleConfigMapEntry(fileName, data),
 			dataDigest: configMapDataDigestBytes(data),
 			sizeBytes:  len(data),
+			routeCount: len(buckets[i]),
+			gen:        gen,
 		}
 		nextCached[i] = meta
 		out[i] = plannedShard{
@@ -906,8 +1004,10 @@ func planPartitionedShards(
 			ConfigHash: meta.configHash,
 			DataDigest: meta.dataDigest,
 			SizeBytes:  meta.sizeBytes,
+			RouteCount: meta.routeCount,
 			Data:       data,
 			shardCount: shardCount,
+			gen:        gen,
 			opts:       shardOpts,
 			entries:    buckets[i],
 		}
@@ -949,6 +1049,12 @@ func hashShard(
 		writeHashStringSlice(hasher, &numBuf, e.Usernames)
 		writeHashString(hasher, &numBuf, e.Backend)
 		writeHashString(hasher, &numBuf, e.BackendUser)
+		writeHashUint64(hasher, &numBuf, uint64(e.ExpiresAtUnix))
+		if e.ResolvedClusterIP {
+			writeHashUint64(hasher, &numBuf, 1)
+		} else {
+			writeHashUint64(hasher, &numBuf, 0)
+		}
 		writeHashStringSlice(hasher, &numBuf, e.WireKeysB64)
 		writeHashString(hasher, &numBuf, e.HostKeyLine)
 		writeHashStringSlice(hasher, &numBuf, e.AllowedCIDRs)
@@ -1174,6 +1280,7 @@ func (d *depLookupCache) serviceState(ctx context.Context, c client.Reader, key 
 	}
 	st := depState{
 		rv:           d.scratchSvc.ResourceVersion,
+		clusterIP:    d.scratchSvc.Spec.ClusterIP,
 		externalName: d.scratchSvc.Spec.Type == corev1.ServiceTypeExternalName,
 		noSelector:   len(d.scratchSvc.Spec.Selector) == 0,
 	}

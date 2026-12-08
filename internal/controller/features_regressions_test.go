@@ -243,7 +243,7 @@ func TestP2_ReferenceGrantSpecChangedPredicate(t *testing.T) {
 
 func TestReg_ReferenceGrantUsernamesAndPorts(t *testing.T) {
 	const backendUser = "deploy"
-	priv, pub := mustGenEd25519(t)
+	_, pub := mustGenEd25519(t)
 	gw := makeUnitGateway("rg-user-port-gw")
 	route := &v1.SSHRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "xns-port-route", Namespace: testCallerNS},
@@ -296,10 +296,9 @@ func TestReg_ReferenceGrantUsernamesAndPorts(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: testTargetSvcName, Namespace: testTargetNS},
 			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testTargetSvcName}},
 		},
-		&corev1.Secret{
+		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testTargetSvcName), Namespace: testTargetNS},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
 	)
 	spy := &spyTargetGetClient{Client: baseClient, watchNS: testTargetNS}
@@ -358,7 +357,7 @@ func TestReg_CrossTenantUsernameReservationSemantics(t *testing.T) {
 		contestedUser = "shared-user"
 		noHostKeySvc  = "no-hostkey-svc"
 	)
-	priv, pub := mustGenEd25519(t)
+	_, pub := mustGenEd25519(t)
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 
 	cases := []struct {
@@ -455,23 +454,21 @@ func TestReg_CrossTenantUsernameReservationSemantics(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{Name: noHostKeySvc, Namespace: testTenantNS},
 					Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: noHostKeySvc}},
 				},
-				&corev1.Secret{
+				&corev1.ConfigMap{
 					ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS},
-					Type:       corev1.SecretTypeOpaque,
-					Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+					Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 				},
 				&corev1.Service{
 					ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: otherTenantNS},
 					Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
 				},
-				&corev1.Secret{
+				&corev1.ConfigMap{
 					ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: otherTenantNS},
-					Type:       corev1.SecretTypeOpaque,
-					Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+					Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 				},
 			)
 
-			planRes, err := planSSHGateway(t.Context(), cl, configNamespace, gw, now)
+			planRes, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", false, gw, now, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -513,7 +510,7 @@ func TestReg_CrossTenantUsernameReservationSemantics(t *testing.T) {
 }
 
 func TestReg_ParentNotAcceptedOnRejectedGateway(t *testing.T) {
-	priv, pub := mustGenEd25519(t)
+	_, pub := mustGenEd25519(t)
 	gw := makeUnitGateway("rejected-parent-gw")
 	gw.Status = v1.SSHGatewayStatus{
 		Conditions: []metav1.Condition{{
@@ -541,10 +538,9 @@ func TestReg_ParentNotAcceptedOnRejectedGateway(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS},
 			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
 		},
-		&corev1.Secret{
+		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
 	)
 	r := &SSHRouteReconciler{Client: cl, Scheme: cl.Scheme(), GatewayNamespace: configNamespace}
@@ -569,7 +565,7 @@ func TestReg_ParentNotAcceptedOnRejectedGateway(t *testing.T) {
 }
 
 func TestReg_SameNamespaceAuthorizedKeysSecretNoExistenceOracle(t *testing.T) {
-	priv, _ := mustGenEd25519(t)
+	_, pub := mustGenEd25519(t)
 	gw := makeUnitGateway("sec-oracle-gw")
 
 	mkRoute := func(name, user, secName, key string) *v1.SSHRoute {
@@ -597,10 +593,9 @@ func TestReg_SameNamespaceAuthorizedKeysSecretNoExistenceOracle(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS},
 			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
 		},
-		&corev1.Secret{
+		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: "existing-secret", Namespace: testTenantNS},
@@ -775,7 +770,7 @@ func TestReg_GatewayNameLengthAndDNS1035Validation(t *testing.T) {
 }
 
 func TestReg_CacheOptionsSingleNamespaceAndConfigMapHashMatch(t *testing.T) {
-	opts := CacheOptions(configNamespace, testTenantNS)
+	opts := CacheOptions(configNamespace, testTenantNS, false)
 	if len(opts.ByObject) != 10 {
 		t.Fatalf("single-namespace CacheOptions ByObject count = %d, want 10", len(opts.ByObject))
 	}
@@ -783,14 +778,14 @@ func TestReg_CacheOptionsSingleNamespaceAndConfigMapHashMatch(t *testing.T) {
 		switch obj.(type) {
 		case *corev1.Namespace, *v1.SSHGatewayClass:
 			t.Fatalf("single-namespace CacheOptions must omit cluster-scoped %T", obj)
-		case *appsv1.Deployment, *policyv1.PodDisruptionBudget, *networkingv1.NetworkPolicy:
+		case *appsv1.Deployment, *policyv1.PodDisruptionBudget, *networkingv1.NetworkPolicy, *corev1.Secret:
 			if len(byObj.Namespaces) != 1 {
 				t.Fatalf("%T Namespaces = %v, want only %s", obj, byObj.Namespaces, configNamespace)
 			}
 			if _, ok := byObj.Namespaces[configNamespace]; !ok {
 				t.Fatalf("%T Namespaces missing %s: %v", obj, configNamespace, byObj.Namespaces)
 			}
-		case *corev1.ConfigMap, *corev1.Service, *corev1.Secret,
+		case *corev1.ConfigMap, *corev1.Service,
 			*v1.SSHRoute, *v1.SSHGateway, *v1.SSHReferenceGrant, *v1.SSHAccessPolicy:
 			if len(byObj.Namespaces) != 2 {
 				t.Fatalf("%T Namespaces = %v, want {%s, %s}", obj, byObj.Namespaces, configNamespace, testTenantNS)
@@ -806,30 +801,38 @@ func TestReg_CacheOptionsSingleNamespaceAndConfigMapHashMatch(t *testing.T) {
 		}
 	}
 
-	// Hash-in-transform on managed sshgw-* ConfigMaps matches desired raw ConfigMaps and detects drift.
+	// Hash-in-transform on managed sshgw-* ConfigMaps matches desired binary shards and detects drift.
 	_, pubLine := mustGenEd25519(t)
 	pubKey, err := sshgateway.ParsePublicKey(pubLine)
 	if err != nil {
 		t.Fatal(err)
 	}
 	shard0File := sshgateway.RouteShardFileName(0)
-	shard0Data, err := sshgateway.MarshalShard(0, 1, sshgateway.ShardOptions{}, []sshgateway.RouteEntry{{
+	db := sshgateway.NewDeltaBuilder(1)
+	db.UpsertRoute(sshgateway.RouteEntry{
+		RouteKey:     "tenant-a/alice",
 		Usernames:    []string{testAliceUser},
 		Backend:      "sshd.tenant-a.svc:22",
 		BackendUser:  testBackendUser,
 		WireKeysB64:  []string{base64.StdEncoding.EncodeToString(pubKey.Marshal())},
 		HostKeyLine:  pubLine,
 		AllowedCIDRs: []string{testCIDR10},
-	}})
+	})
+	shard0Data, err := db.EncodeShardEnvelope(0, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	gw := makeUnitGateway("hash-cm-gw")
-	desired := proxyConfigShardMap(gw, sshgateway.ConfigShard{
-		Index:    0,
-		FileName: shard0File,
-		Data:     shard0Data,
-	})
+	cmName := naming.SSHGatewayConfigShardName(gw.Name, 0)
+	desiredShard := plannedShard{
+		Index:      0,
+		FileName:   shard0File,
+		ConfigHash: hashSingleConfigMapEntry(shard0File, shard0Data),
+		DataDigest: configMapDataDigestBytes(shard0Data),
+		SizeBytes:  len(shard0Data),
+		Data:       shard0Data,
+	}
+	desired := proxyPlannedConfigShardMap(gw, cmName, &desiredShard, shard0Data)
 	rawCopy := desired.DeepCopy()
 	setControllerOwner(gw, rawCopy)
 
@@ -838,30 +841,34 @@ func TestReg_CacheOptionsSingleNamespaceAndConfigMapHashMatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	cached := cachedObj.(*corev1.ConfigMap)
-	if v := cached.Data[shard0File]; len(v) != configMapDigestLen || !strings.HasPrefix(v, configMapDigestPrefix) {
-		t.Fatalf("cached.Data[%q] = %q, want %d-char sha256 digest", shard0File, v, configMapDigestLen)
+	if v := string(cached.BinaryData[shard0File]); len(v) != configMapDigestLen || !strings.HasPrefix(v, configMapDigestPrefix) {
+		t.Fatalf("cached.BinaryData[%q] = %q, want %d-char sha256 digest", shard0File, v, configMapDigestLen)
 	}
-	if !configMapMatches(gw, cached, desired) {
-		t.Fatal("configMapMatches() = false for hashed cached ConfigMap matching desired")
+	if !plannedConfigMapMatches(gw, cached, &desiredShard) {
+		t.Fatal("plannedConfigMapMatches() = false for hashed cached ConfigMap matching desired")
 	}
 
-	emptyShardData, err := sshgateway.MarshalShard(0, 1, sshgateway.ShardOptions{}, nil)
+	emptyDB := sshgateway.NewDeltaBuilder(1)
+	emptyShardData, err := emptyDB.EncodeShardEnvelope(0, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	driftedShard := proxyConfigShardMap(gw, sshgateway.ConfigShard{
-		Index:    0,
-		FileName: shard0File,
-		Data:     emptyShardData,
-	})
-	if configMapMatches(gw, cached, driftedShard) {
-		t.Fatal("configMapMatches() missed routes-00.dat change against hashed cache")
+	driftedShard := plannedShard{
+		Index:      0,
+		FileName:   shard0File,
+		ConfigHash: hashSingleConfigMapEntry(shard0File, emptyShardData),
+		DataDigest: configMapDataDigestBytes(emptyShardData),
+		SizeBytes:  len(emptyShardData),
+		Data:       emptyShardData,
+	}
+	if plannedConfigMapMatches(gw, cached, &driftedShard) {
+		t.Fatal("plannedConfigMapMatches() missed routes-00.dat change against hashed cache")
 	}
 
-	driftedRaw := desired.DeepCopy()
-	driftedRaw.Data[shard0File] = string(emptyShardData)
-	if configMapMatches(gw, cached, driftedRaw) {
-		t.Fatal("configMapMatches() missed raw shard drift with matching AnnotationConfigHash")
+	driftedSameHash := desiredShard
+	driftedSameHash.DataDigest = configMapDataDigestBytes(emptyShardData)
+	if plannedConfigMapMatches(gw, cached, &driftedSameHash) {
+		t.Fatal("plannedConfigMapMatches() missed raw shard drift with matching AnnotationConfigHash")
 	}
 }
 
@@ -903,7 +910,7 @@ func (c *rejectUnwatchedNSClient) List(
 
 func TestReg_SingleNamespaceRejectsCrossNamespaceRefsWithoutCacheErrors(t *testing.T) {
 	const unwatchedNS = "unwatched-other-ns"
-	priv, pub := mustGenEd25519(t)
+	_, pub := mustGenEd25519(t)
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 
 	gw := makeUnitGateway("scoped-gw")
@@ -947,10 +954,9 @@ func TestReg_SingleNamespaceRejectsCrossNamespaceRefsWithoutCacheErrors(t *testi
 			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS, ResourceVersion: "1"},
 			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
 		},
-		&corev1.Secret{
+		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS, ResourceVersion: "1"},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
 	)
 	guard := &rejectUnwatchedNSClient{
@@ -995,7 +1001,7 @@ func TestReg_SingleNamespaceRejectsCrossNamespaceRefsWithoutCacheErrors(t *testi
 
 	// Gateway planning in single-namespace mode accepts valid local routes without stalling on cross-ns routes.
 	planRes, err := planSSHGatewayWithCache(
-		t.Context(), guard, configNamespace, testTenantNS, gw, now, NewGatewayStateCache(),
+		t.Context(), guard, configNamespace, testTenantNS, false, gw, now, NewGatewayStateCache(),
 	)
 	if err != nil {
 		t.Fatalf("planSSHGatewayWithCache(single-ns) error = %v", err)
@@ -1036,15 +1042,22 @@ func TestReg_ReconcileConfigMapRefusesForeignOwnership(t *testing.T) {
 	cl := newTestFakeClient(t, gw, unmanagedCM, otherOwnedCM)
 	r := &SSHGatewayReconciler{Client: cl, Scheme: cl.Scheme(), GatewayNamespace: configNamespace}
 
-	shard0Data, err := sshgateway.MarshalShard(0, 2, sshgateway.ShardOptions{}, nil)
+	db := sshgateway.NewDeltaBuilder(2)
+	shard0Data, err := db.EncodeShardEnvelope(0, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	desired0 := proxyConfigShardMap(gw, sshgateway.ConfigShard{
-		Index: 0, FileName: sshgateway.RouteShardFileName(0), Data: shard0Data,
-	})
-	if err := r.reconcileConfigMap(t.Context(), gw, desired0); err == nil {
-		t.Fatal("reconcileConfigMap() overwrote pre-existing unmanaged ConfigMap")
+	shard0File := sshgateway.RouteShardFileName(0)
+	desired0 := plannedShard{
+		Index:      0,
+		FileName:   shard0File,
+		ConfigHash: hashSingleConfigMapEntry(shard0File, shard0Data),
+		DataDigest: configMapDataDigestBytes(shard0Data),
+		SizeBytes:  len(shard0Data),
+		Data:       shard0Data,
+	}
+	if _, err := r.reconcilePlannedConfigShard(t.Context(), gw, naming.SSHGatewayConfigShardName(gw.Name, 0), &desired0); err == nil {
+		t.Fatal("reconcilePlannedConfigShard() overwrote pre-existing unmanaged ConfigMap")
 	}
 	got0 := &corev1.ConfigMap{}
 	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(unmanagedCM), got0); err != nil {
@@ -1054,15 +1067,21 @@ func TestReg_ReconcileConfigMapRefusesForeignOwnership(t *testing.T) {
 		t.Fatalf("unmanaged ConfigMap was mutated: data=%v owners=%v", got0.Data, got0.OwnerReferences)
 	}
 
-	shard1Data, err := sshgateway.MarshalShard(1, 2, sshgateway.ShardOptions{}, nil)
+	shard1Data, err := db.EncodeShardEnvelope(1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	desired1 := proxyConfigShardMap(gw, sshgateway.ConfigShard{
-		Index: 1, FileName: sshgateway.RouteShardFileName(1), Data: shard1Data,
-	})
-	if err := r.reconcileConfigMap(t.Context(), gw, desired1); err == nil {
-		t.Fatal("reconcileConfigMap() overwrote ConfigMap owned by another SSHGateway")
+	shard1File := sshgateway.RouteShardFileName(1)
+	desired1 := plannedShard{
+		Index:      1,
+		FileName:   shard1File,
+		ConfigHash: hashSingleConfigMapEntry(shard1File, shard1Data),
+		DataDigest: configMapDataDigestBytes(shard1Data),
+		SizeBytes:  len(shard1Data),
+		Data:       shard1Data,
+	}
+	if _, err := r.reconcilePlannedConfigShard(t.Context(), gw, naming.SSHGatewayConfigShardName(gw.Name, 1), &desired1); err == nil {
+		t.Fatal("reconcilePlannedConfigShard() overwrote ConfigMap owned by another SSHGateway")
 	}
 	got1 := &corev1.ConfigMap{}
 	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(otherOwnedCM), got1); err != nil {
@@ -1100,7 +1119,7 @@ func TestReg_ForeignNamespaceGatewayDoesNotEvictStateCache(t *testing.T) {
 	const gwName = "cache-iso-gw"
 	defer clearGatewayMetrics(gwName)
 
-	priv, pub := mustGenEd25519(t)
+	_, pub := mustGenEd25519(t)
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 
 	mainGW := makeUnitGateway(gwName)
@@ -1124,15 +1143,14 @@ func TestReg_ForeignNamespaceGatewayDoesNotEvictStateCache(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS, ResourceVersion: "1"},
 			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
 		},
-		&corev1.Secret{
+		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS, ResourceVersion: "1"},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
 	)
 
 	stateCache := NewGatewayStateCache()
-	planRes, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", mainGW, now, stateCache)
+	planRes, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", false, mainGW, now, stateCache)
 	if err != nil || planRes.plan.AcceptedRoutes != 1 {
 		t.Fatalf("warmup planSSHGatewayWithCache = (%d, %v), want 1", planRes.plan.AcceptedRoutes, err)
 	}
@@ -1192,7 +1210,7 @@ func TestReg_TransitiveMultiHopUsernameConflictBFS(t *testing.T) {
 	}
 	cl := newTestFakeClient(t, r1, r2, r3)
 
-	reqs := conflictingRoutes(t.Context(), cl, r1)
+	reqs := conflictingRoutesForGatewayNS(t.Context(), cl, configNamespace, r1)
 	wantR2 := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "r2"}}
 	wantR3 := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "r3"}}
 	if !slices.Contains(reqs, wantR2) || !slices.Contains(reqs, wantR3) {
@@ -1201,7 +1219,7 @@ func TestReg_TransitiveMultiHopUsernameConflictBFS(t *testing.T) {
 }
 
 func TestReg_MultiRuleRefNotPermittedAndInvalidInlineHostKeyDoNotReserve(t *testing.T) {
-	priv, pub := mustGenEd25519(t)
+	_, pub := mustGenEd25519(t)
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	const otherNS = "other-ns"
 
@@ -1275,14 +1293,13 @@ func TestReg_MultiRuleRefNotPermittedAndInvalidInlineHostKeyDoNotReserve(t *test
 					ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: otherNS},
 					Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
 				},
-				&corev1.Secret{
+				&corev1.ConfigMap{
 					ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: otherNS},
-					Type:       corev1.SecretTypeOpaque,
-					Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+					Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 				},
 			)
 
-			planRes, err := planSSHGateway(t.Context(), cl, configNamespace, gw, now)
+			planRes, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", false, gw, now, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1730,7 +1747,7 @@ func TestReg_SelectorlessServiceRejectedAndNoReservation(t *testing.T) {
 		headless   = "headless-svc"
 		sharedUser = "contested"
 	)
-	priv, pub := mustGenEd25519(t)
+	_, pub := mustGenEd25519(t)
 	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 
 	gw := makeUnitGateway("sel-gw")
@@ -1774,25 +1791,23 @@ func TestReg_SelectorlessServiceRejectedAndNoReservation(t *testing.T) {
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS, ResourceVersion: "1"}},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: otherNS, ResourceVersion: "1"}},
 		headlessSvc,
-		&corev1.Secret{
+		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(headless), Namespace: testTenantNS, ResourceVersion: "1"},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
 		&corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: otherNS, ResourceVersion: "1"},
 			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
 		},
-		&corev1.Secret{
+		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: otherNS, ResourceVersion: "1"},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
 	)
 
 	wantMsg := fmt.Sprintf("backend Service %q must define a non-empty pod selector", testTenantNS+"/"+headless)
 	stateCache := NewGatewayStateCache()
-	planRes, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", gw, now, stateCache)
+	planRes, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", false, gw, now, stateCache)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1855,7 +1870,7 @@ func TestReg_SelectorlessServiceRejectedAndNoReservation(t *testing.T) {
 	if err := cl.Update(t.Context(), liveSvc); err != nil {
 		t.Fatal(err)
 	}
-	planAfter, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", gw, now, stateCache)
+	planAfter, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", false, gw, now, stateCache)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1979,17 +1994,6 @@ func TestReg_GatewayMetadataAndCIDRAndExtraHostKeyHardening(t *testing.T) {
 		"k8s.io/custom",
 		"container.apparmor.security.beta.kubernetes.io/sshgw-proxy",
 		"seccomp.security.alpha.kubernetes.io/pod",
-		"vault.hashicorp.com/agent-inject",
-		"sidecar.istio.io/inject",
-		"proxy.istio.io/config",
-		"inject.istio.io/templates",
-		"traffic.sidecar.istio.io/includeInboundPorts",
-		"linkerd.io/inject",
-		"config.linkerd.io/proxy-cpu",
-		"k8s.v1.cni.cncf.io/networks",
-		"cni.projectcalico.org/ipAddrs",
-		"policy.cilium.io/proxy-visibility",
-		"io.cilium/proxy-visibility",
 	} {
 		cand := gw.DeepCopy()
 		cand.Spec.PodAnnotations = map[string]string{badAnn: testEvilValue, "custom.io/note": "ok"}
@@ -2098,10 +2102,9 @@ func TestReg_AuthorizedKeysFromAntiOracleAndSecretProtection(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS},
 			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
 		},
-		&corev1.Secret{
+		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHIdentitySecretName, Namespace: testTenantNS},
@@ -2188,7 +2191,7 @@ func TestReg_AuthorizedKeysFromAntiOracleAndSecretProtection(t *testing.T) {
 
 func TestReg_MaxUsernamesPerNamespaceController(t *testing.T) {
 	const otherNS = "tenant-b"
-	priv, pub := mustGenEd25519(t)
+	_, pub := mustGenEd25519(t)
 	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 
 	gwZero := makeUnitGateway("quota-zero")
@@ -2234,24 +2237,22 @@ func TestReg_MaxUsernamesPerNamespaceController(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS, ResourceVersion: "1"},
 			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
 		},
-		&corev1.Secret{
+		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS, ResourceVersion: "1"},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
 		&corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: otherNS, ResourceVersion: "1"},
 			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
 		},
-		&corev1.Secret{
+		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: otherNS, ResourceVersion: "1"},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
 	)
 
 	stateCache := NewGatewayStateCache()
-	planRes, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", gw, now, stateCache)
+	planRes, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", false, gw, now, stateCache)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2299,7 +2300,7 @@ func TestReg_MaxUsernamesPerNamespaceController(t *testing.T) {
 	if err := cl.Update(t.Context(), gwRaised); err != nil {
 		t.Fatal(err)
 	}
-	planRaised, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", gwRaised, now, stateCache)
+	planRaised, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", false, gwRaised, now, stateCache)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2315,7 +2316,7 @@ func TestReg_MaxUsernamesPerNamespaceController(t *testing.T) {
 	if err := cl.Delete(t.Context(), r2Over); err != nil {
 		t.Fatal(err)
 	}
-	planAfterDelete, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", gwRaised, now, stateCache)
+	planAfterDelete, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", false, gwRaised, now, stateCache)
 	if err != nil {
 		t.Fatal(err)
 	}

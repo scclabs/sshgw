@@ -22,11 +22,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
-
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
+	"time"
 
 	"github.com/scclabs/sshgw/test/utils"
 )
@@ -34,29 +34,51 @@ import (
 // managerImage is the manager image built and loaded into Kind for e2e tests.
 var managerImage = "example.com/sshgw:v0.0.1"
 
-// TestE2E runs the e2e test suite to validate the solution in an isolated Kind cluster.
-//
-// To enable kubectl kuberc (use custom kubectl configurations), set: KUBECTL_KUBERC=true
-// By default, kuberc is disabled to ensure consistent test behavior across environments.
-func TestE2E(t *testing.T) {
-	RegisterFailHandler(Fail)
-	_, _ = fmt.Fprintf(GinkgoWriter, "Starting sshgw e2e test suite\n")
-	RunSpecs(t, "e2e suite")
+var (
+	setupOnce sync.Once
+	setupErr  error
+)
+
+func ensureE2ESuite(t *testing.T) {
+	t.Helper()
+	setupOnce.Do(func() {
+		if err := configureKubectlKubeRC(); err != nil {
+			setupErr = err
+			return
+		}
+		if err := verifyKindContext(); err != nil {
+			setupErr = err
+			return
+		}
+		cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", managerImage))
+		if _, err := utils.Run(cmd); err != nil {
+			setupErr = fmt.Errorf("build manager image: %w", err)
+			return
+		}
+		if err := utils.LoadImageToKindClusterWithName(managerImage); err != nil {
+			setupErr = fmt.Errorf("load manager image into Kind: %w", err)
+			return
+		}
+	})
+	if setupErr != nil {
+		t.Fatalf("e2e suite setup failed: %v", setupErr)
+	}
 }
 
-var _ = BeforeSuite(func() {
-	configureKubectlKubeRC()
-	verifyKindContext()
-
-	By("building the manager image")
-	cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", managerImage))
-	_, err := utils.Run(cmd)
-	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to build the manager image")
-
-	By("loading the manager image on Kind")
-	err = utils.LoadImageToKindClusterWithName(managerImage)
-	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the manager image into Kind")
-})
+func eventuallyE2E(t *testing.T, timeout, interval time.Duration, fn func() error) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		err := fn()
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("condition not met within %s: %v", timeout, err)
+		}
+		time.Sleep(interval)
+	}
+}
 
 func kindBinary() string {
 	if v := strings.TrimSpace(os.Getenv("KIND")); v != "" {
@@ -89,33 +111,35 @@ func makeKubeContextArg() string {
 
 // verifyKindContext refuses to run e2e tests unless the targeted context is a
 // verified isolated Kind cluster (never a shared dev or production cluster).
-func verifyKindContext() {
+func verifyKindContext() error {
 	cluster := kindClusterName()
 	kubeCtx := kindKubeContext()
-	ExpectWithOffset(1, kubeCtx).To(HavePrefix("kind-"),
-		"e2e tests must only target a kind-* kubectl context")
+	if !strings.HasPrefix(kubeCtx, "kind-") {
+		return fmt.Errorf("e2e tests must only target a kind-* kubectl context, got %q", kubeCtx)
+	}
 
-	By(fmt.Sprintf("verifying isolated Kind cluster %q (context %q)", cluster, kubeCtx))
 	clustersOut, err := utils.Run(exec.Command(kindBinary(), "get", "clusters"))
-	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to list Kind clusters")
-	ExpectWithOffset(1, utils.GetNonEmptyLines(clustersOut)).To(ContainElement(cluster),
-		fmt.Sprintf("Kind cluster %q not found; refusing to run e2e tests", cluster))
+	if err != nil {
+		return fmt.Errorf("list Kind clusters: %w", err)
+	}
+	if !slices.Contains(utils.GetNonEmptyLines(clustersOut), cluster) {
+		return fmt.Errorf("Kind cluster %q not found; refusing to run e2e tests", cluster)
+	}
 
 	contextsOut, err := utils.Run(exec.Command("kubectl", "config", "get-contexts", "-o", "name"))
-	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to list kubectl contexts")
-	ExpectWithOffset(1, utils.GetNonEmptyLines(contextsOut)).To(ContainElement(kubeCtx),
-		fmt.Sprintf("kubectl context %q not found; refusing to run e2e tests", kubeCtx))
+	if err != nil {
+		return fmt.Errorf("list kubectl contexts: %w", err)
+	}
+	if !slices.Contains(utils.GetNonEmptyLines(contextsOut), kubeCtx) {
+		return fmt.Errorf("kubectl context %q not found; refusing to run e2e tests", kubeCtx)
+	}
+	return nil
 }
 
 // Disable kubectl kuberc by default for test isolation.
-func configureKubectlKubeRC() {
+func configureKubectlKubeRC() error {
 	if os.Getenv("KUBECTL_KUBERC") != "true" {
-		By("disabling kubectl kuberc for test isolation")
-		err := os.Setenv("KUBECTL_KUBERC", "false")
-		ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to disable kubectl kuberc")
-		_, _ = fmt.Fprintf(GinkgoWriter,
-			"kubectl kuberc disabled for consistent test behavior (override with KUBECTL_KUBERC=true)\n")
-	} else {
-		_, _ = fmt.Fprintf(GinkgoWriter, "kubectl kuberc enabled (KUBECTL_KUBERC=true)\n")
+		return os.Setenv("KUBECTL_KUBERC", "false")
 	}
+	return nil
 }

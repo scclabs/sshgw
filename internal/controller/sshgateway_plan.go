@@ -18,9 +18,11 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -77,12 +79,17 @@ type parentVerdict struct {
 
 type resolvedBackend struct {
 	addr                 string
+	resolvedClusterIP    bool
 	hostKey              ssh.PublicKey
 	hostKeyErr           string
 	hostKeyInlineInvalid bool
 	externalName         bool
 	noSelector           bool
+	forbiddenTarget      bool
+	forbiddenErr         string
 	svcDep               depState
+	hasCMDep             bool
+	cmDep                depState
 	hasSecretDep         bool
 	secDep               depState
 }
@@ -152,17 +159,6 @@ func validateAllowedRoutes(listener v1.SSHListener) (labels.Selector, error) {
 	return sel, nil
 }
 
-// resolveParent works out whether route may attach to the gateway ref names.
-func resolveParent(
-	ctx context.Context,
-	c client.Reader,
-	gatewayNamespace string,
-	route *v1.SSHRoute,
-	ref v1.ParentReference,
-) (parentVerdict, error) {
-	return resolveParentScoped(ctx, c, gatewayNamespace, "", route, ref)
-}
-
 // resolveParentScoped works out whether route may attach to the gateway ref
 // names, respecting single-namespace mode when watchNamespace is non-empty.
 func resolveParentScoped(
@@ -227,7 +223,7 @@ func resolveParentScoped(
 		verdict.message = "allowedRoutes.namespaces.from=Selector is not supported in single-namespace mode"
 		return verdict, nil
 	}
-	ok, err := admits(ctx, c, listener, gw.Namespace, route.Namespace)
+	ok, err := admitsCached(ctx, c, listener, gw.Namespace, route.Namespace, watchNamespace, nil, nil, nil, nil)
 	if err != nil {
 		return parentVerdict{}, err
 	}
@@ -236,12 +232,6 @@ func resolveParentScoped(
 		verdict.message = fmt.Sprintf("the listener does not admit routes from namespace %q", route.Namespace)
 	}
 	return verdict, nil
-}
-
-// admits reports whether listener accepts routes from routeNS to a gateway in
-// gwNS. The default is Same: only routes of the gateway's namespace.
-func admits(ctx context.Context, c client.Reader, listener v1.SSHListener, gwNS, routeNS string) (bool, error) {
-	return admitsCached(ctx, c, listener, gwNS, routeNS, "", nil, nil, nil, nil)
 }
 
 func admitsCached(
@@ -310,28 +300,22 @@ func admitsCached(
 	}
 }
 
-// ownsClass reports whether the SSHGatewayClass named class is served by this
-// controller. An empty class name defaults to this controller; a missing named
-// class is not ours.
-func ownsClass(ctx context.Context, c client.Reader, class string) (bool, error) {
+// ownsClassScoped reports whether the SSHGatewayClass named class is served by
+// this controller. In single-namespace mode (watchNamespace != ""), cluster-scoped
+// SSHGatewayClass lookups are skipped and only gateways with an empty
+// gatewayClassName are owned.
+func ownsClassScoped(ctx context.Context, c client.Reader, watchNamespace, class string) (bool, error) {
 	if class == "" {
 		return true, nil
+	}
+	if watchNamespace != "" {
+		return false, nil
 	}
 	sc := &v1.SSHGatewayClass{}
 	if err := c.Get(ctx, types.NamespacedName{Name: class}, sc); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
 	return sc.Spec.ControllerName == v1.SSHGatewayControllerName, nil
-}
-
-// ownsClassScoped skips cluster-scoped SSHGatewayClass lookups in
-// single-namespace mode (watchNamespace != ""), owning only gateways with an
-// empty gatewayClassName so foreign gateway classes are never hijacked.
-func ownsClassScoped(ctx context.Context, c client.Reader, watchNamespace, class string) (bool, error) {
-	if watchNamespace != "" {
-		return class == "", nil
-	}
-	return ownsClass(ctx, c, class)
 }
 
 func routeExpiryState(route *v1.SSHRoute, now time.Time) (expired bool, expiredAt, nextExpiry time.Time) {
@@ -372,18 +356,6 @@ func isUnresolvedReason(reason string) bool {
 	}
 }
 
-// planSSHGateway plans the configuration of gw from the SSHRoutes attached to
-// it without cross-reconcile caching.
-func planSSHGateway(
-	ctx context.Context,
-	c client.Reader,
-	gatewayNamespace string,
-	gw *v1.SSHGateway,
-	now time.Time,
-) (gatewayPlanResult, error) {
-	return planSSHGatewayWithCache(ctx, c, gatewayNamespace, "", gw, now, nil)
-}
-
 // planSSHGatewayWithCache plans the configuration of gw from its attached
 // SSHRoutes, reusing resolved per-route state from stateCache whenever a route
 // retains identical (UID, Generation) (or ResourceVersion when Generation is 0)
@@ -392,6 +364,7 @@ func planSSHGatewayWithCache(
 	ctx context.Context,
 	c client.Reader,
 	gatewayNamespace, watchNamespace string,
+	legacyClusterSecretRead bool,
 	gw *v1.SSHGateway,
 	now time.Time,
 	stateCache *GatewayStateCache,
@@ -460,28 +433,30 @@ func planSSHGatewayWithCache(
 	}
 
 	memo := routePlanMemo{
-		c:                c,
-		gatewayNamespace: gatewayNamespace,
-		watchNamespace:   watchNamespace,
-		gwNamespace:      gw.Namespace,
-		now:              now,
-		listener:         listener,
-		parsedSelector:   parsedSelector,
-		gwState:          gwState,
-		depCache:         depCache,
-		changedMask:      changedMask,
-		scanGen:          scanGen,
-		nsCache:          make(map[string]admittedNS, 16),
-		backendCache:     make(map[string]resolvedBackend, min(len(routes.Items), 256)),
-		grantCache:       make(map[string][]v1.SSHReferenceGrant),
-		policyCache:      make(map[string][]v1.SSHAccessPolicy),
-		authKeysCache:    make(map[string]resolvedAuthKeys),
+		c:                       c,
+		gatewayNamespace:        gatewayNamespace,
+		watchNamespace:          watchNamespace,
+		legacyClusterSecretRead: legacyClusterSecretRead,
+		gwNamespace:             gw.Namespace,
+		now:                     now,
+		listener:                listener,
+		parsedSelector:          parsedSelector,
+		gwState:                 gwState,
+		depCache:                depCache,
+		changedMask:             changedMask,
+		scanGen:                 scanGen,
+		nsCache:                 make(map[string]admittedNS, 16),
+		backendCache:            make(map[string]resolvedBackend, min(len(routes.Items), 256)),
+		grantCache:              make(map[string][]v1.SSHReferenceGrant),
+		policyCache:             make(map[string][]v1.SSHAccessPolicy),
+		authKeysCache:           make(map[string]resolvedAuthKeys),
 	}
 	var attached []sshgateway.Route
 	if gwState == nil {
 		attached = make([]sshgateway.Route, 0, len(routes.Items))
 	}
 	var nextExpiry time.Time
+	var userExpiresAt map[string]int64
 	cachedCount := 0
 
 	for i := range routes.Items {
@@ -508,6 +483,20 @@ func planSSHGatewayWithCache(
 		if !admitted {
 			continue
 		}
+		if !futureExp.IsZero() && !expired && !route.Spec.Disabled {
+			expUnix := futureExp.Unix()
+			for j := range gwRoute.Rules {
+				if gwRoute.Rules[j].Disabled {
+					continue
+				}
+				for _, u := range gwRoute.Rules[j].Usernames {
+					if userExpiresAt == nil {
+						userExpiresAt = make(map[string]int64)
+					}
+					userExpiresAt[u] = expUnix
+				}
+			}
+		}
 		if gwState != nil {
 			gwState.builder.Set(gwRoute, version)
 		} else {
@@ -532,6 +521,7 @@ func planSSHGatewayWithCache(
 		plan := sshgateway.BuildWithOptions(attached, sshgateway.BuildOptions{
 			MaxUsernamesPerNamespace: maxUsers,
 		})
+		enrichPlanRouteEntries(&plan, userExpiresAt)
 		return gatewayPlanResult{
 			plan:              plan,
 			nextExpiry:        nextExpiry,
@@ -542,6 +532,7 @@ func planSSHGatewayWithCache(
 	// The incremental Builder re-evaluates only routes whose content or
 	// username-claim context changed and returns exactly sshgateway.Build's plan.
 	plan := gwState.builder.Commit()
+	enrichPlanRouteEntries(&plan, userExpiresAt)
 	res := gatewayPlanResult{
 		plan:              plan,
 		nextExpiry:        nextExpiry,
@@ -553,6 +544,26 @@ func planSSHGatewayWithCache(
 	changedTooLarge := updateConfigTooLargeLocked(gwState, plan.Problems)
 	stateCache.emitRouteEvents(changedTooLarge)
 	return res, nil
+}
+
+func enrichPlanRouteEntries(plan *sshgateway.Plan, userExpiresAt map[string]int64) {
+	for i := range plan.Routes {
+		e := &plan.Routes[i]
+		if host, _, err := net.SplitHostPort(e.Backend); err == nil {
+			if ip, ipErr := netip.ParseAddr(host); ipErr == nil && !ip.IsUnspecified() {
+				e.ResolvedClusterIP = true
+			}
+		}
+		if len(userExpiresAt) > 0 && len(e.Usernames) > 0 {
+			if exp, ok := userExpiresAt[e.Usernames[0]]; ok {
+				e.ExpiresAtUnix = exp
+			} else {
+				e.ExpiresAtUnix = 0
+			}
+		} else {
+			e.ExpiresAtUnix = 0
+		}
+	}
 }
 
 // builderBackendNamespaces returns collectAcceptedBackendNamespaces over the
@@ -643,22 +654,23 @@ func sortedNamespaceCounts(counts map[string]int) []string {
 }
 
 type routePlanMemo struct {
-	c                client.Reader
-	gatewayNamespace string
-	watchNamespace   string
-	gwNamespace      string
-	now              time.Time
-	listener         v1.SSHListener
-	parsedSelector   labels.Selector
-	gwState          *gatewayCachedState
-	depCache         *depLookupCache
-	changedMask      uint8
-	scanGen          uint64
-	nsCache          map[string]admittedNS
-	backendCache     map[string]resolvedBackend
-	grantCache       map[string][]v1.SSHReferenceGrant
-	policyCache      map[string][]v1.SSHAccessPolicy
-	authKeysCache    map[string]resolvedAuthKeys
+	c                       client.Reader
+	gatewayNamespace        string
+	watchNamespace          string
+	legacyClusterSecretRead bool
+	gwNamespace             string
+	now                     time.Time
+	listener                v1.SSHListener
+	parsedSelector          labels.Selector
+	gwState                 *gatewayCachedState
+	depCache                *depLookupCache
+	changedMask             uint8
+	scanGen                 uint64
+	nsCache                 map[string]admittedNS
+	backendCache            map[string]resolvedBackend
+	grantCache              map[string][]v1.SSHReferenceGrant
+	policyCache             map[string][]v1.SSHAccessPolicy
+	authKeysCache           map[string]resolvedAuthKeys
 }
 
 func (m *routePlanMemo) resolveOrCacheGatewayRoute(
@@ -700,7 +712,7 @@ func (m *routePlanMemo) resolveOrCacheGatewayRoute(
 
 	if admitted {
 		gwRoute, policyNextExpiry, err = buildGatewayRoute(
-			ctx, m.c, m.gatewayNamespace, m.watchNamespace, route, expired, expiredAt, m.now,
+			ctx, m.c, m.gatewayNamespace, m.watchNamespace, m.legacyClusterSecretRead, route, expired, expiredAt, m.now,
 			m.backendCache, m.grantCache, m.policyCache, m.authKeysCache, m.depCache, depRec,
 		)
 		if err != nil {
@@ -751,6 +763,7 @@ func buildGatewayRoute(
 	ctx context.Context,
 	c client.Reader,
 	gatewayNamespace, watchNamespace string,
+	legacyClusterSecretRead bool,
 	route *v1.SSHRoute,
 	expired bool,
 	expiredAt, now time.Time,
@@ -773,7 +786,7 @@ func buildGatewayRoute(
 		return gwRoute, time.Time{}, nil
 	}
 	rules, policyNextExpiry, err := resolveRulesDetailed(
-		ctx, c, gatewayNamespace, watchNamespace, route, now,
+		ctx, c, gatewayNamespace, watchNamespace, legacyClusterSecretRead, route, now,
 		backendCache, grantCache, policyCache, authKeysCache, depCache, depRec,
 	)
 	if err != nil {
@@ -842,6 +855,7 @@ func resolveRouteForGatewayDetailed(
 	ctx context.Context,
 	c client.Reader,
 	gatewayNamespace, watchNamespace string,
+	legacyClusterSecretRead bool,
 	route *v1.SSHRoute,
 	gw *v1.SSHGateway,
 	now time.Time,
@@ -866,7 +880,7 @@ func resolveRouteForGatewayDetailed(
 
 	policyCache := make(map[string][]v1.SSHAccessPolicy)
 	rules, _, err := resolveRulesDetailed(
-		ctx, c, gatewayNamespace, watchNamespace, route, now, nil, nil, policyCache, nil, nil, nil,
+		ctx, c, gatewayNamespace, watchNamespace, legacyClusterSecretRead, route, now, nil, nil, policyCache, nil, nil, nil,
 	)
 	if err != nil {
 		return sshgateway.Problem{}, sshgateway.Problem{}, time.Time{}, err
@@ -887,7 +901,7 @@ func resolveRouteForGatewayDetailed(
 
 	if acceptProb.Reason == "" {
 		conflictProb, contenderExpiry, err := checkUsernameConflictO1(
-			ctx, c, gatewayNamespace, watchNamespace, route, rules, gw, now,
+			ctx, c, gatewayNamespace, watchNamespace, legacyClusterSecretRead, route, rules, gw, now,
 		)
 		if err != nil {
 			return sshgateway.Problem{}, sshgateway.Problem{}, time.Time{}, err
@@ -937,7 +951,8 @@ func evaluateRouteProblems(
 	}
 
 	// At least one active rule has an unresolved ref: still evaluate local
-	// acceptance problems independently across all active rules.
+	// acceptance problems independently across all active rules via
+	// pkg/sshgateway.ValidateRouteRule / ValidateRouteInputs.
 	var acceptProb sshgateway.Problem
 	seenUsers := make(map[string]bool, len(rules))
 	for i := range rules {
@@ -946,15 +961,12 @@ func evaluateRouteProblems(
 			continue
 		}
 		if evaluateRuleRefProblem(rule).Reason == "" {
-			single := sshgateway.Route{
-				Namespace: route.Namespace,
-				Name:      route.Name,
-				Created:   route.CreationTimestamp.Time,
-				Rules:     []sshgateway.Rule{*rule},
-			}
-			if p, bad := sshgateway.ValidateRoute(single); bad && !isUnresolvedReason(p.Reason) {
-				acceptProb = p
-				break
+			if err := sshgateway.ValidateRouteRule(*rule); err != nil {
+				var ve sshgateway.RouteValidationError
+				if errors.As(err, &ve) && !isUnresolvedReason(ve.Reason) {
+					acceptProb = ve.Problem()
+					break
+				}
 			}
 			if p := trackUniqueRuleUsernames(rule.Usernames, seenUsers); p.Reason != "" {
 				acceptProb = p
@@ -962,8 +974,42 @@ func evaluateRouteProblems(
 			}
 			continue
 		}
+		if rule.AuthKeysParseError != "" {
+			acceptProb = sshgateway.Problem{Reason: sshgateway.ReasonInvalidAuthorizedKeys, Message: rule.AuthKeysParseError}
+			break
+		}
+		host, port := "placeholder.svc", sshPort
+		if rule.Backend != "" {
+			if h, pStr, err := net.SplitHostPort(rule.Backend); err == nil {
+				if p, ok := sshgateway.ParsePort(pStr); ok {
+					host, port = h, p
+				}
+			}
+		}
 		skippedAuthFrom := rule.RefNotPermitted && len(route.Spec.Rules[i].AuthorizedKeysFrom) > 0
-		if p := evaluateRuleAcceptProblem(rule, seenUsers, skippedAuthFrom); p.Reason != "" {
+		err := sshgateway.ValidateRouteInputs(sshgateway.RouteInputs{
+			Usernames:         rule.Usernames,
+			Hostname:          host,
+			Port:              port,
+			BackendUser:       rule.BackendUser,
+			AuthorizedKeys:    rule.AuthorizedKeys,
+			AuthorizedKeySets: rule.AuthorizedKeySets,
+			AllowedCIDRs:      rule.AllowedCIDRs,
+			DeniedCIDRs:       rule.DeniedCIDRs,
+			AccessPolicies:    rule.AccessPolicies,
+			HostKey:           rule.HostKey,
+			AllowEmptyKeys:    skippedAuthFrom || rule.AuthKeysSourceError != "",
+		})
+		if err != nil {
+			var ve sshgateway.RouteValidationError
+			if errors.As(err, &ve) {
+				acceptProb = ve.Problem()
+			} else {
+				acceptProb = sshgateway.Problem{Reason: sshgateway.ReasonInvalid, Message: err.Error()}
+			}
+			break
+		}
+		if p := trackUniqueRuleUsernames(rule.Usernames, seenUsers); p.Reason != "" {
 			acceptProb = p
 			break
 		}
@@ -1017,121 +1063,6 @@ func evaluateRuleRefProblem(rule *sshgateway.Rule) sshgateway.Problem {
 	return sshgateway.Problem{}
 }
 
-func evaluateRuleAcceptProblem(
-	rule *sshgateway.Rule,
-	seenUsers map[string]bool,
-	skippedAuthFrom bool,
-) sshgateway.Problem {
-	if rule.AuthKeysParseError != "" {
-		return sshgateway.Problem{Reason: sshgateway.ReasonInvalidAuthorizedKeys, Message: rule.AuthKeysParseError}
-	}
-	if !sshgateway.IsValidUsername(rule.BackendUser) {
-		return sshgateway.Problem{
-			Reason:  sshgateway.ReasonInvalid,
-			Message: fmt.Sprintf("backend username %q is invalid", rule.BackendUser),
-		}
-	}
-	allowEmptyKeys := skippedAuthFrom || rule.AuthKeysSourceError != ""
-	if p := evaluateRuleAuthKeys(rule.AuthorizedKeys, rule.AuthorizedKeySets, allowEmptyKeys); p.Reason != "" {
-		return p
-	}
-	if len(rule.Usernames) == 0 {
-		return sshgateway.Problem{Reason: sshgateway.ReasonInvalid, Message: "rule must match at least one username"}
-	}
-	if _, err := sshgateway.ParseCIDRList(rule.AllowedCIDRs); err != nil {
-		return sshgateway.Problem{Reason: sshgateway.ReasonInvalidCIDR, Message: fmt.Sprintf("source CIDR ACL: %v", err)}
-	}
-	if _, err := sshgateway.ParseCIDRList(rule.DeniedCIDRs); err != nil {
-		return sshgateway.Problem{Reason: sshgateway.ReasonInvalidCIDR, Message: fmt.Sprintf("source CIDR ACL: %v", err)}
-	}
-	for _, u := range rule.Usernames {
-		if !sshgateway.IsValidUsername(u) {
-			return sshgateway.Problem{
-				Reason:  sshgateway.ReasonInvalid,
-				Message: fmt.Sprintf("username %q is invalid", u),
-			}
-		}
-		if seenUsers[u] {
-			return sshgateway.Problem{
-				Reason:  sshgateway.ReasonUsernameConflict,
-				Message: fmt.Sprintf("duplicate username %q in route", u),
-			}
-		}
-		seenUsers[u] = true
-	}
-	return sshgateway.Problem{}
-}
-
-func evaluateRuleAuthKeys(
-	rawKeys []string,
-	keySets []sshgateway.AuthorizedKeySet,
-	skippedAuthFrom bool,
-) sshgateway.Problem {
-	if len(rawKeys) == 0 && len(keySets) == 0 {
-		if skippedAuthFrom {
-			return sshgateway.Problem{}
-		}
-		return sshgateway.Problem{
-			Reason:  sshgateway.ReasonInvalidAuthorizedKeys,
-			Message: "at least one authorized key is required",
-		}
-	}
-	if len(rawKeys) == 1 && len(keySets) == 0 {
-		if _, err := sshgateway.NormalizeAuthorizedKey(rawKeys[0]); err != nil {
-			return sshgateway.Problem{
-				Reason:  sshgateway.ReasonInvalidAuthorizedKeys,
-				Message: fmt.Sprintf("authorized key: %v", err),
-			}
-		}
-		return sshgateway.Problem{}
-	}
-	if len(rawKeys) == 0 && len(keySets) == 1 {
-		n := keySets[0].Len()
-		if n == 0 {
-			return sshgateway.Problem{
-				Reason:  sshgateway.ReasonInvalidAuthorizedKeys,
-				Message: "at least one authorized key is required",
-			}
-		}
-		if n > sshgateway.MaxAuthorizedKeysPerRule {
-			return sshgateway.Problem{
-				Reason:  sshgateway.ReasonInvalidAuthorizedKeys,
-				Message: fmt.Sprintf("authorized keys exceed maximum of %d per rule", sshgateway.MaxAuthorizedKeysPerRule),
-			}
-		}
-		return sshgateway.Problem{}
-	}
-	seen := make(map[string]struct{}, min(len(rawKeys)+len(keySets), sshgateway.MaxAuthorizedKeysPerRule))
-	for _, k := range rawKeys {
-		norm, err := sshgateway.NormalizeAuthorizedKey(k)
-		if err != nil {
-			return sshgateway.Problem{
-				Reason:  sshgateway.ReasonInvalidAuthorizedKeys,
-				Message: fmt.Sprintf("authorized key: %v", err),
-			}
-		}
-		seen[norm] = struct{}{}
-		if len(seen) > sshgateway.MaxAuthorizedKeysPerRule {
-			return sshgateway.Problem{
-				Reason:  sshgateway.ReasonInvalidAuthorizedKeys,
-				Message: fmt.Sprintf("authorized keys exceed maximum of %d per rule", sshgateway.MaxAuthorizedKeysPerRule),
-			}
-		}
-	}
-	for i := range keySets {
-		for _, k := range keySets[i].Keys() {
-			seen[k] = struct{}{}
-			if len(seen) > sshgateway.MaxAuthorizedKeysPerRule {
-				return sshgateway.Problem{
-					Reason:  sshgateway.ReasonInvalidAuthorizedKeys,
-					Message: fmt.Sprintf("authorized keys exceed maximum of %d per rule", sshgateway.MaxAuthorizedKeysPerRule),
-				}
-			}
-		}
-	}
-	return sshgateway.Problem{}
-}
-
 func maxUsernamesPerNamespace(gw *v1.SSHGateway) int {
 	if gw == nil || gw.Spec.MaxUsernamesPerNamespace == nil || *gw.Spec.MaxUsernamesPerNamespace <= 0 {
 		return 0
@@ -1143,6 +1074,7 @@ func checkUsernameConflictO1(
 	ctx context.Context,
 	c client.Reader,
 	gatewayNamespace, watchNamespace string,
+	legacyClusterSecretRead bool,
 	route *v1.SSHRoute,
 	rules []sshgateway.Rule,
 	gw *v1.SSHGateway,
@@ -1177,7 +1109,7 @@ func checkUsernameConflictO1(
 			cr := &component[i]
 			expired, expiredAt, _ := routeExpiryState(cr, now)
 			gwRoute, _, buildErr := buildGatewayRoute(
-				ctx, c, gatewayNamespace, watchNamespace, cr, expired, expiredAt, now,
+				ctx, c, gatewayNamespace, watchNamespace, legacyClusterSecretRead, cr, expired, expiredAt, now,
 				backendCache, grantCache, policyCache, authKeysCache, nil, nil,
 			)
 			if buildErr != nil {
@@ -1406,6 +1338,7 @@ func resolveRulesDetailed(
 	ctx context.Context,
 	c client.Reader,
 	gatewayNamespace, watchNamespace string,
+	legacyClusterSecretRead bool,
 	route *v1.SSHRoute,
 	now time.Time,
 	backendCache map[string]resolvedBackend,
@@ -1445,7 +1378,8 @@ func resolveRulesDetailed(
 				}
 			} else {
 				rb, refNotPermitted, err := resolveRuleBackend(
-					ctx, c, gatewayNamespace, watchNamespace, route.Namespace, bNS, ref, backendCache, grantCache, depCache, depRec,
+					ctx, c, gatewayNamespace, watchNamespace, legacyClusterSecretRead, route.Namespace, bNS, ref,
+					backendCache, grantCache, depCache, depRec,
 				)
 				if err != nil {
 					return nil, time.Time{}, err
@@ -1454,10 +1388,13 @@ func resolveRulesDetailed(
 				rule.Backend, rule.HostKey = rb.addr, rb.hostKey
 				rule.HostKeyError = rb.hostKeyErr
 				rule.HostKeyInlineInvalid = rb.hostKeyInlineInvalid
-				rule.BackendInvalid = rb.externalName || rb.noSelector
-				if rb.externalName {
+				rule.BackendInvalid = rb.externalName || rb.noSelector || rb.forbiddenTarget
+				switch {
+				case rb.forbiddenTarget:
+					rule.BackendError = rb.forbiddenErr
+				case rb.externalName:
 					rule.BackendError = fmt.Sprintf("backend Service %q has unsupported type ExternalName", rule.BackendRef)
-				} else if rb.noSelector {
+				case rb.noSelector:
 					rule.BackendError = fmt.Sprintf("backend Service %q must define a non-empty pod selector", rule.BackendRef)
 				}
 				if !refNotPermitted {
@@ -1477,7 +1414,7 @@ func resolveRulesDetailed(
 		}
 		if !rule.RefNotPermitted && len(r.AuthorizedKeysFrom) > 0 {
 			keySets, srcErr, parseErr, err := resolveAuthorizedKeysFrom(
-				ctx, c, route.Namespace, r.AuthorizedKeysFrom, authKeysCache, depCache, depRec,
+				ctx, c, gatewayNamespace, legacyClusterSecretRead, route.Namespace, r.AuthorizedKeysFrom, authKeysCache, depCache, depRec,
 			)
 			if err != nil {
 				return nil, time.Time{}, err
@@ -1602,7 +1539,9 @@ func resolveRuleAccessPolicies(
 func resolveRuleBackend(
 	ctx context.Context,
 	c client.Reader,
-	gatewayNamespace, watchNamespace, routeNS, targetNS string,
+	gatewayNamespace, watchNamespace string,
+	legacyClusterSecretRead bool,
+	routeNS, targetNS string,
 	ref v1.SSHBackendRef,
 	backendCache map[string]resolvedBackend,
 	grantCache map[string][]v1.SSHReferenceGrant,
@@ -1627,24 +1566,27 @@ func resolveRuleBackend(
 		}
 	}
 	svcKey := types.NamespacedName{Namespace: targetNS, Name: ref.Name}
-	secKey := types.NamespacedName{Namespace: targetNS, Name: naming.SSHHostKeySecret(ref.Name)}
+	hostKeyObj := types.NamespacedName{Namespace: targetNS, Name: naming.SSHHostKeySecret(ref.Name)}
 	if ref.HostKey == "" && backendCache != nil {
 		cacheKey := targetNS + "/" + ref.Name + ":" + strconv.Itoa(int(port))
 		if rb, hit := backendCache[cacheKey]; hit {
 			depRec.add(depKindService, svcKey, rb.svcDep)
+			if rb.hasCMDep {
+				depRec.add(depKindConfigMap, hostKeyObj, rb.cmDep)
+			}
 			if rb.hasSecretDep {
-				depRec.add(depKindSecret, secKey, rb.secDep)
+				depRec.add(depKindSecret, hostKeyObj, rb.secDep)
 			}
 			return rb, false, nil
 		}
-		rb, err := resolveBackend(ctx, c, targetNS, ref, depCache, depRec)
+		rb, err := resolveBackend(ctx, c, targetNS, ref, legacyClusterSecretRead, depCache, depRec)
 		if err != nil {
 			return resolvedBackend{}, false, err
 		}
 		backendCache[cacheKey] = rb
 		return rb, false, nil
 	}
-	rb, err := resolveBackend(ctx, c, targetNS, ref, depCache, depRec)
+	rb, err := resolveBackend(ctx, c, targetNS, ref, legacyClusterSecretRead, depCache, depRec)
 	if err != nil {
 		return resolvedBackend{}, false, err
 	}
@@ -1703,10 +1645,6 @@ func isReferencePermitted(
 	return false, nil
 }
 
-func grantMatches(grant *v1.SSHReferenceGrant, fromNS, svcName string) bool {
-	return grantMatchesRef(grant, fromNS, svcName, "", 0)
-}
-
 func grantMatchesRef(grant *v1.SSHReferenceGrant, fromNS, svcName, backendUser string, port int32) bool {
 	if !grant.DeletionTimestamp.IsZero() {
 		return false
@@ -1742,6 +1680,8 @@ func grantMatchesRef(grant *v1.SSHReferenceGrant, fromNS, svcName, backendUser s
 func resolveAuthorizedKeysFrom(
 	ctx context.Context,
 	c client.Reader,
+	gatewayNamespace string,
+	legacyClusterSecretRead bool,
 	routeNS string,
 	sources []v1.SSHAuthorizedKeysSource,
 	authKeysCache map[string]resolvedAuthKeys,
@@ -1750,7 +1690,9 @@ func resolveAuthorizedKeysFrom(
 ) ([]sshgateway.AuthorizedKeySet, string, string, error) {
 	sets := make([]sshgateway.AuthorizedKeySet, 0, len(sources))
 	for _, src := range sources {
-		res, err := loadAuthorizedKeysSource(ctx, c, routeNS, src, authKeysCache, depCache, depRec)
+		res, err := loadAuthorizedKeysSource(
+			ctx, c, gatewayNamespace, legacyClusterSecretRead, routeNS, src, authKeysCache, depCache, depRec,
+		)
 		if err != nil {
 			return nil, "", "", err
 		}
@@ -1765,6 +1707,8 @@ func resolveAuthorizedKeysFrom(
 func loadAuthorizedKeysSource(
 	ctx context.Context,
 	c client.Reader,
+	gatewayNamespace string,
+	legacyClusterSecretRead bool,
 	routeNS string,
 	src v1.SSHAuthorizedKeysSource,
 	authKeysCache map[string]resolvedAuthKeys,
@@ -1791,6 +1735,9 @@ func loadAuthorizedKeysSource(
 		return resolvedAuthKeys{sourceErr: fmt.Sprintf("%s name must not be empty", kind)}, nil
 	}
 	if !hasCM && isProtectedGatewaySecretName(name) {
+		return resolvedAuthKeys{sourceErr: secretAuthKeysNotFoundMsg}, nil
+	}
+	if !hasCM && !legacyClusterSecretRead && routeNS != gatewayNamespace {
 		return resolvedAuthKeys{sourceErr: secretAuthKeysNotFoundMsg}, nil
 	}
 	if dataKey == "" {
@@ -1897,19 +1844,49 @@ func fetchAuthorizedKeysData(
 	return string(val), "", true, st, nil
 }
 
-// resolveBackend finds the Service ref names in namespace and the host key of
-// the sshd behind it. ExternalName Services are rejected to prevent CNAME/SSRF
-// cross-namespace or external redirection. When ref.HostKey is provided, it is
-// parsed directly as an OpenSSH public key without looking up <service>-hostkey.
+func isProtectedBackendService(svc *corev1.Service) bool {
+	if svc == nil {
+		return false
+	}
+	if svc.Namespace == "default" && svc.Name == "kubernetes" {
+		return true
+	}
+	if svc.Labels[naming.LabelManagedBy] == naming.ManagedBy {
+		return true
+	}
+	if svc.Labels["control-plane"] == "controller-manager" {
+		return true
+	}
+	if comp := svc.Labels[naming.LabelComponent]; comp == "controller-manager" || comp == "gateway" || comp == "metrics" {
+		return true
+	}
+	return false
+}
+
+// resolveBackend finds the Service ref names in namespace and the host public
+// key of the sshd behind it. ExternalName Services, selector-less Services,
+// default/kubernetes, and gateway/controller Services are rejected to prevent
+// SSRF and control-plane loopback. When ref.HostKey is provided, it is parsed
+// directly as an OpenSSH public key without looking up <service>-hostkey.
+// Otherwise, <service>-hostkey ConfigMap (keys host_public_keys or
+// ssh_host_ed25519_key) is preferred, falling back to <service>-hostkey Secret
+// only when legacyClusterSecretRead is true. Private key PEMs are never accepted.
 func resolveBackend(
 	ctx context.Context,
 	c client.Reader,
 	namespace string,
 	ref v1.SSHBackendRef,
+	legacyClusterSecretRead bool,
 	depCache *depLookupCache,
 	depRec *routeDepRecorder,
 ) (resolvedBackend, error) {
 	svcKey := types.NamespacedName{Namespace: namespace, Name: ref.Name}
+	if namespace == "default" && ref.Name == "kubernetes" {
+		return resolvedBackend{
+			forbiddenTarget: true,
+			forbiddenErr:    `backend Service "default/kubernetes" is forbidden`,
+		}, nil
+	}
 	svc := &corev1.Service{}
 	if err := c.Get(ctx, svcKey, svc); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -1925,6 +1902,7 @@ func resolveBackend(
 	noSelector := len(svc.Spec.Selector) == 0
 	svcSt := depState{
 		rv:           svc.ResourceVersion,
+		clusterIP:    svc.Spec.ClusterIP,
 		externalName: svc.Spec.Type == corev1.ServiceTypeExternalName,
 		noSelector:   noSelector,
 	}
@@ -1932,6 +1910,13 @@ func resolveBackend(
 		depCache.services[svcKey] = svcSt
 	}
 	depRec.add(depKindService, svcKey, svcSt)
+	if isProtectedBackendService(svc) {
+		return resolvedBackend{
+			forbiddenTarget: true,
+			forbiddenErr:    fmt.Sprintf("backend Service %q is a protected gateway or controller Service", svcKey.String()),
+			svcDep:          svcSt,
+		}, nil
+	}
 	if svc.Spec.Type == corev1.ServiceTypeExternalName {
 		return resolvedBackend{externalName: true, svcDep: svcSt}, nil
 	}
@@ -1943,51 +1928,133 @@ func resolveBackend(
 	if port == 0 {
 		port = sshPort
 	}
-	addr := net.JoinHostPort(svc.Name+"."+namespace+".svc", strconv.Itoa(int(port)))
+	var addr string
+	var resolvedClusterIP bool
+	if ip, err := netip.ParseAddr(svc.Spec.ClusterIP); err == nil && !ip.IsUnspecified() {
+		addr = net.JoinHostPort(ip.String(), strconv.Itoa(int(port)))
+		resolvedClusterIP = true
+	} else {
+		addr = net.JoinHostPort(svc.Name+"."+namespace+".svc", strconv.Itoa(int(port)))
+	}
 
 	if ref.HostKey != "" {
 		key, err := sshgateway.ParsePublicKey(ref.HostKey)
 		if err != nil {
 			return resolvedBackend{
 				addr:                 addr,
+				resolvedClusterIP:    resolvedClusterIP,
 				hostKeyErr:           fmt.Sprintf("inline hostKey is invalid: %v", err),
 				hostKeyInlineInvalid: true,
 				svcDep:               svcSt,
 			}, nil
 		}
-		return resolvedBackend{addr: addr, hostKey: key, svcDep: svcSt}, nil
+		return resolvedBackend{addr: addr, resolvedClusterIP: resolvedClusterIP, hostKey: key, svcDep: svcSt}, nil
 	}
 
-	secKey := types.NamespacedName{Namespace: namespace, Name: naming.SSHHostKeySecret(svc.Name)}
+	hostKeyObj := types.NamespacedName{Namespace: namespace, Name: naming.SSHHostKeySecret(svc.Name)}
+	cm := &corev1.ConfigMap{}
+	if err := c.Get(ctx, hostKeyObj, cm); err == nil {
+		cmSt := depState{rv: cm.ResourceVersion}
+		if depCache != nil {
+			depCache.configMaps[hostKeyObj] = cmSt
+		}
+		depRec.add(depKindConfigMap, hostKeyObj, cmSt)
+		raw := cm.Data[naming.HostPublicKeysDataKey]
+		if raw == "" {
+			raw = cm.Data[sshgateway.SSHHostKeyKey]
+		}
+		key, parseErr := sshgateway.ParseHostKey([]byte(raw))
+		if parseErr != nil {
+			return resolvedBackend{
+				addr:              addr,
+				resolvedClusterIP: resolvedClusterIP,
+				hostKeyErr:        fmt.Sprintf("backend host key ConfigMap %q is invalid: %v", cm.Name, parseErr),
+				svcDep:            svcSt,
+				hasCMDep:          true,
+				cmDep:             cmSt,
+			}, nil
+		}
+		return resolvedBackend{
+			addr:              addr,
+			resolvedClusterIP: resolvedClusterIP,
+			hostKey:           key,
+			svcDep:            svcSt,
+			hasCMDep:          true,
+			cmDep:             cmSt,
+		}, nil
+	} else if !apierrors.IsNotFound(err) {
+		return resolvedBackend{}, err
+	}
+
+	cmSt := depState{missing: true}
+	if depCache != nil {
+		depCache.configMaps[hostKeyObj] = cmSt
+	}
+	depRec.add(depKindConfigMap, hostKeyObj, cmSt)
+
+	if !legacyClusterSecretRead {
+		return resolvedBackend{
+			addr:              addr,
+			resolvedClusterIP: resolvedClusterIP,
+			svcDep:            svcSt,
+			hasCMDep:          true,
+			cmDep:             cmSt,
+		}, nil
+	}
+
 	sec := &corev1.Secret{}
-	if err := c.Get(ctx, secKey, sec); err != nil {
+	if err := c.Get(ctx, hostKeyObj, sec); err != nil {
 		if apierrors.IsNotFound(err) {
 			secSt := depState{missing: true}
 			if depCache != nil {
-				depCache.secrets[secKey] = secSt
+				depCache.secrets[hostKeyObj] = secSt
 			}
-			depRec.add(depKindSecret, secKey, secSt)
-			return resolvedBackend{addr: addr, svcDep: svcSt, hasSecretDep: true, secDep: secSt}, nil
+			depRec.add(depKindSecret, hostKeyObj, secSt)
+			return resolvedBackend{
+				addr:              addr,
+				resolvedClusterIP: resolvedClusterIP,
+				svcDep:            svcSt,
+				hasCMDep:          true,
+				cmDep:             cmSt,
+				hasSecretDep:      true,
+				secDep:            secSt,
+			}, nil
 		}
 		return resolvedBackend{}, err
 	}
 	secSt := depState{rv: sec.ResourceVersion}
 	if depCache != nil {
-		depCache.secrets[secKey] = secSt
+		depCache.secrets[hostKeyObj] = secSt
 	}
-	depRec.add(depKindSecret, secKey, secSt)
+	depRec.add(depKindSecret, hostKeyObj, secSt)
 
-	key, err := sshgateway.ParseHostKey(sec.Data[sshgateway.SSHHostKeyKey])
+	rawSec := sec.Data[naming.HostPublicKeysDataKey]
+	if len(rawSec) == 0 {
+		rawSec = sec.Data[sshgateway.SSHHostKeyKey]
+	}
+	key, err := sshgateway.ParseHostKey(rawSec)
 	if err != nil {
 		return resolvedBackend{
-			addr:         addr,
-			hostKeyErr:   fmt.Sprintf("backend host key Secret %q is invalid: %v", sec.Name, err),
-			svcDep:       svcSt,
-			hasSecretDep: true,
-			secDep:       secSt,
+			addr:              addr,
+			resolvedClusterIP: resolvedClusterIP,
+			hostKeyErr:        fmt.Sprintf("backend host key Secret %q is invalid: %v", sec.Name, err),
+			svcDep:            svcSt,
+			hasCMDep:          true,
+			cmDep:             cmSt,
+			hasSecretDep:      true,
+			secDep:            secSt,
 		}, nil
 	}
-	return resolvedBackend{addr: addr, hostKey: key, svcDep: svcSt, hasSecretDep: true, secDep: secSt}, nil
+	return resolvedBackend{
+		addr:              addr,
+		resolvedClusterIP: resolvedClusterIP,
+		hostKey:           key,
+		svcDep:            svcSt,
+		hasCMDep:          true,
+		cmDep:             cmSt,
+		hasSecretDep:      true,
+		secDep:            secSt,
+	}, nil
 }
 
 // setSSHCondition sets one condition, keeping its transition time when the status is unchanged.
@@ -2003,12 +2070,14 @@ func setSSHCondition(
 	})
 }
 
-// routesForBackend returns all SSHRoutes referencing obj (Service or
-// <service>-hostkey Secret) via indexRouteBackend, filtering out cross-namespace
-// routes not authorized by any SSHReferenceGrant in obj's namespace.
+// routesForBackend returns all SSHRoutes referencing obj (Service,
+// <service>-hostkey ConfigMap, or legacy <service>-hostkey Secret) via
+// indexRouteBackend, filtering out cross-namespace routes not authorized by
+// any SSHReferenceGrant in obj's namespace.
 func routesForBackend(ctx context.Context, c client.Reader, obj client.Object) []v1.SSHRoute {
 	svcName := obj.GetName()
-	if _, isSecret := obj.(*corev1.Secret); isSecret {
+	switch obj.(type) {
+	case *corev1.Secret, *corev1.ConfigMap:
 		trimmed, ok := strings.CutSuffix(svcName, hostKeySecretSuffix)
 		if !ok {
 			return nil
@@ -2072,12 +2141,6 @@ func routePermittedForBackend(route *v1.SSHRoute, targetNS, svcName string, gran
 		}
 	}
 	return false
-}
-
-// backendRequests requests reconciles for SSHRoutes referencing obj as a
-// backend and any username-conflicting siblings.
-func backendRequests(ctx context.Context, c client.Reader, obj client.Object) []reconcile.Request {
-	return backendRequestsForGatewayNS(ctx, c, "", obj)
 }
 
 func backendRequestsForGatewayNS(
@@ -2149,6 +2212,21 @@ func routesForSecret(ctx context.Context, c client.Reader, obj client.Object) []
 		}
 	}
 	return out
+}
+
+// routesForConfigMap returns all SSHRoutes referencing obj as either a backend
+// <service>-hostkey ConfigMap or an authorizedKeysFrom ConfigMap, deduplicated.
+func routesForConfigMap(ctx context.Context, c client.Reader, obj client.Object) []v1.SSHRoute {
+	return routesForSecret(ctx, c, obj)
+}
+
+func configMapRouteRequests(
+	ctx context.Context,
+	c client.Reader,
+	gatewayNamespace string,
+	obj client.Object,
+) []reconcile.Request {
+	return requestsWithConflictingRoutesScoped(ctx, c, gatewayNamespace, routesForConfigMap(ctx, c, obj))
 }
 
 func secretRouteRequests(
@@ -2574,12 +2652,6 @@ func routesForNamespaceUpdate(
 		return nil
 	}
 	return requestsWithConflictingRoutesScoped(ctx, c, gatewayNamespace, list.Items)
-}
-
-// conflictingRoutes requests reconciles for other SSHRoutes sharing a username
-// with any of routeObjs (e.g. both ObjectOld and ObjectNew on UpdateEvent).
-func conflictingRoutes(ctx context.Context, c client.Reader, routeObjs ...client.Object) []reconcile.Request {
-	return conflictingRoutesForGatewayNS(ctx, c, "", routeObjs...)
 }
 
 func conflictingRoutesForGatewayNS(

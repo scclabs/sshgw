@@ -17,13 +17,12 @@ limitations under the License.
 package controller
 
 import (
+	"fmt"
+	"net/netip"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -45,7 +44,7 @@ const (
 )
 
 func TestSSHAccessPolicySameCrossAndServiceScoping(t *testing.T) {
-	priv, pub, err := sshgateway.GenerateEd25519()
+	_, pub, err := sshgateway.GenerateEd25519()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,22 +87,18 @@ func TestSSHAccessPolicySameCrossAndServiceScoping(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: testPolicySvcShared, Namespace: nsB},
 			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testPolicySvcShared}},
 		},
-		&corev1.Secret{
+		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testLabelApp), Namespace: nsA},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
-		&corev1.Secret{
+		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testPolicySvcOther), Namespace: nsA},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
-		&corev1.Secret{
+		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testPolicySvcShared), Namespace: nsB},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
-		// Cross-ns grant allowing nsA -> nsB/shared.
 		&v1.SSHReferenceGrant{
 			ObjectMeta: metav1.ObjectMeta{Name: "allow-a", Namespace: nsB},
 			Spec: v1.SSHReferenceGrantSpec{
@@ -115,7 +110,6 @@ func TestSSHAccessPolicySameCrossAndServiceScoping(t *testing.T) {
 				}},
 			},
 		},
-		// Namespace-wide AllowList on nsA + Service-scoped DenyOnly on nsA/app + disabled policy.
 		&v1.SSHAccessPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: "01-ns-allow", Namespace: nsA},
 			Spec: v1.SSHAccessPolicySpec{
@@ -140,7 +134,6 @@ func TestSSHAccessPolicySameCrossAndServiceScoping(t *testing.T) {
 				Disabled: true,
 			},
 		},
-		// Target-namespace policy on nsB MUST apply to cross-ns route from nsA -> nsB/shared.
 		&v1.SSHAccessPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: "nsb-strict", Namespace: nsB},
 			Spec: v1.SSHAccessPolicySpec{
@@ -183,7 +176,7 @@ func TestSSHAccessPolicySameCrossAndServiceScoping(t *testing.T) {
 		},
 	)
 
-	res, err := planSSHGateway(t.Context(), cl, configNamespace, gw, now)
+	res, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", false, gw, now, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,18 +187,15 @@ func TestSSHAccessPolicySameCrossAndServiceScoping(t *testing.T) {
 	for _, r := range res.plan.Routes {
 		byUser[r.Usernames[0]] = r
 	}
-	// uapp: gets both 01-ns-allow AND 02-app-deny (not 03-disabled).
 	if got := byUser["uapp"].AccessPolicies; len(got) != 2 ||
 		!got[0].AllowListMode || !slices.Equal(got[0].AllowedCIDRs, []string{testPolicyCIDR24}) ||
 		got[1].AllowListMode || !slices.Equal(got[1].DeniedCIDRs, []string{testPolicyDenyCIDR32}) {
 		t.Fatalf("uapp policies = %+v", got)
 	}
-	// uother: gets only 01-ns-allow (02-app-deny targets "app" only).
 	if got := byUser["uother"].AccessPolicies; len(got) != 1 ||
 		!got[0].AllowListMode || !slices.Equal(got[0].AllowedCIDRs, []string{testPolicyCIDR24}) {
 		t.Fatalf("uother policies = %+v", got)
 	}
-	// ucross: backend is in nsB -> enforces nsB's nsb-strict, NOT nsA's policy!
 	if got := byUser["ucross"].AccessPolicies; len(got) != 1 ||
 		!got[0].AllowListMode || !slices.Equal(got[0].AllowedCIDRs, []string{"198.51.100.0/24"}) {
 		t.Fatalf("ucross policies = %+v", got)
@@ -213,7 +203,7 @@ func TestSSHAccessPolicySameCrossAndServiceScoping(t *testing.T) {
 }
 
 func TestSSHAccessPolicyExpiryFailClosedAndCacheInvalidation(t *testing.T) {
-	priv, pub, err := sshgateway.GenerateEd25519()
+	_, pub, err := sshgateway.GenerateEd25519()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,10 +260,9 @@ func TestSSHAccessPolicyExpiryFailClosedAndCacheInvalidation(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: testLabelApp, Namespace: ns, ResourceVersion: "2"},
 			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testLabelApp}},
 		},
-		&corev1.Secret{
+		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testLabelApp), Namespace: ns, ResourceVersion: "3"},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
 		pol,
 		route,
@@ -281,24 +270,38 @@ func TestSSHAccessPolicyExpiryFailClosedAndCacheInvalidation(t *testing.T) {
 
 	cache := NewGatewayStateCache()
 
-	// Before expiry: active temporary CIDR present and nextExpiry recorded.
-	res1, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", gw, t0, cache)
+	res1, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", false, gw, t0, cache)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !res1.nextExpiry.Equal(expAt) {
 		t.Fatalf("nextExpiry = %v, want %v", res1.nextExpiry, expAt)
 	}
-	shards1, err := cache.MarshalShardsCached(gw.Name, res1.plan, sshgateway.DefaultMaxShardBytes)
+	shards1, err := cache.planShardsHinted(gw.Name, res1.plan, res1.shardHint, sshgateway.DefaultMaxShardBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(shards1[0].Data), "\nP\t0\t198.51.100.8/32\t\n") {
-		t.Fatalf("before expiry shard missing active CIDR:\n%s", shards1[0].Data)
+	raw1, err := shards1[0].Materialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uncomp1, err := sshgateway.DecompressShardEnvelope(raw1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs1, err := sshgateway.OpenBinaryShard(uncomp1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot1, ok := bs1.LookupUser(testAliceUser)
+	if !ok {
+		t.Fatalf("before expiry expected %s in binary shard", testAliceUser)
+	}
+	if allowed, _ := bs1.CheckACL(slot1, netip.MustParseAddr("198.51.100.8"), t0.Unix()); !allowed {
+		t.Fatalf("before expiry expected 198.51.100.8 allowed")
 	}
 
-	// Still before expiry (cache hit): nextExpiry MUST still be preserved!
-	resHit, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", gw, t0.Add(10*time.Second), cache)
+	resHit, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", false, gw, t0.Add(10*time.Second), cache)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,20 +309,35 @@ func TestSSHAccessPolicyExpiryFailClosedAndCacheInvalidation(t *testing.T) {
 		t.Fatalf("cache-hit nextExpiry = %v, want %v", resHit.nextExpiry, expAt)
 	}
 
-	// After expiry (ResourceVersion unchanged!): cache MUST invalidate and emit fail-closed NONE!
-	res2, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", gw, expAt.Add(time.Second), cache)
+	res2, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", false, gw, expAt.Add(time.Second), cache)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !res2.nextExpiry.IsZero() {
 		t.Fatalf("after expiry nextExpiry = %v, want zero", res2.nextExpiry)
 	}
-	shards2, err := cache.MarshalShardsCached(gw.Name, res2.plan, sshgateway.DefaultMaxShardBytes)
+	shards2, err := cache.planShardsHinted(gw.Name, res2.plan, res2.shardHint, sshgateway.DefaultMaxShardBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(shards2[0].Data), "\nP\t0\tNONE\t\n") {
-		t.Fatalf("after expiry shard must fail closed with NONE:\n%s", shards2[0].Data)
+	raw2, err := shards2[0].Materialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uncomp2, err := sshgateway.DecompressShardEnvelope(raw2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs2, err := sshgateway.OpenBinaryShard(uncomp2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot2, ok := bs2.LookupUser(testAliceUser)
+	if !ok {
+		t.Fatalf("after expiry expected %s in binary shard", testAliceUser)
+	}
+	if allowed, _ := bs2.CheckACL(slot2, netip.MustParseAddr("198.51.100.8"), expAt.Add(time.Second).Unix()); allowed {
+		t.Fatalf("after expiry expected 198.51.100.8 denied (fail closed)")
 	}
 }
 
@@ -387,14 +405,12 @@ func TestSSHGatewayAllowedDeniedCIDRsAndRateLimitValidation(t *testing.T) {
 		t.Fatalf("unexpected validated cfg: %+v", cfg)
 	}
 
-	// Native proxy uses dedicated HTTP /healthz & /readyz probes, so no HOST_IP Downward API env is needed.
 	deploy := proxyDeployment(validGW, naming.SSHGatewayName(validGW.Name), testGatewayImage, cfg, "hk", "hash")
 	if len(deploy.Spec.Template.Spec.Containers[0].Env) != 0 {
 		t.Fatalf("native proxy deployment should have no Env vars, got: %+v",
 			deploy.Spec.Template.Spec.Containers[0].Env)
 	}
 
-	// Invalid cases.
 	badCases := []struct {
 		name       string
 		mutate     func(*v1.SSHGateway)
@@ -453,125 +469,182 @@ func TestSSHGatewayAllowedDeniedCIDRsAndRateLimitValidation(t *testing.T) {
 	}
 }
 
-var _ = Describe("SSHAccessPolicy and Gateway CIDR/RateLimit", func() {
-	It("enforces CEL validation and hot-reloads policies, gateway CIDRs, and rateLimit into routes-00.dat", func() {
-		const (
-			gwName = "ap-gw"
-			nsName = "ap-tenant"
-		)
-		Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}})).To(Succeed())
+func TestSSHAccessPolicyAndGatewayCIDRRateLimitEnvtest(t *testing.T) {
+	ensureEnvTest(t)
+	const (
+		gwName = "ap-gw"
+		nsName = "ap-tenant"
+	)
+	if err := k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}}); err != nil {
+		t.Fatalf("create ns: %v", err)
+	}
 
-		// CEL must reject DenyOnly with allowedCIDRs.
-		badPol := &v1.SSHAccessPolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: "cel-bad", Namespace: nsName},
-			Spec: v1.SSHAccessPolicySpec{
-				Mode:         v1.SSHAccessPolicyModeDenyOnly,
-				AllowedCIDRs: []v1.SSHAccessPolicyCIDR{{CIDR: "10.0.0.0/8"}},
+	badPol := &v1.SSHAccessPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "cel-bad", Namespace: nsName},
+		Spec: v1.SSHAccessPolicySpec{
+			Mode:         v1.SSHAccessPolicyModeDenyOnly,
+			AllowedCIDRs: []v1.SSHAccessPolicyCIDR{{CIDR: "10.0.0.0/8"}},
+		},
+	}
+	if err := k8sClient.Create(ctx, badPol); err == nil {
+		t.Fatalf("expected CEL to reject DenyOnly with allowedCIDRs")
+	}
+
+	_, pub, err := sshgateway.GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gw := &v1.SSHGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: gwName, Namespace: configNamespace},
+		Spec: v1.SSHGatewaySpec{
+			Listeners: []v1.SSHListener{{
+				Name:          sshPortName,
+				Port:          2222,
+				AllowedRoutes: &v1.AllowedRoutes{Namespaces: &v1.RouteNamespaces{From: v1.RouteNamespacesAll}},
+			}},
+			ServiceType:  corev1.ServiceTypeClusterIP,
+			AllowedCIDRs: []string{testPolicyCIDR24},
+			DeniedCIDRs:  []string{"203.0.113.250/32"},
+			RateLimit: &v1.SSHGatewayRateLimitSpec{
+				Enabled:        true,
+				MaxConnections: 12,
+				Window:         &metav1.Duration{Duration: 45 * time.Second},
+				MaxTrackedIPs:  2048,
+				IgnoreIPs:      []string{testPolicyIgnoreIP},
 			},
+		},
+	}
+	if err := k8sClient.Create(ctx, gw); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = k8sClient.Delete(ctx, gw) })
+
+	if err := k8sClient.Create(ctx, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: testLabelApp, Namespace: nsName},
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{testLabelApp: testLabelApp},
+			Ports:    []corev1.ServicePort{{Port: 22}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := k8sClient.Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      naming.SSHHostKeySecret(testLabelApp),
+			Namespace: nsName,
+			Labels:    map[string]string{naming.LabelHostKeys: boolTrueString},
+		},
+		Data: map[string]string{naming.HostPublicKeysDataKey: pub},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	route := &v1.SSHRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "app-route", Namespace: nsName},
+		Spec: v1.SSHRouteSpec{
+			ParentRefs: []v1.ParentReference{{Name: gwName}},
+			Rules: []v1.SSHRouteRule{{
+				Matches:        []v1.SSHRouteMatch{{Username: "apuser"}},
+				AuthorizedKeys: []string{pub},
+				BackendRefs:    []v1.SSHBackendRef{{Name: testLabelApp, Username: testLabelApp}},
+			}},
+		},
+	}
+	if err := k8sClient.Create(ctx, route); err != nil {
+		t.Fatal(err)
+	}
+
+	pol := &v1.SSHAccessPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "ns-lock", Namespace: nsName},
+		Spec: v1.SSHAccessPolicySpec{
+			Mode: v1.SSHAccessPolicyModeAllowList,
+			AllowedCIDRs: []v1.SSHAccessPolicyCIDR{
+				{CIDR: "203.0.113.10/32", Comment: "office"},
+			},
+			DeniedCIDRs: []v1.SSHAccessPolicyCIDR{
+				{CIDR: testPolicyDenyCIDR32},
+			},
+		},
+	}
+	if err := k8sClient.Create(ctx, pol); err != nil {
+		t.Fatal(err)
+	}
+
+	eventually(t, func() error {
+		gotPol := &v1.SSHAccessPolicy{}
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: nsName, Name: "ns-lock"}, gotPol); err != nil {
+			return err
 		}
-		Expect(k8sClient.Create(ctx, badPol)).NotTo(Succeed())
-
-		priv, pub, err := sshgateway.GenerateEd25519()
-		Expect(err).NotTo(HaveOccurred())
-
-		gw := &v1.SSHGateway{
-			ObjectMeta: metav1.ObjectMeta{Name: gwName, Namespace: configNamespace},
-			Spec: v1.SSHGatewaySpec{
-				Listeners: []v1.SSHListener{{
-					Name:          sshPortName,
-					Port:          2222,
-					AllowedRoutes: &v1.AllowedRoutes{Namespaces: &v1.RouteNamespaces{From: v1.RouteNamespacesAll}},
-				}},
-				ServiceType:  corev1.ServiceTypeClusterIP,
-				AllowedCIDRs: []string{testPolicyCIDR24},
-				DeniedCIDRs:  []string{"203.0.113.250/32"},
-				RateLimit: &v1.SSHGatewayRateLimitSpec{
-					Enabled:        true,
-					MaxConnections: 12,
-					Window:         &metav1.Duration{Duration: 45 * time.Second},
-					MaxTrackedIPs:  2048,
-					IgnoreIPs:      []string{testPolicyIgnoreIP},
-				},
-			},
+		cond := meta.FindStatusCondition(gotPol.Status.Conditions, v1.SSHConditionAccepted)
+		if gotPol.Status.ActiveAllowedCIDRs != 1 || gotPol.Status.ActiveDeniedCIDRs != 1 || cond == nil || cond.Status != metav1.ConditionTrue {
+			return fmt.Errorf("policy status not ready: %+v", gotPol.Status)
 		}
-		Expect(k8sClient.Create(ctx, gw)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, gw) })
-
-		Expect(k8sClient.Create(ctx, &corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{Name: testLabelApp, Namespace: nsName},
-			Spec: corev1.ServiceSpec{
-				Selector: map[string]string{testLabelApp: testLabelApp},
-				Ports:    []corev1.ServicePort{{Port: 22}},
-			},
-		})).To(Succeed())
-		Expect(k8sClient.Create(ctx, &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testLabelApp), Namespace: nsName},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
-		})).To(Succeed())
-
-		route := &v1.SSHRoute{
-			ObjectMeta: metav1.ObjectMeta{Name: "app-route", Namespace: nsName},
-			Spec: v1.SSHRouteSpec{
-				ParentRefs: []v1.ParentReference{{Name: gwName}},
-				Rules: []v1.SSHRouteRule{{
-					Matches:        []v1.SSHRouteMatch{{Username: "apuser"}},
-					AuthorizedKeys: []string{pub},
-					BackendRefs:    []v1.SSHBackendRef{{Name: testLabelApp, Username: testLabelApp}},
-				}},
-			},
-		}
-		Expect(k8sClient.Create(ctx, route)).To(Succeed())
-
-		pol := &v1.SSHAccessPolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: "ns-lock", Namespace: nsName},
-			Spec: v1.SSHAccessPolicySpec{
-				Mode: v1.SSHAccessPolicyModeAllowList,
-				AllowedCIDRs: []v1.SSHAccessPolicyCIDR{
-					{CIDR: "203.0.113.10/32", Comment: "office"},
-				},
-				DeniedCIDRs: []v1.SSHAccessPolicyCIDR{
-					{CIDR: testPolicyDenyCIDR32},
-				},
-			},
-		}
-		Expect(k8sClient.Create(ctx, pol)).To(Succeed())
-
-		Eventually(func(g Gomega) {
-			gotPol := &v1.SSHAccessPolicy{}
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: nsName, Name: "ns-lock"}, gotPol)).To(Succeed())
-			g.Expect(gotPol.Status.ActiveAllowedCIDRs).To(Equal(int32(1)))
-			g.Expect(gotPol.Status.ActiveDeniedCIDRs).To(Equal(int32(1)))
-			cond := meta.FindStatusCondition(gotPol.Status.Conditions, v1.SSHConditionAccepted)
-			g.Expect(cond).NotTo(BeNil())
-			g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
-		}, timeout, interval).Should(Succeed())
-
-		gwCMKey := types.NamespacedName{Namespace: configNamespace, Name: naming.SSHGatewayName(gwName)}
-		Eventually(func(g Gomega) {
-			cm := &corev1.ConfigMap{}
-			g.Expect(k8sClient.Get(ctx, gwCMKey, cm)).To(Succeed())
-			dat := cm.Data[sshgateway.RouteShardFileName(0)]
-			g.Expect(dat).To(ContainSubstring("\nG\t1\t" + testPolicyCIDR24 + "\t203.0.113.250/32\n"))
-			g.Expect(dat).To(ContainSubstring("\nL\t12\t45\t2048\t" + testPolicyIgnoreIP + "/32\n"))
-			g.Expect(dat).To(ContainSubstring("\nP\t0\t203.0.113.10/32\t" + testPolicyDenyCIDR32 + "\n"))
-			g.Expect(dat).To(ContainSubstring("\nR\tapuser\tapp.ap-tenant.svc:22\tapp\t0\t0\t\t\t0\n"))
-		}, timeout, interval).Should(Succeed())
-
-		// Verify native proxy Deployment uses dedicated HTTP probes with zero Env vars.
-		deploy := &appsv1.Deployment{}
-		Expect(k8sClient.Get(ctx, gwCMKey, deploy)).To(Succeed())
-		Expect(deploy.Spec.Template.Spec.Containers[0].Env).To(BeEmpty())
-		Expect(deploy.Spec.Template.Spec.Containers[0].ReadinessProbe.HTTPGet).NotTo(BeNil())
-
-		// Deleting SSHAccessPolicy removes P record without errors.
-		Expect(k8sClient.Delete(ctx, pol)).To(Succeed())
-		Eventually(func(g Gomega) {
-			cm := &corev1.ConfigMap{}
-			g.Expect(k8sClient.Get(ctx, gwCMKey, cm)).To(Succeed())
-			dat := cm.Data[sshgateway.RouteShardFileName(0)]
-			g.Expect(dat).NotTo(ContainSubstring("\nP\t"))
-			g.Expect(dat).To(ContainSubstring("\nR\tapuser\tapp.ap-tenant.svc:22\tapp\t0\t0\t\t\n"))
-		}, timeout, interval).Should(Succeed())
+		return nil
 	})
-})
+
+	gwCMKey := types.NamespacedName{Namespace: configNamespace, Name: naming.SSHGatewayName(gwName)}
+	eventually(t, func() error {
+		cm := &corev1.ConfigMap{}
+		if err := k8sClient.Get(ctx, gwCMKey, cm); err != nil {
+			return err
+		}
+		bs, err := openBinaryShardFromConfigMap(cm, 0)
+		if err != nil {
+			return err
+		}
+		slot, ok := bs.LookupUser("apuser")
+		if !ok {
+			return fmt.Errorf("apuser not in shard yet")
+		}
+		nowUnix := time.Now().Unix()
+		if allowed, _ := bs.CheckACL(slot, netip.MustParseAddr("203.0.113.10"), nowUnix); !allowed {
+			return fmt.Errorf("expected 203.0.113.10 allowed")
+		}
+		if allowed, _ := bs.CheckACL(slot, netip.MustParseAddr("203.0.113.99"), nowUnix); allowed {
+			return fmt.Errorf("expected 203.0.113.99 denied by policy")
+		}
+		if allowed, _ := bs.CheckACL(slot, netip.MustParseAddr("203.0.113.20"), nowUnix); allowed {
+			return fmt.Errorf("expected 203.0.113.20 denied by AllowList policy")
+		}
+		rl := bs.RateLimitConfig()
+		if rl == nil || rl.MaxConnections != 12 || rl.WindowSeconds != 45 || rl.MaxTrackedIPs != 2048 {
+			return fmt.Errorf("unexpected rateLimit=%+v", rl)
+		}
+		if !bs.IsRateLimitIgnored(netip.MustParseAddr(testPolicyIgnoreIP)) {
+			return fmt.Errorf("expected %s ignored by rateLimit", testPolicyIgnoreIP)
+		}
+		return nil
+	})
+
+	deploy := &appsv1.Deployment{}
+	if err := k8sClient.Get(ctx, gwCMKey, deploy); err != nil {
+		t.Fatal(err)
+	}
+	if len(deploy.Spec.Template.Spec.Containers[0].Env) != 0 || deploy.Spec.Template.Spec.Containers[0].ReadinessProbe.HTTPGet == nil {
+		t.Fatalf("unexpected deployment container config")
+	}
+
+	if err := k8sClient.Delete(ctx, pol); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() error {
+		cm := &corev1.ConfigMap{}
+		if err := k8sClient.Get(ctx, gwCMKey, cm); err != nil {
+			return err
+		}
+		bs, err := openBinaryShardFromConfigMap(cm, 0)
+		if err != nil {
+			return err
+		}
+		slot, ok := bs.LookupUser("apuser")
+		if !ok {
+			return fmt.Errorf("apuser missing")
+		}
+		// Once policy is deleted, 203.0.113.20 is allowed by gateway 203.0.113.0/24.
+		if allowed, _ := bs.CheckACL(slot, netip.MustParseAddr("203.0.113.20"), time.Now().Unix()); !allowed {
+			return fmt.Errorf("expected 203.0.113.20 allowed after policy delete")
+		}
+		return nil
+	})
+}

@@ -121,7 +121,7 @@ func TestExternalNameServiceRejectedAsSSRFVector(t *testing.T) {
 		route,
 	)
 
-	planRes, err := planSSHGateway(t.Context(), cl, configNamespace, gw, time.Now())
+	planRes, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", false, gw, time.Now(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestAdmitsMissingNamespaceWithEmptySelectorDenied(t *testing.T) {
 			},
 		},
 	}
-	ok, err := admits(t.Context(), cl, listener, configNamespace, "non-existent-ns")
+	ok, err := admitsCached(t.Context(), cl, listener, configNamespace, "non-existent-ns", "", nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("admits() error = %v", err)
 	}
@@ -370,7 +370,7 @@ func TestCacheTransformStripsSensitivePayloads(t *testing.T) {
 }
 
 func TestUsernameConflictResolutionCascade(t *testing.T) {
-	priv, pub, err := sshgateway.GenerateEd25519()
+	_, pub, err := sshgateway.GenerateEd25519()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -421,10 +421,9 @@ func TestUsernameConflictResolutionCascade(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: ns},
 			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
 		},
-		&corev1.Secret{
+		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: ns},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
 		older, newer,
 	)
@@ -613,9 +612,9 @@ func TestGatewayClassReconcilerAndOptionalGatewayClassName(t *testing.T) {
 	}
 
 	// Empty gatewayClassName defaults to this controller.
-	ok, err := ownsClass(testCtx, cl, "")
+	ok, err := ownsClassScoped(testCtx, cl, "", "")
 	if err != nil || !ok {
-		t.Fatalf("ownsClass('') = (%v, %v), want (true, nil)", ok, err)
+		t.Fatalf("ownsClassScoped('', '') = (%v, %v), want (true, nil)", ok, err)
 	}
 }
 
@@ -644,9 +643,105 @@ func TestConflictingRoutesUpdateEventEnqueuesRemovedUsername(t *testing.T) {
 	}
 	cl := newTestFakeClient(t, newRoute, contending)
 
-	reqs := conflictingRoutes(t.Context(), cl, oldRoute, newRoute)
+	reqs := conflictingRoutesForGatewayNS(t.Context(), cl, "", oldRoute, newRoute)
 	want := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "contender"}}
 	if !slices.Contains(reqs, want) {
-		t.Fatalf("conflictingRoutes(old, new) = %v, want %v", reqs, want)
+		t.Fatalf("conflictingRoutesForGatewayNS(old, new) = %v, want %v", reqs, want)
+	}
+}
+
+func TestResolveBackendRejectsProtectedServicesAndExtractsClusterIP(t *testing.T) {
+	_, pub, err := sshgateway.GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := newTestFakeClient(t,
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "kubernetes", Namespace: "default"},
+			Spec: corev1.ServiceSpec{
+				ClusterIP: "10.96.0.1",
+				Selector:  map[string]string{"app": "apiserver"},
+			},
+		},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "sshgw-main",
+				Namespace: configNamespace,
+				Labels:    map[string]string{naming.LabelManagedBy: naming.ManagedBy},
+			},
+			Spec: corev1.ServiceSpec{
+				ClusterIP: "10.96.0.2",
+				Selector:  map[string]string{naming.LabelManagedBy: naming.ManagedBy},
+			},
+		},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "good-sshd", Namespace: testTenantNS},
+			Spec: corev1.ServiceSpec{
+				ClusterIP: "10.96.1.42",
+				Selector:  map[string]string{"app": "good-sshd"},
+			},
+		},
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret("good-sshd"), Namespace: testTenantNS},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
+		},
+	)
+
+	rb, err := resolveBackend(t.Context(), cl, "default", v1.SSHBackendRef{Name: "kubernetes", Port: 443}, false, nil, nil)
+	if err != nil || !rb.forbiddenTarget {
+		t.Fatalf("default/kubernetes rb = %+v err=%v, want forbiddenTarget", rb, err)
+	}
+	rb, err = resolveBackend(t.Context(), cl, configNamespace, v1.SSHBackendRef{Name: "sshgw-main", Port: 2222}, false, nil, nil)
+	if err != nil || !rb.forbiddenTarget {
+		t.Fatalf("gateway svc rb = %+v err=%v, want forbiddenTarget", rb, err)
+	}
+	rb, err = resolveBackend(t.Context(), cl, testTenantNS, v1.SSHBackendRef{Name: "good-sshd", Port: 22}, false, nil, nil)
+	if err != nil || rb.addr != "10.96.1.42:22" || !rb.resolvedClusterIP || rb.hostKey == nil {
+		t.Fatalf("good-sshd rb = %+v err=%v, want ClusterIP 10.96.1.42:22 + hostKey", rb, err)
+	}
+}
+
+func TestEmitRouteEventsLosslessCoalescing(t *testing.T) {
+	c := NewGatewayStateCache()
+	const total = routeEventsBufferSize + 200
+	keys := make([]types.NamespacedName, total)
+	for i := range total {
+		keys[i] = types.NamespacedName{Namespace: "ns", Name: "r-" + time.Duration(i).String()}
+	}
+	c.emitRouteEvents(keys)
+
+	seen := make(map[types.NamespacedName]struct{}, total)
+	ch := c.RouteEvents()
+	deadline := time.After(5 * time.Second)
+	for len(seen) < total {
+		select {
+		case ev := <-ch:
+			seen[types.NamespacedName{Namespace: ev.Object.GetNamespace(), Name: ev.Object.GetName()}] = struct{}{}
+		case <-deadline:
+			t.Fatalf("received %d/%d events before timeout", len(seen), total)
+		}
+	}
+}
+
+func TestProxyArgsUpstreamDialTimeoutAndBlockedIPs(t *testing.T) {
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+	gw := &v1.SSHGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: sshGatewayName, Namespace: configNamespace},
+		Spec: v1.SSHGatewaySpec{
+			UpstreamDialTimeout: &metav1.Duration{Duration: 15 * time.Second},
+		},
+	}
+	args := proxyArgs(gw, validatedGatewayConfig{
+		listener:             v1.SSHListener{Name: sshPortName, Port: 2222},
+		snapshotURL:          "http://snap/v1/gateways/main/manifest",
+		snapshotVerifyPubKey: "pub-b64",
+	}, 300, 18081)
+	if !containsAllStrings(args,
+		"--upstream-dial-timeout", "15s",
+		"--blocked-upstream-ips", "10.96.0.1",
+		"--snapshot-url", "http://snap/v1/gateways/main/manifest",
+		"--snapshot-verify-pubkey", "pub-b64",
+	) {
+		t.Fatalf("missing expected flags in proxyArgs: %v", args)
 	}
 }

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"strconv"
 	"strings"
@@ -36,7 +37,7 @@ func buildBenchCluster(b *testing.B, routeCount int) (client.Client, *v1.SSHGate
 		b.Fatal(err)
 	}
 
-	priv, pub, err := sshgateway.GenerateEd25519()
+	_, pub, err := sshgateway.GenerateEd25519()
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -87,22 +88,24 @@ func buildBenchCluster(b *testing.B, routeCount int) (client.Client, *v1.SSHGate
 		svc := &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{Name: svcName, Namespace: ns, ResourceVersion: "1"},
 			Spec: corev1.ServiceSpec{
-				Type: corev1.ServiceTypeClusterIP,
+				Type:     corev1.ServiceTypeClusterIP,
+				Selector: map[string]string{testLabelApp: svcName},
 				Ports: []corev1.ServicePort{{
 					Name: sshPortName,
 					Port: 22,
 				}},
 			},
 		}
-		sec := &corev1.Secret{
+		hkCM := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(svcName), Namespace: ns, ResourceVersion: "1"},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		}
 		route := &v1.SSHRoute{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:              fmt.Sprintf("route-%d", i),
 				Namespace:         ns,
+				UID:               types.UID(fmt.Sprintf("uid-route-%d", i)),
+				Generation:        1,
 				ResourceVersion:   "1",
 				CreationTimestamp: metav1.NewTime(time.Unix(1700000000+int64(i), 0)),
 			},
@@ -116,7 +119,7 @@ func buildBenchCluster(b *testing.B, routeCount int) (client.Client, *v1.SSHGate
 				}},
 			},
 		}
-		objs = append(objs, svc, sec, route)
+		objs = append(objs, svc, hkCM, route)
 		if i == routeCount-1 {
 			targetRoute = route
 			targetSvc = svc
@@ -158,6 +161,7 @@ func buildBenchCluster(b *testing.B, routeCount int) (client.Client, *v1.SSHGate
 type indexedBenchReader struct {
 	routeIdx toolscache.Indexer
 	svcs     map[types.NamespacedName]*corev1.Service
+	cms      map[types.NamespacedName]*corev1.ConfigMap
 	secs     map[types.NamespacedName]*corev1.Secret
 	gws      map[types.NamespacedName]*v1.SSHGateway
 	classes  map[string]*v1.SSHGatewayClass
@@ -168,7 +172,7 @@ const benchIndexedRouteCount = 10000
 func buildIndexedBenchReader(b *testing.B) (*indexedBenchReader, *v1.SSHGateway, *v1.SSHRoute, *corev1.Service) {
 	b.Helper()
 	const routeCount = benchIndexedRouteCount
-	priv, pub, err := sshgateway.GenerateEd25519()
+	_, pub, err := sshgateway.GenerateEd25519()
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -185,7 +189,8 @@ func buildIndexedBenchReader(b *testing.B) (*indexedBenchReader, *v1.SSHGateway,
 			},
 		}),
 		svcs: make(map[types.NamespacedName]*corev1.Service, routeCount),
-		secs: make(map[types.NamespacedName]*corev1.Secret, routeCount),
+		cms:  make(map[types.NamespacedName]*corev1.ConfigMap, routeCount),
+		secs: make(map[types.NamespacedName]*corev1.Secret),
 		gws:  make(map[types.NamespacedName]*v1.SSHGateway, 1),
 		classes: map[string]*v1.SSHGatewayClass{
 			sshClassName: {
@@ -223,17 +228,21 @@ func buildIndexedBenchReader(b *testing.B) (*indexedBenchReader, *v1.SSHGateway,
 		svcName := fmt.Sprintf("sshd-%d", i)
 		svc := &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{Name: svcName, Namespace: ns, ResourceVersion: "1"},
-			Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP},
+			Spec: corev1.ServiceSpec{
+				Type:     corev1.ServiceTypeClusterIP,
+				Selector: map[string]string{testLabelApp: svcName},
+			},
 		}
-		sec := &corev1.Secret{
+		hkCM := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(svcName), Namespace: ns, ResourceVersion: "1"},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		}
 		route := &v1.SSHRoute{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:              fmt.Sprintf("route-%d", i),
 				Namespace:         ns,
+				UID:               types.UID(fmt.Sprintf("uid-idx-%d", i)),
+				Generation:        1,
 				ResourceVersion:   "1",
 				CreationTimestamp: metav1.NewTime(time.Unix(1700000000+int64(i), 0)),
 			},
@@ -248,7 +257,7 @@ func buildIndexedBenchReader(b *testing.B) (*indexedBenchReader, *v1.SSHGateway,
 			},
 		}
 		r.svcs[types.NamespacedName{Namespace: ns, Name: svcName}] = svc
-		r.secs[types.NamespacedName{Namespace: ns, Name: sec.Name}] = sec
+		r.cms[types.NamespacedName{Namespace: ns, Name: hkCM.Name}] = hkCM
 		if err := r.routeIdx.Add(route); err != nil {
 			b.Fatal(err)
 		}
@@ -268,6 +277,13 @@ func (r *indexedBenchReader) Get(_ context.Context, key client.ObjectKey, obj cl
 			return apierrors.NewNotFound(schema.GroupResource{Resource: "services"}, key.Name)
 		}
 		*o = *svc
+		return nil
+	case *corev1.ConfigMap:
+		cm, ok := r.cms[key]
+		if !ok {
+			return apierrors.NewNotFound(schema.GroupResource{Resource: "configmaps"}, key.Name)
+		}
+		*o = *cm
 		return nil
 	case *corev1.Secret:
 		sec, ok := r.secs[key]
@@ -327,7 +343,7 @@ func BenchmarkPlanSSHGateway_100Routes(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		res, err := planSSHGateway(benchCtx, cl, gw.Namespace, gw, now)
+		res, err := planSSHGatewayWithCache(benchCtx, cl, gw.Namespace, "", false, gw, now, nil)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -344,7 +360,7 @@ func BenchmarkPlanSSHGateway_10000Routes(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		res, err := planSSHGateway(benchCtx, cl, gw.Namespace, gw, now)
+		res, err := planSSHGatewayWithCache(benchCtx, cl, gw.Namespace, "", false, gw, now, nil)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -354,17 +370,13 @@ func BenchmarkPlanSSHGateway_10000Routes(b *testing.B) {
 	}
 }
 
-// BenchmarkPlanSSHGatewayIncremental_10000Routes measures incremental re-planning
-// when 1 route out of 10,000 is updated using GatewayStateCache on an O(1)
-// indexed informer reader.
 func BenchmarkPlanSSHGatewayIncremental_10000Routes(b *testing.B) {
 	reader, gw, targetRoute, _ := buildIndexedBenchReader(b)
 	stateCache := NewGatewayStateCache()
 	benchCtx := b.Context()
 	now := time.Now()
 
-	// Warm the gateway state cache.
-	if res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache); err != nil ||
+	if res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", false, gw, now, stateCache); err != nil ||
 		res.plan.AcceptedRoutes != 10000 {
 		b.Fatalf("warmup failed: accepted=%d err=%v", res.plan.AcceptedRoutes, err)
 	}
@@ -373,18 +385,16 @@ func BenchmarkPlanSSHGatewayIncremental_10000Routes(b *testing.B) {
 	b.ResetTimer()
 	rev := 2
 	for b.Loop() {
+		targetRoute.Generation++
 		targetRoute.ResourceVersion = fmt.Sprintf("%d", rev)
 		rev++
-		res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache)
+		res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", false, gw, now, stateCache)
 		if err != nil || res.plan.AcceptedRoutes != 10000 {
 			b.Fatalf("incremental plan failed: accepted=%d err=%v", res.plan.AcceptedRoutes, err)
 		}
 	}
 }
 
-// BenchmarkPlanSSHGatewayIncremental_WithWatchEpochs_10000Routes measures
-// incremental re-planning when watch-driven dependency epochs are active
-// (matching production SetupWithManager) and 1 route out of 10,000 changes.
 func BenchmarkPlanSSHGatewayIncremental_WithWatchEpochs_10000Routes(b *testing.B) {
 	reader, gw, targetRoute, _ := buildIndexedBenchReader(b)
 	stateCache := NewGatewayStateCache()
@@ -392,7 +402,7 @@ func BenchmarkPlanSSHGatewayIncremental_WithWatchEpochs_10000Routes(b *testing.B
 	benchCtx := b.Context()
 	now := time.Now()
 
-	if res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache); err != nil ||
+	if res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", false, gw, now, stateCache); err != nil ||
 		res.plan.AcceptedRoutes != 10000 {
 		b.Fatalf("warmup failed: accepted=%d err=%v", res.plan.AcceptedRoutes, err)
 	}
@@ -401,28 +411,26 @@ func BenchmarkPlanSSHGatewayIncremental_WithWatchEpochs_10000Routes(b *testing.B
 	b.ResetTimer()
 	rev := 2
 	for b.Loop() {
+		targetRoute.Generation++
 		targetRoute.ResourceVersion = fmt.Sprintf("%d", rev)
 		rev++
-		res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache)
+		res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", false, gw, now, stateCache)
 		if err != nil || res.plan.AcceptedRoutes != 10000 {
 			b.Fatalf("incremental plan failed: accepted=%d err=%v", res.plan.AcceptedRoutes, err)
 		}
 	}
 }
 
-// toggleBenchRouteContent flips a real content change (source CIDR ACL) on
-// route and bumps its ResourceVersion and Generation like an API server update.
 func toggleBenchRouteContent(route *v1.SSHRoute, rev int) {
 	if rev%2 == 0 {
 		route.Spec.Rules[0].AllowedCIDRs = []string{testCIDR10}
 	} else {
 		route.Spec.Rules[0].AllowedCIDRs = []string{"192.168.0.0/16"}
 	}
+	route.Generation++
 	route.ResourceVersion = strconv.Itoa(rev)
 }
 
-// BenchmarkPlanSSHGatewayContentChange_WithWatchEpochs_10000Routes measures
-// incremental re-planning when the content of 1 route out of 10,000 changes.
 func BenchmarkPlanSSHGatewayContentChange_WithWatchEpochs_10000Routes(b *testing.B) {
 	reader, gw, targetRoute, _ := buildIndexedBenchReader(b)
 	stateCache := NewGatewayStateCache()
@@ -430,7 +438,7 @@ func BenchmarkPlanSSHGatewayContentChange_WithWatchEpochs_10000Routes(b *testing
 	benchCtx := b.Context()
 	now := time.Now()
 
-	if res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache); err != nil ||
+	if res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", false, gw, now, stateCache); err != nil ||
 		res.plan.AcceptedRoutes != benchIndexedRouteCount {
 		b.Fatalf("warmup failed: accepted=%d err=%v", res.plan.AcceptedRoutes, err)
 	}
@@ -441,17 +449,13 @@ func BenchmarkPlanSSHGatewayContentChange_WithWatchEpochs_10000Routes(b *testing
 	for b.Loop() {
 		toggleBenchRouteContent(targetRoute, rev)
 		rev++
-		res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache)
+		res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", false, gw, now, stateCache)
 		if err != nil || res.plan.AcceptedRoutes != benchIndexedRouteCount {
 			b.Fatalf("incremental plan failed: accepted=%d err=%v", res.plan.AcceptedRoutes, err)
 		}
 	}
 }
 
-// BenchmarkPlanAndShardsContentChange_WithWatchEpochs_10000Routes measures the
-// end-to-end single-route update path of the gateway reconciler (incremental
-// plan + incremental shard planning across 32 shards) when the content of 1
-// route out of 10,000 changes.
 func BenchmarkPlanAndShardsContentChange_WithWatchEpochs_10000Routes(b *testing.B) {
 	const benchShardLimit = 64 * 1024
 	reader, gw, targetRoute, _ := buildIndexedBenchReader(b)
@@ -460,7 +464,7 @@ func BenchmarkPlanAndShardsContentChange_WithWatchEpochs_10000Routes(b *testing.
 	benchCtx := b.Context()
 	now := time.Now()
 
-	res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache)
+	res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", false, gw, now, stateCache)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -475,7 +479,7 @@ func BenchmarkPlanAndShardsContentChange_WithWatchEpochs_10000Routes(b *testing.
 	for b.Loop() {
 		toggleBenchRouteContent(targetRoute, rev)
 		rev++
-		res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache)
+		res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", false, gw, now, stateCache)
 		if err != nil || res.plan.AcceptedRoutes != benchIndexedRouteCount {
 			b.Fatalf("incremental plan failed: accepted=%d err=%v", res.plan.AcceptedRoutes, err)
 		}
@@ -487,9 +491,6 @@ func BenchmarkPlanAndShardsContentChange_WithWatchEpochs_10000Routes(b *testing.
 	}
 }
 
-// BenchmarkMarshalShardsCached_10000Routes measures zero-retention incremental
-// compact TSV shard planning when 1 route out of 10,000 changes across multiple
-// shards (re-marshaling only the single affected shard).
 func BenchmarkMarshalShardsCached_10000Routes(b *testing.B) {
 	const benchShardLimit = 64 * 1024
 	reader, gw, _, _ := buildIndexedBenchReader(b)
@@ -497,11 +498,11 @@ func BenchmarkMarshalShardsCached_10000Routes(b *testing.B) {
 	benchCtx := b.Context()
 	now := time.Now()
 
-	res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache)
+	res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", false, gw, now, stateCache)
 	if err != nil {
 		b.Fatal(err)
 	}
-	shards, err := stateCache.PlanShardsCached(gw.Name, res.plan, benchShardLimit)
+	shards, err := stateCache.planShardsHinted(gw.Name, res.plan, shardPlanHint{}, benchShardLimit)
 	if err != nil || len(shards) < 2 {
 		b.Fatalf("warmup shards=%d err=%v", len(shards), err)
 	}
@@ -516,12 +517,79 @@ func BenchmarkMarshalShardsCached_10000Routes(b *testing.B) {
 		} else {
 			res.plan.Routes[0].Backend = "sshd-0-b.ns-0.svc:22"
 		}
-		planned, err := stateCache.PlanShardsCached(gw.Name, res.plan, benchShardLimit)
+		planned, err := stateCache.planShardsHinted(gw.Name, res.plan, shardPlanHint{}, benchShardLimit)
 		if err != nil || len(planned) < 2 {
 			b.Fatalf("planned shards=%d err=%v", len(planned), err)
 		}
 		benchSink = planned
 	}
+}
+
+func benchmarkDeltaPlanSingleRoute(b *testing.B, totalRoutes int) {
+	_, pub, err := sshgateway.GenerateEd25519()
+	if err != nil {
+		b.Fatal(err)
+	}
+	parsedPub, err := sshgateway.ParsePublicKey(pub)
+	if err != nil {
+		b.Fatal(err)
+	}
+	wireB64 := base64.StdEncoding.EncodeToString(parsedPub.Marshal())
+
+	db := sshgateway.NewDeltaBuilder(sshgateway.MaxConfigShards)
+	base := sshgateway.RouteEntry{
+		Backend:           "10.96.0.10:22",
+		BackendUser:       testBackendUser,
+		ResolvedClusterIP: true,
+		WireKeysB64:       []string{wireB64},
+		HostKeyLine:       pub,
+		AllowedCIDRs:      []string{testCIDR10},
+	}
+	for i := range totalRoutes {
+		e := base
+		e.RouteKey = fmt.Sprintf("bench/route-%d", i)
+		e.Usernames = []string{fmt.Sprintf("user_%d", i)}
+		db.UpsertRoute(e)
+	}
+	for _, idx := range db.DirtyShards() {
+		if _, err := db.EncodeShardEnvelope(idx, 1); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	targetA := base
+	targetA.RouteKey = "bench/route-0"
+	targetA.Usernames = []string{"user_0"}
+	targetA.Backend = "10.96.0.11:22"
+	targetB := base
+	targetB.RouteKey = "bench/route-0"
+	targetB.Usernames = []string{"user_0"}
+	targetB.Backend = "10.96.0.12:22"
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	var gen uint64 = 2
+	for b.Loop() {
+		e := targetA
+		if gen%2 == 0 {
+			e = targetB
+		}
+		shardIdx, _ := db.UpsertRoute(e)
+		buf, err := db.EncodeShardEnvelope(shardIdx, gen)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchSink = buf
+		gen++
+	}
+}
+
+func BenchmarkDeltaPlanSingleRoute_10000Routes(b *testing.B) {
+	benchmarkDeltaPlanSingleRoute(b, 10000)
+}
+
+func BenchmarkDeltaPlanSingleRoute_100000Routes(b *testing.B) {
+	benchmarkDeltaPlanSingleRoute(b, 100000)
 }
 
 func BenchmarkSSHRouteReconcile_100Routes(b *testing.B) {
@@ -564,14 +632,14 @@ func BenchmarkResolveRouteConflict_10000Routes(b *testing.B) {
 	}
 	benchCtx := b.Context()
 	now := time.Now()
-	if v, err := resolveParent(benchCtx, reader, gw.Namespace, contender, contender.Spec.ParentRefs[0]); err != nil || v.reason != "" {
-		b.Fatalf("resolveParent failed: %+v err=%v", v, err)
+	if v, err := resolveParentScoped(benchCtx, reader, gw.Namespace, "", contender, contender.Spec.ParentRefs[0]); err != nil || v.reason != "" {
+		b.Fatalf("resolveParentScoped failed: %+v err=%v", v, err)
 	}
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		acceptProb, _, _, err := resolveRouteForGatewayDetailed(benchCtx, reader, gw.Namespace, "", contender, gw, now)
+		acceptProb, _, _, err := resolveRouteForGatewayDetailed(benchCtx, reader, gw.Namespace, "", false, contender, gw, now)
 		if err != nil || acceptProb.Reason != sshgateway.ReasonUsernameConflict {
 			b.Fatalf("prob=%+v err=%v, want UsernameConflict", acceptProb, err)
 		}
@@ -584,7 +652,7 @@ func BenchmarkBackendRequests_100Routes(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		reqs := backendRequests(benchCtx, cl, svc)
+		reqs := backendRequestsForGatewayNS(benchCtx, cl, "", svc)
 		if len(reqs) != 1 {
 			b.Fatalf("reqs=%d, want 1", len(reqs))
 		}
@@ -597,22 +665,20 @@ func BenchmarkBackendRequests_10000Routes(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		reqs := backendRequests(benchCtx, cl, svc)
+		reqs := backendRequestsForGatewayNS(benchCtx, cl, "", svc)
 		if len(reqs) != 1 {
 			b.Fatalf("reqs=%d, want 1", len(reqs))
 		}
 	}
 }
 
-// BenchmarkBackendRequestsIndexed_10000Routes measures backendRequests on a
-// real O(1) SharedIndexInformer-backed reader (no fake.Client O(N) scan).
 func BenchmarkBackendRequestsIndexed_10000Routes(b *testing.B) {
 	reader, _, _, svc := buildIndexedBenchReader(b)
 	benchCtx := b.Context()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		reqs := backendRequests(benchCtx, reader, svc)
+		reqs := backendRequestsForGatewayNS(benchCtx, reader, "", svc)
 		if len(reqs) != 1 {
 			b.Fatalf("reqs=%d, want 1", len(reqs))
 		}
