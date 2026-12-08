@@ -97,24 +97,6 @@ func BenchmarkBuildAndMarshalSharded_10000Routes(b *testing.B) {
 	}
 }
 
-func BenchmarkMarshalAndParseSharded_10000Routes(b *testing.B) {
-	routes := benchRoutes(b, 10000, false)
-	plan := Build(routes)
-	shards, err := MarshalSharded(plan, DefaultMaxShardBytes)
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		for _, s := range shards {
-			if _, parseErr := ParseShard(s.Data, s.Index); parseErr != nil {
-				b.Fatal(parseErr)
-			}
-		}
-	}
-}
-
 func BenchmarkCompileSharded_10000Routes(b *testing.B) {
 	routes := benchRoutes(b, 10000, false)
 	plan := Build(routes)

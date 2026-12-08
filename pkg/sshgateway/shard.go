@@ -71,15 +71,17 @@ type RouteEntry struct {
 	// RouteKey is the "<namespace>/<name>" of the SSHRoute that produced this
 	// entry. It is planning metadata only: it is never serialized into shards
 	// nor part of the shard content hash.
-	RouteKey       string
-	Usernames      []string
-	Backend        string
-	BackendUser    string
-	WireKeysB64    []string
-	HostKeyLine    string
-	AllowedCIDRs   []string
-	DeniedCIDRs    []string
-	AccessPolicies []AccessPolicy
+	RouteKey          string
+	Usernames         []string
+	Backend           string
+	BackendUser       string
+	WireKeysB64       []string
+	HostKeyLine       string
+	AllowedCIDRs      []string
+	DeniedCIDRs       []string
+	AccessPolicies    []AccessPolicy
+	ExpiresAtUnix     int64
+	ResolvedClusterIP bool
 }
 
 // ShardOptions holds shard-0 gateway-level CIDR ACLs and optional per-IP
@@ -916,44 +918,6 @@ func estimateDedupCIDRBytes(seen map[[2]uint64]uint8, items []string) int {
 	}
 }
 
-// ParsedAccessPolicy is a pre-parsed namespace access policy.
-type ParsedAccessPolicy struct {
-	DenyAll bool
-	Allow   []netip.Prefix
-	Deny    []netip.Prefix
-}
-
-// ParsedRateLimit is a pre-parsed gateway connection rate limit configuration.
-type ParsedRateLimit struct {
-	MaxConnections int
-	WindowSeconds  int
-	MaxTrackedIPs  int
-	IgnoreCIDRs    []netip.Prefix
-}
-
-// ParsedRoute is one decoded route entry inside a ParsedShard.
-type ParsedRoute struct {
-	Usernames      []string
-	Backend        string
-	BackendUser    string
-	WireKeys       map[string]struct{} // keyed by raw ssh.PublicKey.Marshal() bytes
-	HostKey        ssh.PublicKey
-	AllowedCIDRs   []netip.Prefix
-	DeniedCIDRs    []netip.Prefix
-	AccessPolicies []*ParsedAccessPolicy
-}
-
-// ParsedShard is the validated, decoded form of a single "routes-NN.dat" shard.
-type ParsedShard struct {
-	Revision       string
-	ShardIndex     int
-	ShardCount     int
-	GatewayAllowed []netip.Prefix
-	GatewayDenied  []netip.Prefix
-	RateLimit      *ParsedRateLimit
-	Routes         []*ParsedRoute
-}
-
 // CompiledAccessPolicy is a pointer-free compiled namespace access policy for
 // O(log N) CIDR evaluation in the data plane.
 type CompiledAccessPolicy struct {
@@ -1038,21 +1002,6 @@ func verifyShardDigest(data []byte, expectedIndex int) (string, []byte, error) {
 	return rev, body, nil
 }
 
-// ParseShard validates SHA-256 integrity, header metadata, public-key safety,
-// and every record of a compact route shard ("routes-NN.dat"). Any corruption,
-// invalid key, or schema mismatch returns an error so callers fail closed.
-func ParseShard(data []byte, expectedIndex int) (*ParsedShard, error) {
-	rev, body, err := verifyShardDigest(data, expectedIndex)
-	if err != nil {
-		return nil, err
-	}
-	p := newShardParser(expectedIndex, rev, body, false)
-	if err := p.parseBody(body); err != nil {
-		return nil, fmt.Errorf("parse shard %d: %w", expectedIndex, err)
-	}
-	return p.parsedOut, nil
-}
-
 // CompileShard validates SHA-256 integrity, header metadata, public-key safety,
 // and every record of a compact route shard ("routes-NN.dat"), compiling
 // directly into a compact, pointer-free CompiledShard with zero raw-TSV heap
@@ -1062,7 +1011,7 @@ func CompileShard(data []byte, expectedIndex int) (*CompiledShard, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := newShardParser(expectedIndex, rev, body, true)
+	p := newShardParser(expectedIndex, rev, body)
 	if err := p.parseBody(body); err != nil {
 		return nil, fmt.Errorf("parse shard %d: %w", expectedIndex, err)
 	}
@@ -1076,7 +1025,6 @@ type compiledHostKey struct {
 
 type shardParser struct {
 	expectedIndex int
-	compact       bool
 
 	// Compact usernames-only string slab (frees 100% of raw TSV body).
 	userText string
@@ -1086,26 +1034,16 @@ type shardParser struct {
 	backendIntern map[string]string
 	userIntern    map[string]string
 
-	// Parsed shard tables (mode-specific maps populated only for active mode).
-	cidrCache      map[string][]netip.Prefix
+	// Compiled shard tables.
 	cidrSetCache   map[string]CIDRSet
 	backendTable   map[string]string
-	cidrTable      map[string][]netip.Prefix
 	cidrSetTable   map[string]CIDRSet
-	keysets        map[string]map[string]struct{}
 	compiledKeys   map[string]KeySet
-	hostKeys       map[string]ssh.PublicKey
 	compiledHosts  map[string]compiledHostKey
-	policies       map[string]*ParsedAccessPolicy
 	compiledPols   map[string]*CompiledAccessPolicy
-	seenUsers      map[string]struct{}
-	routeSlab      []ParsedRoute
 	compiledSlab   []CompiledRoute
-	userSliceSlab  []string
-	userSliceOff   int
 	routeSlabIndex int
 
-	parsedOut   *ParsedShard
 	compiledOut *CompiledShard
 }
 
@@ -1146,44 +1084,26 @@ func prescanShardBody(body []byte) (routeCount, userCount int, userText string) 
 	return routeCount, userCount, userText
 }
 
-func newShardParser(expectedIndex int, rev string, body []byte, compact bool) *shardParser {
+func newShardParser(expectedIndex int, rev string, body []byte) *shardParser {
 	routeCount, userCount, userText := prescanShardBody(body)
-	p := &shardParser{
+	return &shardParser{
 		expectedIndex: expectedIndex,
-		compact:       compact,
 		userText:      userText,
 		backendIntern: make(map[string]string, min(max(routeCount/4, 16), 256)),
 		userIntern:    make(map[string]string, 16),
 		backendTable:  make(map[string]string, 16),
-	}
-	if compact {
-		p.cidrSetCache = make(map[string]CIDRSet, 16)
-		p.cidrSetTable = make(map[string]CIDRSet, 16)
-		p.compiledKeys = make(map[string]KeySet, 64)
-		p.compiledHosts = make(map[string]compiledHostKey, 64)
-		p.compiledPols = make(map[string]*CompiledAccessPolicy, 16)
-		p.compiledSlab = make([]CompiledRoute, routeCount)
-		p.compiledOut = &CompiledShard{
+		cidrSetCache:  make(map[string]CIDRSet, 16),
+		cidrSetTable:  make(map[string]CIDRSet, 16),
+		compiledKeys:  make(map[string]KeySet, 64),
+		compiledHosts: make(map[string]compiledHostKey, 64),
+		compiledPols:  make(map[string]*CompiledAccessPolicy, 16),
+		compiledSlab:  make([]CompiledRoute, routeCount),
+		compiledOut: &CompiledShard{
 			Revision:     rev,
 			ShardIndex:   expectedIndex,
 			PrimaryUsers: make(map[string]*CompiledRoute, userCount),
-		}
-	} else {
-		p.cidrCache = make(map[string][]netip.Prefix, 16)
-		p.cidrTable = make(map[string][]netip.Prefix, 16)
-		p.keysets = make(map[string]map[string]struct{}, 64)
-		p.hostKeys = make(map[string]ssh.PublicKey, 64)
-		p.policies = make(map[string]*ParsedAccessPolicy, 16)
-		p.seenUsers = make(map[string]struct{}, userCount)
-		p.routeSlab = make([]ParsedRoute, routeCount)
-		p.userSliceSlab = make([]string, userCount)
-		p.parsedOut = &ParsedShard{
-			Revision:   rev,
-			ShardIndex: expectedIndex,
-			Routes:     make([]*ParsedRoute, 0, routeCount),
-		}
+		},
 	}
-	return p
 }
 
 func splitTabCols(line []byte, out *[9][]byte) (int, bool) {
@@ -1252,31 +1172,17 @@ func (p *shardParser) parseHeader(cols [][]byte) error {
 		if err != nil {
 			return fmt.Errorf("invalid shard count: %w", err)
 		}
-		if p.compact {
-			allow, err := p.parseCIDRSetBytes(cols[2])
-			if err != nil {
-				return fmt.Errorf("invalid gateway allowedCIDRs: %w", err)
-			}
-			deny, err := p.parseCIDRSetBytes(cols[3])
-			if err != nil {
-				return fmt.Errorf("invalid gateway deniedCIDRs: %w", err)
-			}
-			p.compiledOut.ShardCount = sc
-			p.compiledOut.GatewayAllowed = allow
-			p.compiledOut.GatewayDenied = deny
-			return nil
-		}
-		allow, err := p.parseCIDRCSVBytes(cols[2])
+		allow, err := p.parseCIDRSetBytes(cols[2])
 		if err != nil {
 			return fmt.Errorf("invalid gateway allowedCIDRs: %w", err)
 		}
-		deny, err := p.parseCIDRCSVBytes(cols[3])
+		deny, err := p.parseCIDRSetBytes(cols[3])
 		if err != nil {
 			return fmt.Errorf("invalid gateway deniedCIDRs: %w", err)
 		}
-		p.parsedOut.ShardCount = sc
-		p.parsedOut.GatewayAllowed = allow
-		p.parsedOut.GatewayDenied = deny
+		p.compiledOut.ShardCount = sc
+		p.compiledOut.GatewayAllowed = allow
+		p.compiledOut.GatewayDenied = deny
 		return nil
 	}
 	if len(cols) != 3 || string(cols[0]) != "S" {
@@ -1290,11 +1196,7 @@ func (p *shardParser) parseHeader(cols [][]byte) error {
 	if err != nil || idx != p.expectedIndex {
 		return fmt.Errorf("shard index mismatch (got %q, want %d)", string(cols[2]), p.expectedIndex)
 	}
-	if p.compact {
-		p.compiledOut.ShardCount = sc
-	} else {
-		p.parsedOut.ShardCount = sc
-	}
+	p.compiledOut.ShardCount = sc
 	return nil
 }
 
@@ -1323,8 +1225,7 @@ func (p *shardParser) parseRecord(cols [][]byte) error {
 }
 
 func (p *shardParser) parseRateLimitRecord(cols [][]byte) error {
-	hasRL := (p.compact && p.compiledOut.RateLimit != nil) || (!p.compact && p.parsedOut.RateLimit != nil)
-	if p.expectedIndex != 0 || hasRL || len(cols) != 5 {
+	if p.expectedIndex != 0 || p.compiledOut.RateLimit != nil || len(cols) != 5 {
 		return errors.New("malformed rate limit line")
 	}
 	maxConn, err := parseBoundedIntBytes(cols[1], 1, maxRateLimitConnections)
@@ -1339,24 +1240,11 @@ func (p *shardParser) parseRateLimitRecord(cols [][]byte) error {
 	if err != nil {
 		return fmt.Errorf("invalid rate limit maxTrackedIPs: %w", err)
 	}
-	if p.compact {
-		ignore, err := p.parseCIDRSetBytes(cols[4])
-		if err != nil {
-			return fmt.Errorf("invalid rate limit ignoreCIDRs: %w", err)
-		}
-		p.compiledOut.RateLimit = &CompiledRateLimit{
-			MaxConnections: maxConn,
-			WindowSeconds:  winSec,
-			MaxTrackedIPs:  maxIPs,
-			IgnoreCIDRs:    ignore,
-		}
-		return nil
-	}
-	ignore, err := p.parseCIDRCSVBytes(cols[4])
+	ignore, err := p.parseCIDRSetBytes(cols[4])
 	if err != nil {
 		return fmt.Errorf("invalid rate limit ignoreCIDRs: %w", err)
 	}
-	p.parsedOut.RateLimit = &ParsedRateLimit{
+	p.compiledOut.RateLimit = &CompiledRateLimit{
 		MaxConnections: maxConn,
 		WindowSeconds:  winSec,
 		MaxTrackedIPs:  maxIPs,
@@ -1370,14 +1258,8 @@ func (p *shardParser) parseKeysetRecord(cols [][]byte) error {
 		return errors.New("malformed keyset line")
 	}
 	id := string(cols[1])
-	if p.compact {
-		if _, dup := p.compiledKeys[id]; dup {
-			return fmt.Errorf("duplicate keyset id %q", id)
-		}
-	} else {
-		if _, dup := p.keysets[id]; dup {
-			return fmt.Errorf("duplicate keyset id %q", id)
-		}
+	if _, dup := p.compiledKeys[id]; dup {
+		return fmt.Errorf("duplicate keyset id %q", id)
 	}
 
 	keyCount := 1 + bytes.Count(cols[2], []byte{','})
@@ -1385,14 +1267,7 @@ func (p *shardParser) parseKeysetRecord(cols [][]byte) error {
 		return fmt.Errorf("keyset %q exceeds maximum of %d keys", id, MaxAuthorizedKeysPerRule)
 	}
 
-	var digests [][32]byte
-	var wireMap map[string]struct{}
-	if p.compact {
-		digests = make([][32]byte, 0, keyCount)
-	} else {
-		wireMap = make(map[string]struct{}, keyCount)
-	}
-
+	digests := make([][32]byte, 0, keyCount)
 	var decBuf [1536]byte
 	rem := cols[2]
 	for {
@@ -1416,21 +1291,13 @@ func (p *shardParser) parseKeysetRecord(cols [][]byte) error {
 		if err != nil {
 			return fmt.Errorf("invalid public key in keyset %q: %w", id, err)
 		}
-		if p.compact {
-			digests = append(digests, dig)
-		} else {
-			wireMap[string(raw)] = struct{}{}
-		}
+		digests = append(digests, dig)
 		if comma < 0 {
 			break
 		}
 	}
 
-	if p.compact {
-		p.compiledKeys[id] = NewKeySetFromDigests(digests)
-	} else {
-		p.keysets[id] = wireMap
-	}
+	p.compiledKeys[id] = NewKeySetFromDigests(digests)
 	return nil
 }
 
@@ -1452,26 +1319,16 @@ func (p *shardParser) parseHostKeyRecord(cols [][]byte) error {
 		return errors.New("malformed hostkey line")
 	}
 	id := string(cols[1])
-	if p.compact {
-		if _, dup := p.compiledHosts[id]; dup {
-			return fmt.Errorf("duplicate hostkey id %q", id)
-		}
-	} else {
-		if _, dup := p.hostKeys[id]; dup {
-			return fmt.Errorf("duplicate hostkey id %q", id)
-		}
+	if _, dup := p.compiledHosts[id]; dup {
+		return fmt.Errorf("duplicate hostkey id %q", id)
 	}
 	pub, err := ParsePublicKey(string(cols[2]))
 	if err != nil {
 		return fmt.Errorf("invalid hostkey line: %w", err)
 	}
-	if p.compact {
-		p.compiledHosts[id] = compiledHostKey{
-			wire:  pub.Marshal(),
-			algos: HostKeyAlgorithmsFor(pub.Type()),
-		}
-	} else {
-		p.hostKeys[id] = pub
+	p.compiledHosts[id] = compiledHostKey{
+		wire:  pub.Marshal(),
+		algos: HostKeyAlgorithmsFor(pub.Type()),
 	}
 	return nil
 }
@@ -1497,25 +1354,14 @@ func (p *shardParser) parseCIDRTableRecord(cols [][]byte) error {
 		return errors.New("malformed CIDR table line")
 	}
 	id := string(cols[1])
-	if p.compact {
-		if _, dup := p.cidrSetTable[id]; dup {
-			return fmt.Errorf("duplicate CIDR table id %q", id)
-		}
-		cs, err := p.parseCIDRSetBytes(cols[2])
-		if err != nil {
-			return fmt.Errorf("invalid CIDR table entry %q: %w", id, err)
-		}
-		p.cidrSetTable[id] = cs
-		return nil
-	}
-	if _, dup := p.cidrTable[id]; dup {
+	if _, dup := p.cidrSetTable[id]; dup {
 		return fmt.Errorf("duplicate CIDR table id %q", id)
 	}
-	pfxs, err := p.parseCIDRCSVBytes(cols[2])
+	cs, err := p.parseCIDRSetBytes(cols[2])
 	if err != nil {
 		return fmt.Errorf("invalid CIDR table entry %q: %w", id, err)
 	}
-	p.cidrTable[id] = pfxs
+	p.cidrSetTable[id] = cs
 	return nil
 }
 
@@ -1526,46 +1372,22 @@ func (p *shardParser) parsePolicyRecord(cols [][]byte) error {
 	id := string(cols[1])
 	denyAll := string(cols[2]) == policyDenyAllToken
 
-	if p.compact {
-		if _, dup := p.compiledPols[id]; dup {
-			return fmt.Errorf("duplicate policy id %q", id)
-		}
-		var allow CIDRSet
-		var err error
-		if !denyAll {
-			allow, err = p.parseCIDRSetBytes(cols[2])
-			if err != nil {
-				return fmt.Errorf("invalid policy allow CIDRs: %w", err)
-			}
-		}
-		deny, err := p.parseCIDRSetBytes(cols[3])
-		if err != nil {
-			return fmt.Errorf("invalid policy deny CIDRs: %w", err)
-		}
-		p.compiledPols[id] = &CompiledAccessPolicy{
-			DenyAll: denyAll,
-			Allow:   allow,
-			Deny:    deny,
-		}
-		return nil
-	}
-
-	if _, dup := p.policies[id]; dup {
+	if _, dup := p.compiledPols[id]; dup {
 		return fmt.Errorf("duplicate policy id %q", id)
 	}
-	var allow []netip.Prefix
+	var allow CIDRSet
 	var err error
 	if !denyAll {
-		allow, err = p.parseCIDRCSVBytes(cols[2])
+		allow, err = p.parseCIDRSetBytes(cols[2])
 		if err != nil {
 			return fmt.Errorf("invalid policy allow CIDRs: %w", err)
 		}
 	}
-	deny, err := p.parseCIDRCSVBytes(cols[3])
+	deny, err := p.parseCIDRSetBytes(cols[3])
 	if err != nil {
 		return fmt.Errorf("invalid policy deny CIDRs: %w", err)
 	}
-	p.policies[id] = &ParsedAccessPolicy{
+	p.compiledPols[id] = &CompiledAccessPolicy{
 		DenyAll: denyAll,
 		Allow:   allow,
 		Deny:    deny,
@@ -1629,10 +1451,7 @@ func (p *shardParser) parseRouteRecord(cols [][]byte) error {
 	if !IsValidUsername(backendUser) {
 		return fmt.Errorf("invalid backend username %q in route line", backendUser)
 	}
-	if p.compact {
-		return p.parseCompactRouteRecord(cols, backend, backendUser)
-	}
-	return p.parseParsedRouteRecord(cols, backend, backendUser)
+	return p.parseCompactRouteRecord(cols, backend, backendUser)
 }
 
 func (p *shardParser) parseCompactRouteRecord(cols [][]byte, backend, backendUser string) error {
@@ -1714,72 +1533,6 @@ func (p *shardParser) parseCompactRouteRecord(cols [][]byte, backend, backendUse
 	return nil
 }
 
-func (p *shardParser) parseParsedRouteRecord(cols [][]byte, backend, backendUser string) error {
-	ks, ok := p.keysets[string(cols[4])]
-	if !ok {
-		return fmt.Errorf("route references unknown keyset %q", string(cols[4]))
-	}
-	hk, ok := p.hostKeys[string(cols[5])]
-	if !ok {
-		return fmt.Errorf("route references unknown hostkey %q", string(cols[5]))
-	}
-	allow, err := p.resolveCIDRCSVCol(cols[6])
-	if err != nil {
-		return fmt.Errorf("invalid route allowedCIDRs: %w", err)
-	}
-	deny, err := p.resolveCIDRCSVCol(cols[7])
-	if err != nil {
-		return fmt.Errorf("invalid route deniedCIDRs: %w", err)
-	}
-	var pols []*ParsedAccessPolicy
-	if len(cols) == 9 {
-		pols, err = resolvePolicyIDs(cols[8], p.policies)
-		if err != nil {
-			return err
-		}
-	}
-
-	uStr := p.consumeUsersCol(cols[1])
-	uCount := 1 + strings.Count(uStr, ",")
-	var users []string
-	if p.userSliceOff+uCount <= len(p.userSliceSlab) {
-		users = p.userSliceSlab[p.userSliceOff : p.userSliceOff : p.userSliceOff+uCount]
-		p.userSliceOff += uCount
-	} else {
-		users = make([]string, 0, uCount)
-	}
-	for u := range strings.SplitSeq(uStr, ",") {
-		if !IsValidUsername(u) {
-			return fmt.Errorf("invalid username %q in route line", u)
-		}
-		if _, dup := p.seenUsers[u]; dup {
-			return fmt.Errorf(errFmtDuplicateUsername, u)
-		}
-		p.seenUsers[u] = struct{}{}
-		users = append(users, u)
-	}
-
-	var routePtr *ParsedRoute
-	if p.routeSlabIndex < len(p.routeSlab) {
-		routePtr = &p.routeSlab[p.routeSlabIndex]
-		p.routeSlabIndex++
-	} else {
-		routePtr = &ParsedRoute{}
-	}
-	*routePtr = ParsedRoute{
-		Usernames:      users,
-		Backend:        backend,
-		BackendUser:    backendUser,
-		WireKeys:       ks,
-		HostKey:        hk,
-		AllowedCIDRs:   allow,
-		DeniedCIDRs:    deny,
-		AccessPolicies: pols,
-	}
-	p.parsedOut.Routes = append(p.parsedOut.Routes, routePtr)
-	return nil
-}
-
 func resolvePolicyIDs[T any](col []byte, table map[string]T) ([]T, error) {
 	if len(col) == 0 {
 		return nil, errors.New("malformed route policy list")
@@ -1824,21 +1577,6 @@ func (p *shardParser) resolveCIDRSetCol(col []byte) (CIDRSet, error) {
 	return p.parseCIDRSetBytes(col)
 }
 
-func (p *shardParser) resolveCIDRCSVCol(col []byte) ([]netip.Prefix, error) {
-	if len(col) == 0 {
-		return nil, nil
-	}
-	if col[0] == '@' {
-		refID := col[1:]
-		pfxs, ok := p.cidrTable[string(refID)]
-		if !ok {
-			return nil, fmt.Errorf("route references unknown CIDR table %q", string(refID))
-		}
-		return pfxs, nil
-	}
-	return p.parseCIDRCSVBytes(col)
-}
-
 func (p *shardParser) parseCIDRSetBytes(csv []byte) (CIDRSet, error) {
 	if len(csv) == 0 {
 		return CIDRSet{}, nil
@@ -1853,21 +1591,6 @@ func (p *shardParser) parseCIDRSetBytes(csv []byte) (CIDRSet, error) {
 	cs := NewCIDRSet(pfxs)
 	p.cidrSetCache[string(csv)] = cs
 	return cs, nil
-}
-
-func (p *shardParser) parseCIDRCSVBytes(csv []byte) ([]netip.Prefix, error) {
-	if len(csv) == 0 {
-		return nil, nil
-	}
-	if cached, ok := p.cidrCache[string(csv)]; ok {
-		return cached, nil
-	}
-	out, err := parseCIDRListBytes(csv)
-	if err != nil {
-		return nil, err
-	}
-	p.cidrCache[string(csv)] = out
-	return out, nil
 }
 
 func parseCIDRListBytes(csv []byte) ([]netip.Prefix, error) {

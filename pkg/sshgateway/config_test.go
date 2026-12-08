@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -769,4 +770,156 @@ func TestBuildWithOptionsMaxUsernamesPerNamespace(t *testing.T) {
 	if p := CheckRouteConflictAndQuota(dup, []Route{r1}, opts); p.Reason != ReasonUsernameConflict {
 		t.Fatalf("CheckRouteConflictAndQuota conflict = %+v, want Reason=%s", p, ReasonUsernameConflict)
 	}
+}
+
+func TestDefaultGatewayImageMutableVar(t *testing.T) {
+	orig := DefaultGatewayImage
+	t.Cleanup(func() { DefaultGatewayImage = orig })
+	if orig == "" {
+		t.Fatal("DefaultGatewayImage is empty")
+	}
+	DefaultGatewayImage = "ghcr.io/example/custom-sshgw:v1.2.3"
+	if DefaultGatewayImage != "ghcr.io/example/custom-sshgw:v1.2.3" {
+		t.Fatalf("DefaultGatewayImage = %q", DefaultGatewayImage)
+	}
+}
+
+func TestIsValidHostname(t *testing.T) {
+	for _, good := range []string{
+		"app.demo.svc",
+		"app.demo.svc.cluster.local.",
+		"sshd-01",
+		"10.0.0.1",
+		"2001:db8::1",
+	} {
+		if !IsValidHostname(good) {
+			t.Errorf("IsValidHostname(%q) = false, want true", good)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"0.0.0.0",
+		"::",
+		"999.999.999.999",
+		"-bad.svc",
+		"bad-.svc",
+		"bad..svc",
+		"*.example.com",
+		"bad_host.svc",
+		"bad host",
+		"host/path",
+		"user@host",
+		"12345",
+		strings.Repeat("a", 254),
+		strings.Repeat("a", 64) + ".svc",
+	} {
+		if IsValidHostname(bad) {
+			t.Errorf("IsValidHostname(%q) = true, want false", bad)
+		}
+	}
+}
+
+func TestValidateRouteRuleAndInputs(t *testing.T) {
+	key := clientKey(t)
+	hk := hostKey(t)
+
+	validInputs := RouteInputs{
+		Usernames:      []string{testUserAlice, testUserAliceRO},
+		Hostname:       "app.demo.svc",
+		Port:           22,
+		BackendUser:    testBackendUser,
+		AuthorizedKeys: []string{key},
+		AllowedCIDRs:   []string{testAllowCIDR},
+		HostKey:        hk,
+	}
+	if err := ValidateRouteInputs(validInputs); err != nil {
+		t.Fatalf("ValidateRouteInputs(valid) error = %v", err)
+	}
+
+	validRule := Rule{
+		Usernames:      validInputs.Usernames,
+		AuthorizedKeys: validInputs.AuthorizedKeys,
+		AllowedCIDRs:   validInputs.AllowedCIDRs,
+		Backend:        testBackend,
+		BackendUser:    testBackendUser,
+		HostKey:        hk,
+	}
+	if err := ValidateRouteRule(validRule); err != nil {
+		t.Fatalf("ValidateRouteRule(valid) error = %v", err)
+	}
+
+	assertValErr := func(t *testing.T, err error, wantReason, wantSub string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected error (reason=%s substr=%q), got nil", wantReason, wantSub)
+		}
+		var ve RouteValidationError
+		if !errors.As(err, &ve) {
+			t.Fatalf("err type = %T, want RouteValidationError", err)
+		}
+		if ve.Reason != wantReason {
+			t.Fatalf("ve.Reason = %q, want %q (err=%v)", ve.Reason, wantReason, err)
+		}
+		if wantSub != "" && !strings.Contains(ve.Error(), wantSub) {
+			t.Fatalf("ve.Error() = %q, want containing %q", ve.Error(), wantSub)
+		}
+		if ve.Problem() != (Problem{Reason: ve.Reason, Message: ve.Message}) {
+			t.Fatalf("ve.Problem() mismatch: %+v", ve.Problem())
+		}
+	}
+
+	t.Run("rejects bad username port hostname and duplicate", func(t *testing.T) {
+		in := validInputs
+		in.Hostname = "*.evil.svc"
+		assertValErr(t, ValidateRouteInputs(in), ReasonInvalid, "hostname")
+
+		in = validInputs
+		in.Port = 0
+		assertValErr(t, ValidateRouteInputs(in), ReasonInvalid, "port")
+
+		in = validInputs
+		in.Port = 70000
+		assertValErr(t, ValidateRouteInputs(in), ReasonInvalid, "port")
+
+		in = validInputs
+		in.Usernames = []string{"BadUser"}
+		assertValErr(t, ValidateRouteInputs(in), ReasonInvalid, "username")
+
+		in = validInputs
+		in.Usernames = []string{testUserAlice, testUserAlice}
+		assertValErr(t, ValidateRouteInputs(in), ReasonUsernameConflict, "duplicate")
+
+		dupRule := validRule
+		dupRule.Usernames = []string{testUserAlice, testUserAlice}
+		assertValErr(t, ValidateRouteRule(dupRule), ReasonUsernameConflict, "duplicate")
+
+		badPortRule := validRule
+		badPortRule.Backend = "app.demo.svc:0"
+		assertValErr(t, ValidateRouteRule(badPortRule), ReasonInvalid, "backend")
+	})
+
+	t.Run("enforces 256 distinct authorized keys limit", func(t *testing.T) {
+		manyKeys := make([]string, MaxAuthorizedKeysPerRule+1)
+		for i := range manyKeys {
+			manyKeys[i] = syntheticRSAPublicKeyLine(t, MinRSABits, int64(i+100))
+		}
+		in := validInputs
+		in.AuthorizedKeys = manyKeys
+		const wantMsg = "rule has more than 256 distinct authorized keys"
+		assertValErr(t, ValidateRouteInputs(in), ReasonInvalidAuthorizedKeys, wantMsg)
+
+		rTooMany := validRule
+		rTooMany.AuthorizedKeys = manyKeys
+		assertValErr(t, ValidateRouteRule(rTooMany), ReasonInvalidAuthorizedKeys, wantMsg)
+	})
+
+	t.Run("enforces 64 KiB rule budget", func(t *testing.T) {
+		bigKeys := make([]string, 80)
+		for i := range bigKeys {
+			bigKeys[i] = syntheticRSAPublicKeyLine(t, MaxRSABits, int64(i+1000))
+		}
+		in := validInputs
+		in.AuthorizedKeys = bigKeys
+		assertValErr(t, ValidateRouteInputs(in), ReasonConfigTooLarge, "exceeds maximum")
+	})
 }
