@@ -12,7 +12,6 @@ Chart 以 OCI 制品发布：
 
 ```bash
 helm install sshgw oci://ghcr.io/scclabs/charts/sshgw \
-  --version 0.6.1 \
   --namespace sshgw-system --create-namespace
 ```
 
