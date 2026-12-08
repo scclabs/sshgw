@@ -359,8 +359,12 @@ func (e *testEnv) writeSingleShard(t *testing.T, plan sshgateway.Plan) {
 		t.Fatalf("marshal shard 0: %v", err)
 	}
 	p := filepath.Join(e.configDir, sshgateway.RouteShardFileName(0))
-	if err := os.WriteFile(p, data, 0o600); err != nil {
-		t.Fatalf("write shard 0: %v", err)
+	tmp := filepath.Join(e.configDir, "."+sshgateway.RouteShardFileName(0)+".tmp")
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		t.Fatalf("write shard 0 tmp: %v", err)
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		t.Fatalf("rename shard 0: %v", err)
 	}
 }
 

@@ -17,7 +17,6 @@ const inotifyDirMask = unix.IN_MOVED_TO |
 	unix.IN_CREATE |
 	unix.IN_DELETE |
 	unix.IN_CLOSE_WRITE |
-	unix.IN_MODIFY |
 	unix.IN_ATTRIB |
 	unix.IN_DELETE_SELF |
 	unix.IN_MOVE_SELF
@@ -30,9 +29,9 @@ func statFileStamp(fullPath, name string) (fileStatStamp, bool) {
 	return fileStatStamp{
 		name:        name,
 		size:        st.Size,
-		modTimeNano: int64(st.Mtim.Sec)*1e9 + int64(st.Mtim.Nsec),
-		dev:         uint64(st.Dev),
-		ino:         uint64(st.Ino),
+		modTimeNano: st.Mtim.Nano(),
+		dev:         st.Dev,
+		ino:         st.Ino,
 	}, true
 }
 
