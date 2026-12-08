@@ -3,7 +3,7 @@
 ## 前置依赖
 
 - **Kubernetes 1.30+ 集群**（用于 CRD CEL 准入校验，含 `isIP()`），除本算子自身 5 个 CRD 外无需其他集群 CRD。
-- 后端工作负载由用户或集群工作负载自行提供：在同命名空间（或经目标命名空间 `SSHReferenceGrant` 授权的命名空间）中暴露 `sshd` 的 `Service`，提供后端主机公钥（内联在 `SSHRoute` 的 `backendRefs[].hostKey`，或通过后端命名空间的 `<service>-hostkey` Secret 的 `ssh_host_ed25519_key` 提供），且后端 `sshd` 信任 `sshgw-identity` 的 `ssh-publickey`（或 `authorized-publickeys`）。
+- 后端工作负载由用户或集群工作负载自行提供：在同命名空间（或经目标命名空间 `SSHReferenceGrant` 授权的命名空间）中暴露 `sshd` 的 `Service`，提供后端主机**公钥**（内联在 `SSHRoute` 的 `backendRefs[].hostKey`，或通过后端命名空间带标签 `sshgw.scclabs.dev/host-keys: "true"` 的 `ConfigMap` / `<service>-hostkey` 提供的 OpenSSH 公钥；**严禁私钥 PEM**），且后端 `sshd` 信任 `sshgw-identity` 的 `ssh-publickey`（或 `authorized-publickeys`）。
 - `LoadBalancer` 类型需要集群具备负载均衡实现（如云厂商 LB 或 MetalLB）；否则使用 `NodePort`/`ClusterIP` 并自行暴露。
 
 ## Helm 安装
@@ -57,9 +57,10 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | `manager.labels` / `manager.annotations` | 空 | 控制器 Deployment 自定义标签与注解（保留核心受管标签）。 |
 | `manager.pod.labels` / `manager.pod.annotations` | 空 | 控制器 Pod 模板自定义标签与注解。 |
 | `gateway.namespace` | `""`（跟随 `.Release.Namespace`） | `SSHGateway` 与 `sshgw-identity` 所在命名空间，渲染为 `--gateway-namespace`。 |
-| `gateway.image` | `""`（默认跟随 `manager.image`） | 每个网关运行的 `sshgw-proxy` 镜像，渲染为 `--gateway-image`。留空时自动复用 `manager.image`（同一静态二进制内置控制面与原生代理引擎，无需额外拉取第三方镜像）。 |
+| `gateway.image` | `""`（默认跟随 `manager.image`） | 每个网关运行的 `sshgw-proxy` 镜像，渲染为 `--gateway-image`。留空时自动复用 `manager.image`（镜像同时内置 `/manager` 与独立 `/sshgw-proxy` 二进制）；也可显式指向通过 `docker build --target proxy` 构建的独立零 `k8s.io/*` 依赖极简 `sshgw-proxy` 镜像。 |
 | `gatewayClass.create` / `name` / `description` | `false` / `sshgw` / 说明 | 是否由 Chart 创建默认 `SSHGatewayClass`（CRD 已存在或升级时按需开启；`rbac.namespaced=true` 时自动跳过；新建 `SSHGateway` 亦可省略 `spec.gatewayClassName`）。 |
-| `rbac.namespaced` | `false` | `false` 时创建最小权限分离的 `ClusterRole`（全局只读 `Namespace`/`Service`/`Secret`/`ConfigMap` 与 5 个 CRD、写状态子资源、`create;patch` `events` 与 `events.k8s.io/events`，默认**不授予**集群级 `apps/deployments` 或 `apps/deployments/scale` 权限）+ 仅限 `gateway.namespace` 的写权限 `Role`（管理网关 `Deployment`/`Service`/`ConfigMap`/`PodDisruptionBudget`/`NetworkPolicy`，对网关 `Pod` 仅授予 `list;patch` 用于写入 `config-revision` 注解以加速路由下发，对 `Secret` 仅授予 `create;get;list;patch;update;watch`，**不授予 `delete`**，且 `leader-election-role` 仅操作 `coordination.k8s.io/leases` 而不授予 `configmaps`）；`true` 时仅在 `gateway.namespace` 创建单命名空间 `Role`/`RoleBinding`，自动向控制器传入 `--watch-namespace=<gateway.namespace>`，关闭集群级 `SSHGatewayClass` 与 `Namespace` Watch 并跳过 `gatewayClass.create` 与 `sshgatewayclass` 角色。**注意：单命名空间模式下 `SSHGateway` 必须省略 `spec.gatewayClassName`（指定非空类名将被忽略），且不支持 `allowedRoutes.namespaces.from: Selector`。** 若安装者无集群级 RBAC 权限，还需同时设置 `metrics.secure=false` 或 `metrics.enabled=false`（否则 `metrics-auth-role` 会为 `TokenReview`/`SubjectAccessReview` 创建集群级 `ClusterRole`）及 `crd.enabled=false`（由集群管理员预先安装 CRD）。 |
+| `rbac.namespaced` | `false` | `false` 时创建最小权限分离的 `ClusterRole`（默认**零集群级 `Secret` 权限**，仅全局只读 `Namespace`/`Service`/`ConfigMap` 与 5 个 CRD、写状态子资源、`create;patch` `events` 与 `events.k8s.io/events`，默认**不授予**集群级 `apps/deployments` 或 `apps/deployments/scale` 权限）+ 仅限 `gateway.namespace` 的写权限 `Role`（管理网关 `Deployment`/`Service`/`ConfigMap`/`PodDisruptionBudget`/`NetworkPolicy`，不包含 `pods` 权限，对 `Secret` 仅授予 `create;get;list;patch;update;watch`，**不授予 `delete`**，且 `leader-election-role` 仅操作 `coordination.k8s.io/leases` 而不授予 `configmaps`）；`true` 时仅在 `gateway.namespace` 创建单命名空间 `Role`/`RoleBinding`，自动向控制器传入 `--watch-namespace=<gateway.namespace>`，关闭集群级 `SSHGatewayClass` 与 `Namespace` Watch 并跳过 `gatewayClass.create` 与 `sshgatewayclass` 角色。**注意：单命名空间模式下 `SSHGateway` 必须省略 `spec.gatewayClassName`（指定非空类名将被忽略），且不支持 `allowedRoutes.namespaces.from: Selector`。** 若安装者无集群级 RBAC 权限，还需同时设置 `metrics.secure=false` 或 `metrics.enabled=false`（否则 `metrics-auth-role` 会为 `TokenReview`/`SubjectAccessReview` 创建集群级 `ClusterRole`）及 `crd.enabled=false`（由集群管理员预先安装 CRD）。 |
+| `rbac.legacyClusterSecretRead` | `false` | 兼容迁移开关：默认 `false` 保持**零集群级 `Secret` 读权限**（公钥请使用内联字段或带标签 `ConfigMap`）。仅在迁移窗口期设为 `true` 时，才会在 `ClusterRole` 中授予 `secrets` `get;list;watch` 并向控制器传入 `--legacy-cluster-secret-read`。 |
 | `rbac.allowOutOfNamespaceSuspend` | `false` | 当且仅当设为 `true`（且 `rbac.namespaced=false`）时，在 `ClusterRole` 中额外授予 `apps/deployments` `get` 与 `apps/deployments/scale` `update`，用于在切换 `gateway.namespace` 后自动把旧命名空间遗留网关缩容到 0；默认为 `false`（遇到 403 Forbidden 时记录 Warning 日志并洁净将旧网关标为 `Accepted=False`）。 |
 | `rbac.helpers.enabled` | `false` | 安装 5 个 CRD（`sshgatewayclass`/`sshgateway`/`sshroute`/`sshreferencegrant`/`sshaccesspolicy`）的 admin/editor/viewer 便捷角色（`rbac.namespaced=true` 时跳过集群级 `sshgatewayclass` 角色）。 |
 | `serviceAccount.enabled` / `name` / `labels` / `annotations` | `true` / 生成 / 空 / 空 | 控制器 ServiceAccount 配置（`enabled=false` 时需显式设置 `name`）。 |
@@ -73,7 +74,8 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | `prometheus.interval` / `labels` / `annotations` | 空 | 控制器 `ServiceMonitor` 的抓取周期、附加标签与注解。 |
 | `prometheus.gatewayMonitor.enabled` | `false` | 在 `gateway.namespace` 安装数据面 `ServiceMonitor`，自动选择 `app.kubernetes.io/managed-by: sshgw` 与 `app.kubernetes.io/component: ssh-gateway-metrics` 的 `sshgw-<gateway>-metrics` Service 并抓取 `metrics` 端口 `/metrics`（配合 `SSHGateway.spec.metrics.enabled=true`）。 |
 | `prometheus.gatewayMonitor.interval` / `labels` / `annotations` | 空 | 数据面 `ServiceMonitor` 的抓取周期、附加标签与注解。 |
-| `networkPolicy.enabled` | `false` | 限制到控制器 Pod 的入站流量：始终放行健康探针端口（`manager.healthProbe.port`，默认 `8081`），并在 `metrics.enabled=true` 时仅允许带有标签 `metrics: enabled` 的命名空间访问指标端口（默认 `8443`）。网关数据面 `NetworkPolicy` 由 `SSHGateway.spec.networkPolicy` 独立控制。 |
+| `snapshot.enabled` / `snapshot.port` | `false` / `9443` | 可选 `Hyperscale` 模式签名二进制快照端口（开启 `networkPolicy.enabled=true` 时放行来自 `gateway.namespace` 的入站 TCP 流量）。 |
+| `networkPolicy.enabled` | `false` | 限制控制器 Pod 的双向流量：Ingress 放行健康探针端口（`manager.healthProbe.port`，默认 `8081`）、`metrics.enabled=true` 时放行带 `metrics: enabled` 标签命名空间访问指标端口（默认 `8443`），以及 `snapshot.enabled=true` 时放行 `gateway.namespace` 访问快照端口；Egress **严格仅放行** DNS（`53/UDP,TCP`）与 `kube-apiserver`（`443/TCP`、`6443/TCP`）。网关数据面 `NetworkPolicy` 由 `SSHGateway.spec.networkPolicy` 独立控制。 |
 
 > **Kustomize 清单说明**：`config/rbac/`、`config/network-policy/` 与 Helm Chart 默认保持一致的最小权限分离与加固策略（只读 `ClusterRole` 且默认不授予集群级 `apps/deployments` 或 `deployments/scale` 权限 + 仅限控制器命名空间的写权限 `Role`/`RoleBinding` 且不授予 `secrets` 的 `delete`、`leader-election-role` 仅授予 `leases`、控制器 `NetworkPolicy` 同时放行 `8081` 健康探针与 `8443` 指标端口），并同步包含全部 5 个 CRD（含 `sshreferencegrant` 与 `sshaccesspolicy`）的 admin/editor/viewer 便捷角色。
 
@@ -86,7 +88,7 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | 指标 | 类型 | 标签 | 说明 |
 | --- | --- | --- | --- |
 | `sshgw_routes_total` | Gauge | `gateway`, `status` (`accepted`\|`unresolved`\|`rejected`) | 各网关不同状态的路由数量。 |
-| `sshgw_gateway_pipes` | Gauge | `gateway` | 网关当前生效的路由条目（pipe）数量。 |
+| `sshgw_gateway_routes` | Gauge | `gateway` | 网关当前生效的路由条目数量（从旧指标 `sshgw_gateway_pipes` 迁移）。 |
 | `sshgw_gateway_ready` | Gauge | `gateway` | 网关就绪状态（`1` 就绪，`0` 未就绪或被拒）。 |
 | `sshgw_gateway_config_bytes` | Gauge | `gateway` | 网关路由表配置总字节数。 |
 | `sshgw_gateway_config_shards` | Gauge | `gateway` | 网关路由表 `ConfigMap` 分片数。 |
@@ -96,7 +98,7 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 
 ### 数据面指标（SSHGateway / `sshgw-proxy`）
 
-在 `SSHGateway.spec.metrics.enabled=true` 时，原生 `sshgw-proxy` 启动独立低基数 Prometheus HTTP 服务并创建内部 `ClusterIP` Service `sshgw-<gateway>-metrics`（Pod 同时注入 `prometheus.io/scrape=true`、`prometheus.io/port`、`prometheus.io/path=/metrics` 注解；Prometheus Operator 可开启 Chart 的 `prometheus.gatewayMonitor.enabled=true` 自动抓取）。所有指标严格避免将客户端 IP 或临时端口作为标签，杜绝基数爆炸：
+在 `SSHGateway.spec.metrics.enabled=true` 时，原生 `sshgw-proxy` 通过内置零锁原生 OpenMetrics 输出器（无需 `prometheus/client_golang`）启动低基数 `/metrics` HTTP 服务并创建内部 `ClusterIP` Service `sshgw-<gateway>-metrics`（Pod 同时注入 `prometheus.io/scrape=true`、`prometheus.io/port`、`prometheus.io/path=/metrics` 注解；Prometheus Operator 可开启 Chart 的 `prometheus.gatewayMonitor.enabled=true` 自动抓取）。所有指标严格避免将客户端 IP 或临时端口作为标签，杜绝基数爆炸：
 
 | 指标 | 类型 | 标签 | 说明 |
 | --- | --- | --- | --- |
@@ -111,6 +113,7 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | `sshgw_proxy_config_reload_errors_total` | Counter | — | 路由分片重载错误或瞬时多分片同步漂移次数。 |
 | `sshgw_proxy_audit_write_errors_total` | Counter | — | 审计会话录屏文件创建、写入失败或单会话录屏超过 `spec.audit.maxSessionSize`（默认 `64Mi`，`--audit-max-session-bytes`）触发 fail-closed 拒绝/中止会话的累计次数。 |
 | `sshgw_proxy_idle_timeouts_total` | Counter | — | 因超过 `spec.idleTimeout`（`--idle-timeout`）被主动关闭的空闲已认证 SSH 连接总数。 |
+| `sshgw_proxy_revoked_sessions_total` | Counter | — | 因授权变更、路由摘除、CIDR 策略收敛或身份密钥轮换被主动吊销关闭的活跃 SSH 连接总数。 |
 | `sshgw_proxy_handshake_duration_seconds` | Histogram | — | 下游 SSH 握手与公钥认证耗时分布（秒）。 |
 | `sshgw_proxy_upstream_pool_connections` | Gauge | — | 上游连接复用池（`spec.upstreamMultiplexing.enabled=true`）当前持有的共享上游 SSH 连接数。 |
 | `sshgw_proxy_upstream_session_opens_total` | Counter | `mode` | 复用模式下打开的上游会话通道数，按 `dialed`（新建上游连接）/`reused`（复用已有连接）区分。 |
@@ -134,6 +137,26 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | `--enable-http2` | `false` | 是否启用 HTTP/2（默认关闭以规避已知 TLS 漏洞）。 |
 | `--kube-api-qps` | `50` | Kubernetes API 客户端 QPS 上限（Chart 由 `manager.kubeAPIQPS` 渲染）。 |
 | `--kube-api-burst` | `100` | Kubernetes API 客户端突发上限（Chart 由 `manager.kubeAPIBurst` 渲染）。 |
+| `--legacy-cluster-secret-read` | `false` | 允许在迁移过渡期读取集群中带 `sshgw.scclabs.dev/authorized-keys=true` 标签的跨命名空间 `Secret`（Chart 由 `rbac.legacyClusterSecretRead` 渲染）。 |
+
+## 数据面参数（`sshgw-proxy`）
+
+独立二进制 `/sshgw-proxy`（以及兼容入口 `/manager proxy`）接受以下关键命令行标志（由控制器根据 `SSHGateway` CR 自动渲染）：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--listen-addr` | `:2222` | SSH 服务监听地址（来自 `spec.listeners[0].port`）。 |
+| `--probe-addr` | `:18081` | 专用 HTTP `/healthz` 与 `/readyz` 探针端口。 |
+| `--metrics-addr` | `""` | 可选原生 OpenMetrics `/metrics` 监听地址（由 `spec.metrics` 控制）。 |
+| `--config-dir` | `/etc/sshgw/config` | `SSHGWBIN v1` / 紧凑分片挂载目录（`inotify`/`kqueue` 事件驱动零轮询热加载）。 |
+| `--host-key-dir` | `/etc/sshgw/hostkeys` | 网关主机私钥目录。 |
+| `--identity-key` | `/etc/sshgw/identity/ssh-privatekey` | 网关后端登录身份私钥路径。 |
+| `--login-grace-time` | `30s` | 下游 SSH 握手与公钥认证宽限期（来自 `spec.loginGraceTime`）。 |
+| `--upstream-dial-timeout` | `10s` | 上游后端 TCP 拨号与 SSH 握手超时上限（`1s`–`60s`，来自 `spec.upstreamDialTimeout`）。 |
+| `--shutdown-drain-timeout` | `290s` | `SIGTERM`/`SIGINT` 后存量 SSH 会话优雅排水超时上限。 |
+| `--idle-timeout` | `0`（禁用） | 已认证会话无活动超时时间（来自 `spec.idleTimeout`）。 |
+| `--failtoban-max-tracked-ips` | `16384` | `FailToBan` 追踪源 IP 的最大有界桶数。 |
+| `--log-format` | `json` | 结构化日志输出格式（`json` 或 `text`，基于标准库 `log/slog`）。 |
 
 ## 本地开发部署
 

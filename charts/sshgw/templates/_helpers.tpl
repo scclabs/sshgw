@@ -62,8 +62,9 @@ true
 {{- end }}
 
 {{/*
-Resolved gateway proxy container image. Defaults to the manager image because
-the same single binary provides both the controller and the native proxy engine.
+Resolved gateway proxy container image. Defaults to the manager image (which
+bundles both /manager and standalone /sshgw-proxy), or can be overridden with a
+standalone zero-k8s sshgw-proxy image.
 */}}
 {{- define "sshgw.gatewayImage" -}}
 {{- if .Values.gateway.image -}}

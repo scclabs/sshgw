@@ -6,12 +6,15 @@
 make help                                              # 全部 Make 目标
 make manifests generate                                # 修改 *_types.go 或 RBAC 标记后重新生成 CRD、RBAC、DeepCopy
 make verify-crd-sync                                   # 校验 charts/sshgw/templates/crd 与 config/crd/bases 完全同步
-make fmt vet lint                                      # 格式化、静态检查、golangci-lint
-make test TEST_ARGS="-race"                            # 单测与 envtest（支持通过 TEST_ARGS 传入额外 go test 参数）
-go test -run=^$ -bench=. -benchmem ./pkg/... ./internal/...  # 运行规划、序列化、ACL 与控制器基准测试
+make verify-proxy-deps                                 # 校验独立 cmd/sshgw-proxy 不依赖 k8s.io/prometheus/gRPC/OTel/zap
+make verify-doc-consistency                            # 校验文档/API GoDoc/Chart 版本/指标注册一致性
+make fmt vet lint                                      # 格式化、静态检查、标准 golangci-lint
+make test TEST_ARGS="-race"                            # 标准库 testing 单测与 envtest（支持 TEST_ARGS）
+go test -run=^$ -bench=. -benchtime=1x ./pkg/sshgateway ./internal/proxy ./internal/controller  # 基准测试冒烟校验
 make run                                               # 本地运行控制器
 make helm-lint                                         # helm lint + 覆盖默认/单命名空间/可选参数组合的模板渲染校验
-make docker-build IMG=... BASE_IMAGE=... RUNTIME_IMAGE=...   # 支持覆盖构建镜像与 distroless 运行时镜像源
+make build                                             # 编译 bin/manager 与独立 bin/sshgw-proxy（注入 DefaultGatewayImage）
+make docker-build IMG=... BASE_IMAGE=... RUNTIME_IMAGE=... GATEWAY_IMG=...  # 构建完整镜像（含 --target proxy 极简数据面目标）
 make install KUBECONTEXT=<ctx>                         # 可通过 KUBECONTEXT 显式指定目标集群上下文
 make helm-package CHART_VERSION=0.6.1
 ```
@@ -19,16 +22,18 @@ make helm-package CHART_VERSION=0.6.1
 ## 目录结构
 
 ```text
-cmd/main.go, cmd/proxy.go       单一二进制入口：默认运行控制面 Manager，`proxy` 子命令运行原生 SSH 代理引擎
+cmd/main.go, cmd/proxy.go       控制面 Manager 入口（并保留 proxy 子命令兼容入口）
+cmd/sshgw-proxy/                独立极简零 k8s/零 Prometheus/log/slog 数据面二进制入口
 api/v1alpha1/*_types.go         CRD 类型与 +kubebuilder / CEL 标记
 api/v1alpha1/zz_generated.*     生成物（禁止手改）
-internal/controller/            控制器、增量状态缓存（gateway_index.go）、路由规划、Informer 缓存裁剪、FieldIndexer 与 Predicate
-internal/proxy/                 自研原生 Go SSH 代理引擎（x/crypto/ssh、PROXY protocol、三层 CIDR、限流/防爆破、无锁热重载、os.Root 审计、低基数指标、优雅排水）
+internal/controller/            控制器、无损脏集状态缓存（gateway_index.go）、路由规划、Informer 缓存裁剪、FieldIndexer 与 Predicate
+internal/proxy/                 自研原生 Go SSH 代理引擎（x/crypto/ssh、x/sys、PROXY protocol、三层 CIDR、限流/防爆破、inotify 零轮询热重载、SSHGWBIN v1 零拷贝查找、os.Root 审计、原生 OpenMetrics、优雅排水）
 internal/naming/                资源名、标签、注解约定
-pkg/sshgateway/                 64 分片密钥缓存、路由规划与紧凑 TSV 分片编解码（shard.go，不访问集群）
+pkg/sshgateway/                 64 分片密钥缓存、统一路由校验（ValidateRouteRule）、O(1) DeltaBuilder、SSHGWBIN v1 + SSHGWLZ4 二进制分片与 Ed25519 SnapshotManifest（零集群/外部依赖）
 config/{crd,rbac,samples}/      生成的清单与示例 CR
-charts/sshgw/                   Helm Chart
-test/e2e/                       Kind 端到端测试（强校验 kind- 上下文）
+charts/sshgw/                   Helm Chart（单一部署真源）
+test/e2e/                       Kind 端到端测试（标准 testing，强校验 kind- 上下文）
+.ko.yaml                        ko 多平台构建与 DefaultGatewayImage -ldflags 注入配置
 .github/workflows/              CI 校验（ci.yml）与版本发布（release.yml）
 ```
 
@@ -36,7 +41,7 @@ test/e2e/                       Kind 端到端测试（强校验 kind- 上下文
 
 ## CI 与发布
 
-- **PR / `main` 分支 CI**（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)）：自动运行 `make test TEST_ARGS="-race"`、校验 `git diff --exit-code`（确保生成物与格式化无脏改动）、`make verify-crd-sync`、`make lint` 与 `make helm-lint`。
-- **版本发布**（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）：推送 `v<major>.<minor>.<patch>` 标签（或在 `main` 分支手动触发并传入 `version`）前先运行单元测试、静态检查与 Helm 校验，通过后通过 `ko` 与 Helm 发布：
-  - `ghcr.io/scclabs/sshgw:<version>`（`linux/amd64`、`linux/arm64`；`config/manager/manager.yaml` 不硬编码 `command`，同时兼容 `ko` 与 `Dockerfile` 镜像）
+- **PR / `main` 分支 CI**（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)）：自动运行 `make test TEST_ARGS="-race"`、校验 `git diff --exit-code`（确保生成物与格式化无脏改动）、`make verify-crd-sync`、`make verify-proxy-deps`、`make verify-doc-consistency`、`go test -run=^$ -bench=. -benchtime=1x ./pkg/sshgateway ./internal/proxy ./internal/controller`、标准 `make lint` 与 `make helm-lint`。
+- **版本发布**（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）：推送 `v<major>.<minor>.<patch>` 标签（或在 `main` 分支手动触发并传入 `version`）前先运行单元测试、静态检查、依赖/文档一致性与 Helm 校验，通过后由 `.ko.yaml` 自动注入对应版本的 `DefaultGatewayImage`（`GATEWAY_IMG=ghcr.io/scclabs/sshgw:<version>`），经 `ko` 与 Helm 发布：
+  - `ghcr.io/scclabs/sshgw:<version>`（`linux/amd64`、`linux/arm64`；`Dockerfile` 默认产出含 `/manager` 与 `/sshgw-proxy` 的运行镜像，亦支持 `--target proxy` 产出独立极简数据面镜像）
   - `oci://ghcr.io/scclabs/charts/sshgw:<version>`

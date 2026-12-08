@@ -104,6 +104,9 @@ spec:
         {{- if .Values.rbac.namespaced }}
         - --watch-namespace={{ include "sshgw.gatewayNamespace" . }}
         {{- end }}
+        {{- if and .Values.rbac .Values.rbac.legacyClusterSecretRead }}
+        - --legacy-cluster-secret-read
+        {{- end }}
         {{- if not (has "--leader-elect=false" .Values.manager.args) }}
         - --leader-elect
         {{- end }}

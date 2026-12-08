@@ -25,9 +25,9 @@ spec:
       # NOTE: Example RFC 8032 test-vector public key below — replace with your own public key!
       authorizedKeys:
         - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea alice@example.com
-      # Optional: load keys from same-namespace ConfigMaps/Secrets (default key: authorized_keys).
-      # secretRef requires label sshgw.scclabs.dev/authorized-keys: "true" on the Secret;
-      # label ConfigMaps with sshgw.scclabs.dev/authorized-keys: "true" as well so parse errors surface.
+      # Optional: load keys from same-namespace ConfigMaps (recommended, default key: authorized_keys).
+      # Label ConfigMaps with sshgw.scclabs.dev/authorized-keys: "true" so parse errors surface.
+      # Legacy secretRef requires rbac.legacyClusterSecretRead=true (--legacy-cluster-secret-read) and the same label.
       # authorizedKeysFrom:
       #   - configMapRef:
       #       name: alice-keys
@@ -42,8 +42,8 @@ spec:
         # The Service that exposes the sshd. Omit namespace to target a Service
         # in this route's namespace; cross-namespace references require an
         # SSHReferenceGrant in the target namespace.
-        # Either provide hostKey inline (OpenSSH public key line) or create a
-        # Secret named <name>-hostkey with key ssh_host_ed25519_key.
+        # Provide hostKey inline (OpenSSH public key line only — private key PEMs are forbidden)
+        # or via a labeled ConfigMap / <name>-hostkey public-key entry.
         - name: app
           # namespace: shared-backends
           # port: 22

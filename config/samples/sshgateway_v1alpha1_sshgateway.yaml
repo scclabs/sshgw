@@ -13,7 +13,12 @@ spec:
   # Optional: omit to let sshgw serve the gateway by default, or reference an
   # SSHGatewayClass with controllerName: sshgw.scclabs.dev/ssh-gateway.
   gatewayClassName: sshgw
+  # Number of proxy pods (1..4096).
   replicas: 1
+  # scaleProfile: Standard          # Standard (ConfigMap shards) or Hyperscale (signed streaming snapshots)
+  # partition:                      # Optional hash partition in Hyperscale mode (0 <= index < count)
+  #   index: 0
+  #   count: 4
   listeners:
     - name: ssh
       # The port the sshgw proxy listens on; the Service exposes the same port.
@@ -45,6 +50,7 @@ spec:
   # logLevel: info
   # loginGraceTime: 10s
   # idleTimeout: 15m
+  # upstreamDialTimeout: 10s        # 1s..60s (default 10s)
   # bannerText: "Authorized access only.\n"
   # allowedCIDRs:
   #   - 203.0.113.0/24
@@ -55,6 +61,7 @@ spec:
   #   maxConnections: 20
   #   window: 1m
   #   maxTrackedIPs: 8192
+  #   # Loopback addresses (127.0.0.1/32, ::1/128) are NOT automatically exempted; add explicitly if needed.
   #   ignoreIPs: [10.0.0.0/8]
   # metrics:
   #   enabled: true
@@ -64,6 +71,7 @@ spec:
   #   maxFailures: 5
   #   banDuration: 60m
   #   logOnly: false
+  #   # Loopback addresses (127.0.0.1/32, ::1/128) are NOT automatically exempted; add explicitly if needed.
   #   ignoreIPs: [10.0.0.0/8]
   # proxyProtocol:
   #   enabled: true

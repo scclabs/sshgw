@@ -1,5 +1,7 @@
 # Image URL to use all building/pushing image targets
 IMG ?= ghcr.io/scclabs/sshgw:latest
+# Default data-plane proxy image injected into DefaultGatewayImage via -ldflags
+GATEWAY_IMG ?= ghcr.io/scclabs/sshgw:0.6.1
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 
@@ -87,7 +89,7 @@ setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
 .PHONY: test-e2e
 test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
 	@status=0; \
-	KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) go test -tags=e2e ./test/e2e/ -v -ginkgo.v || status=$$?; \
+	KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) go test -tags=e2e ./test/e2e/ -v || status=$$?; \
 	$(MAKE) cleanup-test-e2e; \
 	exit $$status
 
@@ -110,8 +112,9 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 ##@ Build
 
 .PHONY: build
-build: manifests generate fmt vet ## Build manager binary.
-	go build -trimpath -ldflags="-s -w" -o bin/manager ./cmd
+build: manifests generate fmt vet ## Build manager (and standalone sshgw-proxy when present) binaries.
+	go build -trimpath -ldflags="-s -w -X github.com/scclabs/sshgw/pkg/sshgateway.DefaultGatewayImage=$(GATEWAY_IMG)" -o bin/manager ./cmd
+	[ ! -d ./cmd/sshgw-proxy ] || go build -trimpath -ldflags="-s -w" -o bin/sshgw-proxy ./cmd/sshgw-proxy
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
@@ -124,7 +127,7 @@ run: manifests generate fmt vet ## Run a controller from your host.
 # make docker-build IMG=<img> BASE_IMAGE=docker.io/library/golang:1.26
 .PHONY: docker-build
 docker-build: ## Build docker image with the manager.
-	$(CONTAINER_TOOL) build $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) $(if $(RUNTIME_IMAGE),--build-arg RUNTIME_IMAGE=$(RUNTIME_IMAGE)) -t ${IMG} .
+	$(CONTAINER_TOOL) build $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) $(if $(RUNTIME_IMAGE),--build-arg RUNTIME_IMAGE=$(RUNTIME_IMAGE)) $(if $(GATEWAY_IMG),--build-arg GATEWAY_IMG=$(GATEWAY_IMG)) -t ${IMG} .
 
 .PHONY: docker-push
 docker-push: ## Push docker image with the manager.
@@ -141,7 +144,7 @@ PLATFORMS ?= linux/arm64,linux/amd64,linux/s390x,linux/ppc64le
 docker-buildx: ## Build and push docker image for the manager for cross-platform support
 	- $(CONTAINER_TOOL) buildx create --name sshgw-builder
 	$(CONTAINER_TOOL) buildx use sshgw-builder
-	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) $(if $(RUNTIME_IMAGE),--build-arg RUNTIME_IMAGE=$(RUNTIME_IMAGE)) --tag ${IMG} .
+	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) $(if $(RUNTIME_IMAGE),--build-arg RUNTIME_IMAGE=$(RUNTIME_IMAGE)) $(if $(GATEWAY_IMG),--build-arg GATEWAY_IMG=$(GATEWAY_IMG)) --tag ${IMG} .
 	- $(CONTAINER_TOOL) buildx rm sshgw-builder
 
 KUBECONTEXT ?=
@@ -244,11 +247,6 @@ $(ENVTEST): $(LOCALBIN)
 golangci-lint: $(GOLANGCI_LINT) ## Download golangci-lint locally if necessary.
 $(GOLANGCI_LINT): $(LOCALBIN)
 	$(call go-install-tool,$(GOLANGCI_LINT),github.com/golangci/golangci-lint/v2/cmd/golangci-lint,$(GOLANGCI_LINT_VERSION))
-	@test -f .custom-gcl.yml && { \
-		echo "Building custom golangci-lint with plugins..." && \
-		$(GOLANGCI_LINT) custom --destination $(LOCALBIN) --name golangci-lint-custom && \
-		mv -f $(LOCALBIN)/golangci-lint-custom $(GOLANGCI_LINT); \
-	} || true
 
 # go-install-tool will 'go install' any package with custom target and name of binary, if it doesn't exist
 # $1 - target path with name of binary
@@ -343,6 +341,8 @@ helm-lint: install-helm ## Lint the Helm chart and render it across default, nam
 	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set rbac.namespaced=true --set gateway.namespace=gateway-other --set metrics.enabled=false --set networkPolicy.enabled=true >/dev/null
 	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set rbac.helpers.enabled=true --set prometheus.enabled=true --set prometheus.gatewayMonitor.enabled=true --set networkPolicy.enabled=true >/dev/null
 	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set rbac.allowOutOfNamespaceSuspend=true >/dev/null
+	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set rbac.legacyClusterSecretRead=true >/dev/null
+	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set snapshot.enabled=true --set networkPolicy.enabled=true >/dev/null
 	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set metrics.enabled=false --set prometheus.enabled=true --set networkPolicy.enabled=true >/dev/null
 
 .PHONY: verify-crd-sync
@@ -370,6 +370,40 @@ verify-crd-sync: ## Verify charts/sshgw/templates/crd matches config/crd/bases (
 				-e '/^    "helm\.sh\/resource-policy": keep$$/d' \
 				-e '/^    {{- end }}$$/d' \
 				-e '/^{{- end }}$$/d' "$$chart"); \
+	done
+
+.PHONY: verify-proxy-deps
+verify-proxy-deps: ## Verify cmd/sshgw-proxy has no k8s, Prometheus, gRPC, OpenTelemetry, or zap dependencies.
+	@set -euo pipefail; \
+	deps="$$(go list -deps ./cmd/sshgw-proxy)"; \
+	if printf '%s\n' "$$deps" | grep -E '^(k8s\.io|sigs\.k8s\.io|github\.com/prometheus|google\.golang\.org|go\.opentelemetry\.io|go\.uber\.org/zap)(/|$$)'; then \
+		echo "ERROR: ./cmd/sshgw-proxy contains forbidden dependencies" >&2; \
+		exit 1; \
+	fi
+
+.PHONY: verify-doc-consistency
+verify-doc-consistency: ## Verify docs, API GoDoc, Chart version, and Prometheus metrics are consistent.
+	@set -euo pipefail; \
+	stale="$$(grep -rnE --exclude=implementation-plan.md 'always ignored automatically|(自动忽略|自动豁免).*127\.0\.0\.1|127\.0\.0\.1.*(自动忽略|自动豁免)' api/ docs/ README.md | grep -Ev '不会|不自动|not automatically|NOT automatically' || true)"; \
+	if [ -n "$$stale" ]; then \
+		printf '%s\n' "$$stale" >&2; \
+		echo "ERROR: stale loopback auto-ignore claim found" >&2; \
+		exit 1; \
+	fi; \
+	chart_ver="$$(sed -n 's/^version:[[:space:]]*//p' $(HELM_CHART_DIR)/Chart.yaml | tr -d '\042\047 ')"; \
+	app_ver="$$(sed -n 's/^appVersion:[[:space:]]*//p' $(HELM_CHART_DIR)/Chart.yaml | tr -d '\042\047 ')"; \
+	if [ -z "$$chart_ver" ] || [ "$$chart_ver" != "$$app_ver" ]; then \
+		echo "ERROR: Chart.yaml version ($$chart_ver) != appVersion ($$app_ver)" >&2; \
+		exit 1; \
+	fi; \
+	for f in internal/proxy/metrics.go internal/controller/metrics.go; do \
+		metrics="$$(grep -v '^[[:space:]]*//' "$$f" | grep -oE 'sshgw_[a-z0-9]+(_[a-z0-9]+)+' | sed -E 's/_(bucket|sum|count)$$//' | sort -u)"; \
+		for m in $$metrics; do \
+			if ! grep -qw "$$m" docs/deployment.md; then \
+				echo "ERROR: metric $$m from $$f missing in docs/deployment.md" >&2; \
+				exit 1; \
+			fi; \
+		done; \
 	done
 
 .PHONY: helm-package
