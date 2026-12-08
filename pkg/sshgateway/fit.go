@@ -83,7 +83,7 @@ func fitShardBuckets(plan *Plan) {
 		plan.Problems[rk] = Problem{
 			Reason: ReasonConfigTooLarge,
 			Message: fmt.Sprintf(
-				"gateway config shard for this route's usernames exceeds %d bytes",
+				"adding this route would grow its gateway config shard past %d bytes",
 				budget,
 			),
 		}
