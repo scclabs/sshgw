@@ -11,7 +11,7 @@ builds:
     ldflags:
       - -s
       - -w
-      - -X github.com/scclabs/sshgw/pkg/sshgateway.DefaultGatewayImage={{ or .Env.GATEWAY_IMG "ghcr.io/scclabs/sshgw:0.6.1" }}
+      - -X github.com/scclabs/sshgw/pkg/sshgateway.DefaultGatewayImage={{ or .Env.GATEWAY_IMG "ghcr.io/scclabs/sshgw:0.6.3" }}
   - id: sshgw-proxy
     dir: .
     main: ./cmd/sshgw-proxy

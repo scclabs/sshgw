@@ -22,11 +22,11 @@ API 参考 Kubernetes Gateway API 模型（API Group：`sshgw.scclabs.dev/v1alph
 
 ## 快速开始
 
-使用 Helm 安装 `sshgw`（除本算子自身 CRD 外无需其他集群 CRD；当前 Chart 版本 `0.6.1`）：
+使用 Helm 安装 `sshgw`（除本算子自身 CRD 外无需其他集群 CRD；当前 Chart 版本 `0.6.3`）：
 
 ```bash
 helm install sshgw oci://ghcr.io/scclabs/charts/sshgw \
-  --version 0.6.1 \
+  --version 0.6.3 \
   --namespace sshgw-system --create-namespace
 ```
 

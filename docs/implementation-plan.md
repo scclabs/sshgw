@@ -82,7 +82,7 @@
    - `sshgw_proxy_revoked_sessions_total`（[`internal/proxy/metrics.go`](../internal/proxy/metrics.go) 第 148–151 行）未写入 [`docs/deployment.md`](../docs/deployment.md) 第 101–117 行的数据面指标表。
    - [`cmd/proxy.go`](../cmd/proxy.go) 的 `--upstream-dial-timeout`、`--failtoban-max-tracked-ips`、`--log-format` 未在部署/运维文档中说明，也无法通过 `SSHGateway.spec` 配置。
 3. **发布版本硬编码漂移隐患**
-   - [`pkg/sshgateway/secret.go`](../pkg/sshgateway/secret.go) 第 9 行硬编码 `DefaultGatewayImage = "ghcr.io/scclabs/sshgw:0.6.1"`，而 [`.github/workflows/release.yml`](../.github/workflows/release.yml) 使用 `ko` 构建新 Tag 镜像时**未注入 `-ldflags "-X ..."`**。一旦打标发布 `v0.7.0`，控制器二进制内部默认拉起的数据面镜像依然是旧版 `0.6.1`！
+   - [`pkg/sshgateway/secret.go`](../pkg/sshgateway/secret.go) 第 9 行硬编码 `DefaultGatewayImage = "ghcr.io/scclabs/sshgw:0.6.3"`，而 [`.github/workflows/release.yml`](../.github/workflows/release.yml) 使用 `ko` 构建新 Tag 镜像时**未注入 `-ldflags "-X ..."`**。一旦打标发布 `v0.7.0`，控制器二进制内部默认拉起的数据面镜像依然是旧版 `0.6.3`！
 4. **重复校验导致的错误文案不一致**
    - 单规则公钥超过 256 把时，控制器 [`internal/controller/sshgateway_plan.go`](../internal/controller/sshgateway_plan.go) 第 1099 行报错 `"authorized keys exceed maximum of 256 per rule"`，而契约层 [`pkg/sshgateway/config.go`](../pkg/sshgateway/config.go) 第 708 行报错 `"rule has more than 256 distinct authorized keys"`。
 
