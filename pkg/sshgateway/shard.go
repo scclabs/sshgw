@@ -703,19 +703,7 @@ func hashStringSliceFNV128(items []string) ([2]uint64, int) {
 // entries using fast zero-alloc keyset, hostkey, backend, CIDR, and policy
 // deduplication matching MarshalShard's B/C table thresholds.
 func EstimateRouteEntriesBytes(entries []RouteEntry, opts ShardOptions) int {
-	total := 72
-	for _, c := range opts.GatewayAllowedCIDRs {
-		total += len(c) + 1
-	}
-	for _, c := range opts.GatewayDeniedCIDRs {
-		total += len(c) + 1
-	}
-	if opts.GatewayRateLimit != nil && opts.GatewayRateLimit.MaxConnections > 0 {
-		total += 32
-		for _, c := range opts.GatewayRateLimit.IgnoreCIDRs {
-			total += len(c) + 5
-		}
-	}
+	total := estimateShardOptionsBytes(opts)
 	hint := min(len(entries), 128)
 	seenKeys := make(map[[2]uint64]struct{}, hint)
 	seenHosts := make(map[string]struct{}, hint)
@@ -766,6 +754,146 @@ func EstimateRouteEntriesBytes(entries []RouteEntry, opts ShardOptions) int {
 		}
 	}
 	return total
+}
+
+func estimateShardOptionsBytes(opts ShardOptions) int {
+	total := 72
+	for _, c := range opts.GatewayAllowedCIDRs {
+		total += len(c) + 1
+	}
+	for _, c := range opts.GatewayDeniedCIDRs {
+		total += len(c) + 1
+	}
+	if opts.GatewayRateLimit != nil && opts.GatewayRateLimit.MaxConnections > 0 {
+		total += 32
+		for _, c := range opts.GatewayRateLimit.IgnoreCIDRs {
+			total += len(c) + 5
+		}
+	}
+	return total
+}
+
+// entriesEstimator maintains the route-entry part of EstimateRouteEntriesBytes
+// under entry insertions and removals. The estimate only depends on the
+// multiset of entries (deduplication costs are functions of per-key counts),
+// so incremental maintenance yields exactly the batch result.
+type entriesEstimator struct {
+	total    int
+	backends map[string]int
+	cidrs    map[[2]uint64]estimatorGroup
+	keys     map[[2]uint64]estimatorGroup
+	hosts    map[string]int
+	policies map[string]int
+}
+
+type estimatorGroup struct {
+	count int
+	base  int
+}
+
+func newEntriesEstimator() entriesEstimator {
+	return entriesEstimator{
+		backends: make(map[string]int),
+		cidrs:    make(map[[2]uint64]estimatorGroup),
+		keys:     make(map[[2]uint64]estimatorGroup),
+		hosts:    make(map[string]int),
+		policies: make(map[string]int),
+	}
+}
+
+// dedupTableCost is the byte cost of count occurrences of a deduplicated value
+// of length base: inline on first use, a table entry plus reference on the
+// second, and a short reference afterwards.
+func dedupTableCost(count, base int) int {
+	switch {
+	case count <= 0:
+		return 0
+	case count == 1:
+		return base
+	default:
+		return base + 10 + 3*(count-2)
+	}
+}
+
+func (est *entriesEstimator) add(e *RouteEntry)    { est.apply(e, 1) }
+func (est *entriesEstimator) remove(e *RouteEntry) { est.apply(e, -1) }
+
+func (est *entriesEstimator) apply(e *RouteEntry, delta int) {
+	n := 14 + len(e.BackendUser) + 4*len(e.AccessPolicies)
+	for _, u := range e.Usernames {
+		n += len(u) + 1
+	}
+	if len(e.Backend) < dedupMinLen {
+		n += len(e.Backend)
+	} else {
+		c := est.backends[e.Backend]
+		n2 := c + delta
+		est.total += dedupTableCost(n2, len(e.Backend)) - dedupTableCost(c, len(e.Backend))
+		setOrDelete(est.backends, e.Backend, n2)
+	}
+	est.total += delta * n
+	est.applyCIDRs(e.AllowedCIDRs, delta)
+	est.applyCIDRs(e.DeniedCIDRs, delta)
+	if len(e.WireKeysB64) > 0 {
+		kh, keyLen := hashStringSliceFNV128(e.WireKeysB64)
+		g := est.keys[kh]
+		if g.count == 0 {
+			g.base = 10 + keyLen
+		}
+		est.total += distinctCost(g.count+delta, g.base) - distinctCost(g.count, g.base)
+		g.count += delta
+		if g.count <= 0 {
+			delete(est.keys, kh)
+		} else {
+			est.keys[kh] = g
+		}
+	}
+	hc := est.hosts[e.HostKeyLine]
+	est.total += distinctCost(hc+delta, 10+len(e.HostKeyLine)) - distinctCost(hc, 10+len(e.HostKeyLine))
+	setOrDelete(est.hosts, e.HostKeyLine, hc+delta)
+	for j := range e.AccessPolicies {
+		pk := accessPolicyKey(e.AccessPolicies[j])
+		pc := est.policies[pk]
+		est.total += distinctCost(pc+delta, 10+len(pk)) - distinctCost(pc, 10+len(pk))
+		setOrDelete(est.policies, pk, pc+delta)
+	}
+}
+
+func (est *entriesEstimator) applyCIDRs(items []string, delta int) {
+	if len(items) == 0 {
+		return
+	}
+	ch, cLen := hashStringSliceFNV128(items)
+	if cLen-1 < dedupMinLen {
+		est.total += delta * cLen
+		return
+	}
+	g := est.cidrs[ch]
+	if g.count == 0 {
+		g.base = cLen
+	}
+	est.total += dedupTableCost(g.count+delta, g.base) - dedupTableCost(g.count, g.base)
+	g.count += delta
+	if g.count <= 0 {
+		delete(est.cidrs, ch)
+	} else {
+		est.cidrs[ch] = g
+	}
+}
+
+func distinctCost(count, base int) int {
+	if count <= 0 {
+		return 0
+	}
+	return base
+}
+
+func setOrDelete[K comparable](m map[K]int, k K, v int) {
+	if v <= 0 {
+		delete(m, k)
+		return
+	}
+	m[k] = v
 }
 
 func estimateDedupCIDRBytes(seen map[[2]uint64]uint8, items []string) int {

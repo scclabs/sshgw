@@ -101,6 +101,16 @@ type gatewayPlanResult struct {
 	plan              sshgateway.Plan
 	nextExpiry        time.Time
 	backendNamespaces []string
+	// shardHint identifies the incremental Builder revision plan.Routes was
+	// committed at, letting shard planning skip unchanged shards. A zero hint
+	// selects the full shard planning path.
+	shardHint shardPlanHint
+}
+
+// shardPlanHint ties a plan to the Builder revision that produced it.
+type shardPlanHint struct {
+	builder *sshgateway.Builder
+	rev     uint64
 }
 
 // parentGateway is the SSHGateway a parentRef names. Gateways live in the
@@ -420,7 +430,13 @@ func planSSHGatewayWithCache(
 			clear(gwState.routes)
 			gwState.hasLastPlan = false
 			gwState.hasLastEpochs = false
+			gwState.builder = nil
 		}
+		if gwState.builder == nil {
+			gwState.builder = sshgateway.NewBuilder(sshgateway.BuilderOptions{OmitClaimedUsernames: true})
+			gwState.backendNSCounts = nil
+		}
+		gwState.builder.Begin()
 		changedMask = depChangedMask(
 			stateCache.watchEpochsEnabled.Load(), gwState.hasLastEpochs, snapEpochs, gwState.lastEpochs,
 		)
@@ -455,7 +471,10 @@ func planSSHGatewayWithCache(
 		policyCache:      make(map[string][]v1.SSHAccessPolicy),
 		authKeysCache:    make(map[string]resolvedAuthKeys),
 	}
-	attached := make([]sshgateway.Route, 0, len(routes.Items))
+	var attached []sshgateway.Route
+	if gwState == nil {
+		attached = make([]sshgateway.Route, 0, len(routes.Items))
+	}
 	var nextExpiry time.Time
 	cachedCount := 0
 
@@ -467,7 +486,7 @@ func planSSHGatewayWithCache(
 		expired, expiredAt, futureExp := routeExpiryState(route, now)
 		nextExpiry = earlierNonZeroTime(nextExpiry, futureExp)
 
-		gwRoute, polExpiry, admitted, cacheHit, cached, routeErr := memo.resolveOrCacheGatewayRoute(
+		gwRoute, polExpiry, admitted, cacheHit, version, routeErr := memo.resolveOrCacheGatewayRoute(
 			ctx, route, expired, expiredAt,
 		)
 		if routeErr != nil {
@@ -477,10 +496,15 @@ func planSSHGatewayWithCache(
 		if !cacheHit {
 			dirty = true
 		}
-		if cached {
+		if version != 0 {
 			cachedCount++
 		}
-		if admitted {
+		if !admitted {
+			continue
+		}
+		if gwState != nil {
+			gwState.builder.Set(gwRoute, version)
+		} else {
 			attached = append(attached, gwRoute)
 		}
 	}
@@ -498,22 +522,116 @@ func planSSHGatewayWithCache(
 		}
 	}
 
-	plan := sshgateway.Build(attached)
-	backendNS := collectAcceptedBackendNamespaces(attached, plan)
+	if gwState == nil {
+		plan := sshgateway.Build(attached)
+		return gatewayPlanResult{
+			plan:              plan,
+			nextExpiry:        nextExpiry,
+			backendNamespaces: collectAcceptedBackendNamespaces(attached, plan),
+		}, nil
+	}
+
+	// The incremental Builder re-evaluates only routes whose content or
+	// username-claim context changed and returns exactly sshgateway.Build's plan.
+	plan := gwState.builder.Commit()
 	res := gatewayPlanResult{
 		plan:              plan,
 		nextExpiry:        nextExpiry,
-		backendNamespaces: backendNS,
+		backendNamespaces: builderBackendNamespaces(gwState, plan),
+		shardHint:         shardPlanHint{builder: gwState.builder, rev: gwState.builder.Rev()},
 	}
-	if gwState != nil {
-		cachedRes := res
-		cachedRes.plan.ClaimedUsernames = nil
-		gwState.lastPlan = cachedRes
-		gwState.hasLastPlan = true
-		changedTooLarge := updateConfigTooLargeLocked(gwState, plan.Problems)
-		stateCache.emitRouteEvents(changedTooLarge)
-	}
+	gwState.lastPlan = res
+	gwState.hasLastPlan = true
+	changedTooLarge := updateConfigTooLargeLocked(gwState, plan.Problems)
+	stateCache.emitRouteEvents(changedTooLarge)
 	return res, nil
+}
+
+// builderBackendNamespaces returns collectAcceptedBackendNamespaces over the
+// routes held by gwState.builder, maintained incrementally from the Builder's
+// RouteChanges via per-namespace reference counts. Callers must hold
+// gwState.mu and call it after every Builder Commit.
+func builderBackendNamespaces(gwState *gatewayCachedState, plan sshgateway.Plan) []string {
+	b := gwState.builder
+	if b.Rev() == 0 {
+		// A fallback plan may reject additional routes (ConfigTooLarge): recount
+		// from the plan and rebuild the counters on the next incremental Commit.
+		gwState.backendNSCounts = nil
+		seenNS := make(map[string]struct{})
+		b.RangeRoutes(func(route *sshgateway.Route, _ bool) bool {
+			if _, rejected := plan.Problems[route.Namespace+"/"+route.Name]; !rejected {
+				addRouteBackendNamespaces(seenNS, route)
+			}
+			return true
+		})
+		return sortedNamespaceSet(seenNS)
+	}
+	counts := gwState.backendNSCounts
+	if counts == nil {
+		counts = make(map[string]int)
+		b.RangeRoutes(func(route *sshgateway.Route, rejected bool) bool {
+			if !rejected {
+				adjustRouteBackendNamespaces(counts, route, 1)
+			}
+			return true
+		})
+		gwState.backendNSCounts = counts
+		gwState.backendNS = sortedNamespaceCounts(counts)
+		return gwState.backendNS
+	}
+	changed := false
+	for _, ch := range b.RouteChanges() {
+		if ch.Old != nil && !ch.OldRejected && adjustRouteBackendNamespaces(counts, ch.Old, -1) {
+			changed = true
+		}
+		if ch.New != nil && !ch.NewRejected && adjustRouteBackendNamespaces(counts, ch.New, 1) {
+			changed = true
+		}
+	}
+	if changed {
+		gwState.backendNS = sortedNamespaceCounts(counts)
+	}
+	return gwState.backendNS
+}
+
+// adjustRouteBackendNamespaces adds delta to the reference count of every
+// backend namespace of route's enabled rules, reporting whether the set of
+// namespaces with a positive count changed.
+func adjustRouteBackendNamespaces(counts map[string]int, route *sshgateway.Route, delta int) bool {
+	changed := false
+	for j := range route.Rules {
+		rule := &route.Rules[j]
+		if rule.Disabled || rule.BackendRef == "" {
+			continue
+		}
+		ns, _, ok := strings.Cut(rule.BackendRef, "/")
+		if !ok || ns == "" {
+			continue
+		}
+		prev := counts[ns]
+		next := prev + delta
+		if next <= 0 {
+			delete(counts, ns)
+		} else {
+			counts[ns] = next
+		}
+		if (prev > 0) != (next > 0) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func sortedNamespaceCounts(counts map[string]int) []string {
+	if len(counts) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(counts))
+	for ns := range counts {
+		out = append(out, ns)
+	}
+	slices.Sort(out)
+	return out
 }
 
 type routePlanMemo struct {
@@ -540,7 +658,7 @@ func (m *routePlanMemo) resolveOrCacheGatewayRoute(
 	route *v1.SSHRoute,
 	expired bool,
 	expiredAt time.Time,
-) (gwRoute sshgateway.Route, policyNextExpiry time.Time, admitted, cacheHit, cached bool, err error) {
+) (gwRoute sshgateway.Route, policyNextExpiry time.Time, admitted, cacheHit bool, version uint64, err error) {
 	routeKey := client.ObjectKeyFromObject(route)
 	if m.gwState != nil && routeCacheable(route) {
 		if entry, ok := m.gwState.routes[routeKey]; ok &&
@@ -551,12 +669,11 @@ func (m *routePlanMemo) resolveOrCacheGatewayRoute(
 				ctx, m.c, m.gatewayNamespace, m.watchNamespace, entry.deps, m.changedMask, m.grantCache, m.policyCache,
 			)
 			if depErr != nil {
-				return sshgateway.Route{}, time.Time{}, false, false, false, depErr
+				return sshgateway.Route{}, time.Time{}, false, false, 0, depErr
 			}
 			if unchanged {
 				entry.scanGen = m.scanGen
-				m.gwState.routes[routeKey] = entry
-				return entry.gwRoute, entry.policyNextExpiry, entry.admitted, true, true, nil
+				return entry.gwRoute, entry.policyNextExpiry, entry.admitted, true, entry.buildVersion, nil
 			}
 		}
 	}
@@ -570,7 +687,7 @@ func (m *routePlanMemo) resolveOrCacheGatewayRoute(
 		m.parsedSelector, m.nsCache, m.depCache, depRec,
 	)
 	if err != nil {
-		return sshgateway.Route{}, time.Time{}, false, false, false, err
+		return sshgateway.Route{}, time.Time{}, false, false, 0, err
 	}
 
 	if admitted {
@@ -579,13 +696,17 @@ func (m *routePlanMemo) resolveOrCacheGatewayRoute(
 			m.backendCache, m.grantCache, m.policyCache, m.authKeysCache, m.depCache, depRec,
 		)
 		if err != nil {
-			return sshgateway.Route{}, time.Time{}, false, false, false, err
+			return sshgateway.Route{}, time.Time{}, false, false, 0, err
 		}
 	}
 
 	if m.gwState != nil {
 		if routeCacheable(route) && !depRec.uncacheable {
-			m.gwState.routes[routeKey] = cachedRouteEntry{
+			// A fresh build version tells the incremental Builder this content
+			// differs from any route previously Set under the same key.
+			m.gwState.nextBuildVersion++
+			version = m.gwState.nextBuildVersion
+			m.gwState.routes[routeKey] = &cachedRouteEntry{
 				routeUID:         route.UID,
 				routeGeneration:  route.Generation,
 				routeRV:          route.ResourceVersion,
@@ -595,13 +716,13 @@ func (m *routePlanMemo) resolveOrCacheGatewayRoute(
 				gwRoute:          gwRoute,
 				deps:             depRec.deps,
 				scanGen:          m.scanGen,
+				buildVersion:     version,
 			}
-			cached = true
 		} else {
 			delete(m.gwState.routes, routeKey)
 		}
 	}
-	return gwRoute, policyNextExpiry, admitted, false, cached, nil
+	return gwRoute, policyNextExpiry, admitted, false, version, nil
 }
 
 func sweepStaleCachedRoutes(gwState *gatewayCachedState, scanGen uint64, cachedCount int) bool {
@@ -661,16 +782,24 @@ func collectAcceptedBackendNamespaces(routes []sshgateway.Route, plan sshgateway
 		if _, rejected := plan.Problems[route.Namespace+"/"+route.Name]; rejected {
 			continue
 		}
-		for j := range route.Rules {
-			rule := &route.Rules[j]
-			if rule.Disabled || rule.BackendRef == "" {
-				continue
-			}
-			if ns, _, ok := strings.Cut(rule.BackendRef, "/"); ok && ns != "" {
-				seenNS[ns] = struct{}{}
-			}
+		addRouteBackendNamespaces(seenNS, route)
+	}
+	return sortedNamespaceSet(seenNS)
+}
+
+func addRouteBackendNamespaces(seenNS map[string]struct{}, route *sshgateway.Route) {
+	for j := range route.Rules {
+		rule := &route.Rules[j]
+		if rule.Disabled || rule.BackendRef == "" {
+			continue
+		}
+		if ns, _, ok := strings.Cut(rule.BackendRef, "/"); ok && ns != "" {
+			seenNS[ns] = struct{}{}
 		}
 	}
+}
+
+func sortedNamespaceSet(seenNS map[string]struct{}) []string {
 	if len(seenNS) == 0 {
 		return nil
 	}

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -406,6 +407,83 @@ func BenchmarkPlanSSHGatewayIncremental_WithWatchEpochs_10000Routes(b *testing.B
 		if err != nil || res.plan.AcceptedRoutes != 10000 {
 			b.Fatalf("incremental plan failed: accepted=%d err=%v", res.plan.AcceptedRoutes, err)
 		}
+	}
+}
+
+// toggleBenchRouteContent flips a real content change (source CIDR ACL) on
+// route and bumps its ResourceVersion and Generation like an API server update.
+func toggleBenchRouteContent(route *v1.SSHRoute, rev int) {
+	if rev%2 == 0 {
+		route.Spec.Rules[0].AllowedCIDRs = []string{testCIDR10}
+	} else {
+		route.Spec.Rules[0].AllowedCIDRs = []string{"192.168.0.0/16"}
+	}
+	route.ResourceVersion = strconv.Itoa(rev)
+}
+
+// BenchmarkPlanSSHGatewayContentChange_WithWatchEpochs_10000Routes measures
+// incremental re-planning when the content of 1 route out of 10,000 changes.
+func BenchmarkPlanSSHGatewayContentChange_WithWatchEpochs_10000Routes(b *testing.B) {
+	reader, gw, targetRoute, _ := buildIndexedBenchReader(b)
+	stateCache := NewGatewayStateCache()
+	stateCache.EnableWatchEpochs()
+	benchCtx := b.Context()
+	now := time.Now()
+
+	if res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache); err != nil ||
+		res.plan.AcceptedRoutes != benchIndexedRouteCount {
+		b.Fatalf("warmup failed: accepted=%d err=%v", res.plan.AcceptedRoutes, err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	rev := 2
+	for b.Loop() {
+		toggleBenchRouteContent(targetRoute, rev)
+		rev++
+		res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache)
+		if err != nil || res.plan.AcceptedRoutes != benchIndexedRouteCount {
+			b.Fatalf("incremental plan failed: accepted=%d err=%v", res.plan.AcceptedRoutes, err)
+		}
+	}
+}
+
+// BenchmarkPlanAndShardsContentChange_WithWatchEpochs_10000Routes measures the
+// end-to-end single-route update path of the gateway reconciler (incremental
+// plan + incremental shard planning across 32 shards) when the content of 1
+// route out of 10,000 changes.
+func BenchmarkPlanAndShardsContentChange_WithWatchEpochs_10000Routes(b *testing.B) {
+	const benchShardLimit = 64 * 1024
+	reader, gw, targetRoute, _ := buildIndexedBenchReader(b)
+	stateCache := NewGatewayStateCache()
+	stateCache.EnableWatchEpochs()
+	benchCtx := b.Context()
+	now := time.Now()
+
+	res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if shards, err := stateCache.planShardsHinted(gw.Name, res.plan, res.shardHint, benchShardLimit); err != nil ||
+		len(shards) < 2 {
+		b.Fatalf("warmup shards=%d err=%v", len(shards), err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	rev := 2
+	for b.Loop() {
+		toggleBenchRouteContent(targetRoute, rev)
+		rev++
+		res, err := planSSHGatewayWithCache(benchCtx, reader, gw.Namespace, "", gw, now, stateCache)
+		if err != nil || res.plan.AcceptedRoutes != benchIndexedRouteCount {
+			b.Fatalf("incremental plan failed: accepted=%d err=%v", res.plan.AcceptedRoutes, err)
+		}
+		planned, err := stateCache.planShardsHinted(gw.Name, res.plan, res.shardHint, benchShardLimit)
+		if err != nil || len(planned) < 2 {
+			b.Fatalf("planned shards=%d err=%v", len(planned), err)
+		}
+		benchSink = planned
 	}
 }
 
