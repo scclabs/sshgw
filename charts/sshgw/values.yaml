@@ -171,14 +171,20 @@ gatewayClass:
 ##
 rbac:
   ## RBAC resource scope
-  ## - false (default): read-only ClusterRole (plus deployments get and deployments/scale update to suspend
-  ##   gateways left outside gateway.namespace) + gateway.namespace Role for data-plane writes
-  ##   (Secrets grant create/get/list/patch/update/watch without delete)
+  ## - false (default): read-only ClusterRole + gateway.namespace Role for data-plane writes
+  ##   (Secrets grant create/get/list/patch/update/watch without delete). Cluster-wide
+  ##   out-of-namespace Deployment suspension is disabled unless allowOutOfNamespaceSuspend=true.
   ## - true: single-namespace Role in gateway.namespace (passes --watch-namespace; disables
   ##   cluster-scoped SSHGatewayClass and Namespace watches; SSHGateways must omit
   ##   spec.gatewayClassName and cannot use allowedRoutes.namespaces.from=Selector)
   ##
   namespaced: false
+
+  ## Grant cluster-wide apps/deployments (get) and apps/deployments/scale (update) in
+  ## ClusterRole so switching gateway.namespace can automatically scale down leftover
+  ## out-of-namespace gateway Deployments. Ignored when rbac.namespaced=true.
+  ##
+  allowOutOfNamespaceSuspend: false
 
   ## Helper roles for CRD management (admin/editor/viewer)
   ##

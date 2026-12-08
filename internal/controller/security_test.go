@@ -417,7 +417,10 @@ func TestUsernameConflictResolutionCascade(t *testing.T) {
 		},
 		gw,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: ns}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: ns},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: ns},
 			Type:       corev1.SecretTypeOpaque,
@@ -518,7 +521,7 @@ func TestDeploymentMatchesDetectsTemplateAndContainerDrift(t *testing.T) {
 		{"VolumeMounts", func(d *appsv1.Deployment) { d.Spec.Template.Spec.Containers[0].VolumeMounts = nil }},
 		{"Volumes", func(d *appsv1.Deployment) { d.Spec.Template.Spec.Volumes = nil }},
 		{"PodTemplate Labels", func(d *appsv1.Deployment) { d.Spec.Template.Labels["tampered"] = "yes" }},
-		{"HostKeyHash", func(d *appsv1.Deployment) { d.Spec.Template.Annotations[naming.AnnotationHostKeyHash] = "other" }},
+		{"HostKeyHash", func(d *appsv1.Deployment) { d.Spec.Template.Annotations[naming.AnnotationHostKeyHash] = testOtherKey }},
 		{"EnableServiceLinks", func(d *appsv1.Deployment) { d.Spec.Template.Spec.EnableServiceLinks = new(true) }},
 		{"AutomountServiceAccountToken", func(d *appsv1.Deployment) { d.Spec.Template.Spec.AutomountServiceAccountToken = new(true) }},
 		{"HostNetwork", func(d *appsv1.Deployment) { d.Spec.Template.Spec.HostNetwork = true }},
@@ -528,11 +531,11 @@ func TestDeploymentMatchesDetectsTemplateAndContainerDrift(t *testing.T) {
 			d.Spec.Template.Spec.Containers[0].Args = []string{testSubcmdProxy, "--listen-addr", ":2222"}
 		}},
 		{"Container Env", func(d *appsv1.Deployment) {
-			d.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "SSHGW_EXTRA", Value: "evil"}}
+			d.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "SSHGW_EXTRA", Value: testEvilValue}}
 		}},
 		{"Container EnvFrom", func(d *appsv1.Deployment) {
 			d.Spec.Template.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{
-				ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "evil"}},
+				ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: testEvilValue}},
 			}}
 		}},
 		{"ReadinessProbe", func(d *appsv1.Deployment) { d.Spec.Template.Spec.Containers[0].ReadinessProbe = nil }},

@@ -342,6 +342,7 @@ helm-lint: install-helm ## Lint the Helm chart and render it across default, nam
 	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set rbac.namespaced=true --set rbac.helpers.enabled=true --set metrics.secure=false >/dev/null
 	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set rbac.namespaced=true --set gateway.namespace=gateway-other --set metrics.enabled=false --set networkPolicy.enabled=true >/dev/null
 	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set rbac.helpers.enabled=true --set prometheus.enabled=true --set prometheus.gatewayMonitor.enabled=true --set networkPolicy.enabled=true >/dev/null
+	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set rbac.allowOutOfNamespaceSuspend=true >/dev/null
 	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set metrics.enabled=false --set prometheus.enabled=true --set networkPolicy.enabled=true >/dev/null
 
 .PHONY: verify-crd-sync

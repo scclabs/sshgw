@@ -88,8 +88,8 @@ spec:
 | `spec.affinity` | 空 | 节点/Pod 亲和性与反亲和性。 |
 | `spec.topologySpreadConstraints` | 空 | 拓扑分布约束（≤16）。 |
 | `spec.priorityClassName` | 空 | Pod 优先级类名（≤253）。 |
-| `spec.podLabels` | 空 | 附加到网关 Pod 的自定义标签（不覆盖控制器核心选择器标签，受 CRD 条目数上限校验）。 |
-| `spec.podAnnotations` | 空 | 附加到网关 Pod 的自定义注解（启用 `metrics` 时与 `prometheus.io/*` 合并，用户键值优先；控制器自动维护 `sshgw.scclabs.dev/hostkey-hash`，受 CRD 条目数上限校验）。 |
+| `spec.podLabels` | 空 | 附加到网关 Pod 的自定义标签（受 CRD 条目数上限校验；禁止 `control-plane` 及 `app.kubernetes.io/`、`sshgw.scclabs.dev/`、`kubernetes.io/`、`k8s.io/` 前缀并执行防御性剥离）。 |
+| `spec.podAnnotations` | 空 | 附加到网关 Pod 的自定义注解（启用 `metrics` 时与 `prometheus.io/*` 合并，用户键值优先；禁止安全/CNI/Mesh/控制面敏感前缀如 `sshgw.scclabs.dev/`、`kubectl.kubernetes.io/`、`kubernetes.io/`、`k8s.io/`、`container.apparmor.security.beta.kubernetes.io/`、`seccomp.security.alpha.kubernetes.io/`、`vault.hashicorp.com/`、`*.istio.io/`、`*linkerd.io/`、`k8s.v1.cni.cncf.io/`、`cni.projectcalico.org/`、`policy.cilium.io/`、`io.cilium/` 并执行防御性剥离）。 |
 
 ### 网络与 Service 扩展
 
@@ -103,10 +103,10 @@ spec:
 | `spec.loadBalancerIP` | 空 | 静态 LB IP（≤64）；**CEL 校验**：须为合法 IPv4/IPv6（`isIP(self)`）且仅 `LoadBalancer` 允许。 |
 | `spec.ipFamilyPolicy` | 空 | `SingleStack` / `PreferDualStack` / `RequireDualStack`。 |
 | `spec.ipFamilies` | 空 | IP 协议栈列表（≤2，取值 `IPv4`/`IPv6`，不可重复）；**CEL 校验**：配置双栈（2 项）时 `ipFamilyPolicy` 必须为非 `SingleStack`。 |
-| `spec.serviceAnnotations` | 空 | 附加到网关 Service 的托管注解（如云厂商 LB 参数，受 CRD 条目数上限校验），不影响外部控制器写入的注解。 |
+| `spec.serviceAnnotations` | 空 | 附加到网关 Service 的托管注解（保留 `metallb.universe.tf/*` 与云厂商 LB 注解，禁止 `sshgw.scclabs.dev/`、`kubectl.kubernetes.io/`、`kubernetes.io/`、`k8s.io/` 前缀并执行防御性剥离），不影响外部控制器写入的注解。 |
 | `spec.externalHost` | 空 | 客户端实际使用的公网 `host`、IP、`[ipv6]` 或 `host:port`（优先写入 `status.addresses` 并生成路由 `status.endpoint`）；**CEL + 控制器校验**须为合法主机/IP，禁止空白、控制字符、`\`、URI 分隔符（`@`/`/`/`?`/`#`）、Shell 元字符（`;`/`$`/引号）与不匹配方括号。 |
 | `spec.proxyProtocol.enabled` | `false` | 是否启用上游 L4 代理 PROXY protocol v1/v2 解析（透传客户端真实 IP）；强制 fail-closed 拒绝 v1 `UNKNOWN`、v2 `LOCAL`/`AF_UNSPEC` 与非 `STREAM` 传输类型（LB 健康检查请使用专用 HTTP `/healthz` 探针端口）。 |
-| `spec.proxyProtocol.allowedAddresses` | 空 | 允许发送 PROXY 头的可信上游 IP/CIDR 列表（≤64，单项 ≤64 字符）；**CEL 校验**：启用时非空。 |
+| `spec.proxyProtocol.allowedAddresses` | 空 | 允许发送 PROXY 头的可信上游 IP/CIDR 列表（≤64，单项 ≤64 字符；拒绝 `/0` 通配前缀如 `0.0.0.0/0`、`::/0`，报 `InvalidCIDR`）；**CEL 校验**：启用时非空。 |
 | `spec.proxyProtocol.readHeaderTimeout` | 默认 `200ms` | 读取 PROXY 头的超时时长（需 `> 0` 且 `<= 30s`）。 |
 | `spec.networkPolicy.enabled` | `false` | 是否创建数据面 `NetworkPolicy`（`sshgw-<gateway>`）。 |
 | `spec.networkPolicy.ingressFrom` | 空（放行全部来源到 SSH 端口） | SSH 监听端口入站来源 `NetworkPolicyPeer` 列表（≤32）。 |
@@ -135,8 +135,8 @@ spec:
 | `spec.rateLimit.window` | `1m` | 限流统计窗口时长（整秒，`1s`–`1h`）。 |
 | `spec.rateLimit.maxTrackedIPs` | `8192` | 内存限流表最大追踪桶数上限（64–65536），超限时 O(K) 优先保留已限流桶并清理过期/低频项，防止随机 IP 洪水引发 OOM。 |
 | `spec.rateLimit.ignoreIPs` | 空 | 额外豁免限流的 IP/CIDR（≤64，单项 ≤64 字符）。 |
-| `spec.extraHostKeySecretName` | 空 | 网关命名空间内附加主机密钥 `type: Opaque` Secret 名（DNS 子域名，≤253，不得为 `sshgw-identity`、主主机密钥 Secret 或其他 `SSHGateway` 持有的 `sshgw-*-hostkey` Secret）。支持标准非 Ed25519 键名 `ssh_host_ecdsa_key` 或 `ssh_host_rsa_key`（同时兼容旧键名 `ssh_host_ed25519_key`）。因 OpenSSH/Go `AddHostKey` 每种算法仅保留一把主机密钥，**必须使用与主 ed25519 密钥不同的算法（ECDSA 或 RSA）**；传入 ed25519 会被拒绝。密钥变化时数据面自动热重载并同步更新 `sshgw.scclabs.dev/hostkey-hash`。 |
-| `spec.audit.enabled` | `false` | 是否启用会话录屏审计（写入容器 `/var/log/sshgw/recordings`，基于 `os.Root` 沙箱隔离，同时采集 `stdout` 与 `stderr`，打开/写入失败或单会话录屏超过 `spec.audit.maxSessionSize`（默认 `64Mi`）时 fail-closed 拒绝/中止会话）。生产环境建议使用 PVC + `maxSessionSize`。 |
+| `spec.extraHostKeySecretName` | 空 | 网关命名空间内附加主机密钥 `type: Opaque` Secret 名（DNS 子域名，≤253，不得为 `sshgw-identity`、主主机密钥 Secret 或其他 `SSHGateway` 持有的 `sshgw-*-hostkey` Secret，且**必须带有标签 `sshgw.scclabs.dev/host-key: "true"`**；缺失、无标签、跨网关归属或类型错误均返回统一错误以消除存在性/类型探测 Oracle）。支持标准非 Ed25519 键名 `ssh_host_ecdsa_key` 或 `ssh_host_rsa_key`（同时兼容旧键名 `ssh_host_ed25519_key`）。因 OpenSSH/Go `AddHostKey` 每种算法仅保留一把主机密钥，**必须使用与主 ed25519 密钥不同的算法（ECDSA 或 RSA）**；传入 ed25519 会被拒绝。密钥变化时数据面自动热重载并同步更新 `sshgw.scclabs.dev/hostkey-hash`。 |
+| `spec.audit.enabled` | `false` | 是否启用会话录屏审计（按网关子目录隔离写入容器 `/var/log/sshgw/recordings/<gateway>`，通过 `--audit-gateway-subdir` 与 `os.Root` 沙箱隔离，同时采集 `stdout` 与 `stderr`，打开/写入失败或单会话录屏超过 `spec.audit.maxSessionSize`（默认 `64Mi`）时 fail-closed 拒绝/中止会话）。生产环境建议使用 PVC + `maxSessionSize`。 |
 | `spec.audit.format` | `asciicast` | 录屏格式：`asciicast`（v2 `.cast`，带时间戳与窗口缩放，可用 `asciinema play` 回放）或 `typescript`（纯终端输出文本记录，不含 timing 文件）。 |
 | `spec.audit.usernameAsSubdir` | `true` | 是否按客户端登录用户名创建子目录。 |
 | `spec.audit.persistentVolumeClaimName` | 空 | 持久化录屏的 PVC 名（DNS 子域名，≤253）；多副本需 `ReadWriteMany` PVC。**CEL 校验**：启用时与 `emptyDir` 必须二选一。 |
@@ -144,10 +144,11 @@ spec:
 | `spec.audit.emptyDirSizeLimit` | `256Mi` | `emptyDir: true` 时的容量上限（`Quantity`，CRD 默认 `256Mi`）。 |
 | `spec.audit.maxSessionSize` | `64Mi` | 单会话录屏大小上限（`Quantity`，须为正整字节数且不超过 `int64` 上限，CRD 默认 `64Mi`，映射数据面 `--audit-max-session-bytes`）；超限时 fail-closed 中止会话并递增 `sshgw_proxy_audit_write_errors_total`。 |
 
-### 容量与上游连接复用
+### 容量、配额与上游连接复用
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
+| `spec.maxUsernamesPerNamespace` | 空（不限制） | 可选，≥1；限制单个命名空间在该网关下已接纳及保留的去重 SSH 用户名总数（按路由创建时间、`namespace`、`name` 确定性裁决；超限路由报 `Invalid` 且不保留用户名）。 |
 | `spec.connectionLimits.maxConnections` | `4096` | 单 Pod 并发下游 TCP 连接上限（1–262144），渲染为 `--max-connections`。调高时需同步调高 `spec.resources.limits.memory`：每个空闲代理连接约 `128Ki`，大流量传输会话最高约 `512Ki`。 |
 | `spec.connectionLimits.maxUnauthConnections` | `512` | 单 Pod 并发未认证握手上限（1–65536，不得超过 `maxConnections`）。 |
 | `spec.connectionLimits.maxUnauthPerIP` | `32` | 单来源 IP（IPv4 `/32`、IPv6 `/64`）并发未认证握手上限（1–4096，不得超过 `maxUnauthConnections`）。 |
@@ -169,10 +170,10 @@ spec:
 | `spec.rules[].matches` | 是（1–16） | `username` 为客户端登录名，匹配 `^[a-z_][a-z0-9_-]{0,31}$`，在同一网关内全局唯一（同一路由跨规则重复亦报 `UsernameConflict`）。 |
 | `spec.rules[].disabled` | 否（默认 `false`） | 停用单条规则；若所有规则均停用则整条路由报 `Disabled`。 |
 | `spec.rules[].authorizedKeys` | 条件必填（≤64） | 内联 OpenSSH 公钥行（OpenAPI 模式校验每条不含 `\n`/`\r`；CEL 校验与 `authorizedKeysFrom` 至少设置一项）。禁止 options、证书、DSA 与不在 **2048–8192 位**范围内的 RSA。 |
-| `spec.rules[].authorizedKeysFrom` | 条件必填（≤16） | 从**同命名空间** `ConfigMap` 或 `type: Opaque` `Secret` 加载公钥（每项通过 `configMapRef` 或 `secretRef` **二选一**指定 `name`（DNS 子域名 ≤253）与可选 `key`，默认 `key: authorized_keys`；单键大小上限 `256 KiB`）。支持多行、`#` 注释与空行，同样严格校验公钥；单规则内联与外部去重后上限 `256` 把。**强烈建议为外部源对象添加标签 `sshgw.scclabs.dev/authorized-keys: "true"`**：带此标签的对象在控制面缓存中完整保留内容（≤256 KiB），确保格式错误的公钥准确报告 `InvalidAuthorizedKeys` 而非被缓存裁剪为 `AuthorizedKeysSourceNotFound`。 |
+| `spec.rules[].authorizedKeysFrom` | 条件必填（≤16） | 从**同命名空间** `ConfigMap` 或 `type: Opaque` `Secret` 加载公钥（每项通过 `configMapRef` 或 `secretRef` **二选一**指定 `name`（DNS 子域名 ≤253）与可选 `key`，默认 `key: authorized_keys`；单键大小上限 `256 KiB`）。支持多行、`#` 注释与空行，同样严格校验公钥；单规则内联与外部去重后上限 `256` 把。**`secretRef` 禁止引用 `sshgw-identity` 或 `sshgw-*-hostkey`，且 Secret 必须带有标签 `sshgw.scclabs.dev/authorized-keys: "true"`**（未标注、缺失或无键均返回统一的 `AuthorizedKeysSourceNotFound` 错误以防 Secret Oracle）；`configMapRef` 未标注该标签时，缺失 ConfigMap、缺键及解析错误亦统一报 `AuthorizedKeysSourceNotFound`，**标注 `sshgw.scclabs.dev/authorized-keys: "true"` 的 `ConfigMap` 才在格式错误时报告详细 `InvalidAuthorizedKeys`**。 |
 | `spec.rules[].allowedCIDRs` | 否（≤64，单项 ≤64 字符） | 允许的客户端源 IPv4/IPv6 CIDR，由原生 `sshgw-proxy`（`routes-00..31.dat`）在认证阶段实时 fail-closed 强制执行；为空表示不限制（受 `deniedCIDRs` 约束）。 |
 | `spec.rules[].deniedCIDRs` | 否（≤64，单项 ≤64 字符） | 拒绝的客户端源 IPv4/IPv6 CIDR，**优先于** `allowedCIDRs`；与 `allowedCIDRs` 均要求网关保留真实客户端 IP（`externalTrafficPolicy: Local` 或 `proxyProtocol`）。 |
-| `spec.rules[].backendRefs` | 是（恰好 1 个） | `name`（DNS 标签 ≤63）为后端 `Service` 名；`namespace`（可选，DNS 标签 ≤63，默认同命名空间；**跨命名空间时需目标命名空间存在匹配的 `SSHReferenceGrant`**）；`port`（1–65535，CRD 默认 `22`）；`username` 为网关登录后端的账号（≤32，`^[a-z_][a-z0-9_-]{0,31}$`）；`hostKey` 为可选内联 OpenSSH 主机公钥行（≤16384）。 |
+| `spec.rules[].backendRefs` | 是（恰好 1 个） | `name`（DNS 标签 ≤63）为后端 `Service` 名（**必须定义非空 `spec.selector`**，禁止无 selector 的 Service 与 `ExternalName` 以防跨命名空间 `Endpoints` SSRF；违反时报 `BackendNotFound` 且不保留用户名）；`namespace`（可选，DNS 标签 ≤63，默认同命名空间；**跨命名空间时需目标命名空间存在匹配的 `SSHReferenceGrant`**）；`port`（1–65535，CRD 默认 `22`）；`username` 为网关登录后端的账号（≤32，`^[a-z_][a-z0-9_-]{0,31}$`）；`hostKey` 为可选内联 OpenSSH 主机公钥行（≤16384）。 |
 
 客户端以 `username` 登录网关，网关再以 `backendRefs[].username` 登录后端，两个账号可以不同。
 

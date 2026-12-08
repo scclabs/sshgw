@@ -66,6 +66,7 @@ type depState struct {
 	rv           string
 	missing      bool
 	externalName bool
+	noSelector   bool
 }
 
 type routeDep struct {
@@ -1030,6 +1031,10 @@ func isNamespaceWatched(gatewayNamespace, watchNamespace, ns string) bool {
 	return watchNamespace == "" || ns == watchNamespace || ns == gatewayNamespace
 }
 
+func gatewayPlanSignature(gatewayNamespace string, listener v1.SSHListener, maxUsernamesPerNS int) string {
+	return listenerSignature(gatewayNamespace, listener) + "|" + strconv.Itoa(maxUsernamesPerNS)
+}
+
 func listenerSignature(gatewayNamespace string, listener v1.SSHListener) string {
 	var b strings.Builder
 	b.Grow(64)
@@ -1170,6 +1175,7 @@ func (d *depLookupCache) serviceState(ctx context.Context, c client.Reader, key 
 	st := depState{
 		rv:           d.scratchSvc.ResourceVersion,
 		externalName: d.scratchSvc.Spec.Type == corev1.ServiceTypeExternalName,
+		noSelector:   len(d.scratchSvc.Spec.Selector) == 0,
 	}
 	d.services[key] = st
 	return st, nil

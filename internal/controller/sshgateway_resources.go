@@ -128,9 +128,85 @@ const (
 
 	labelNamespaceMetadataName = "kubernetes.io/metadata.name"
 	eventActionReconcile       = "Reconcile"
+	extraHostKeyNotFoundMsg    = "extraHostKeySecretName Secret not found or not authorized for this SSHGateway"
+	prefixSSHGW                = "sshgw.scclabs.dev/"
+	prefixKubectl              = "kubectl.kubernetes.io/"
+	prefixKubernetes           = "kubernetes.io/"
+	prefixK8s                  = "k8s.io/"
 )
 
-var extraHostKeyDataKeys = [...]string{sshHostECDSAKey, sshHostRSAKey, sshgateway.SSHHostKeyKey}
+var (
+	extraHostKeyDataKeys = [...]string{sshHostECDSAKey, sshHostRSAKey, sshgateway.SSHHostKeyKey}
+
+	disallowedPodLabelPrefixes = [...]string{
+		"app.kubernetes.io/",
+		prefixSSHGW,
+		prefixKubernetes,
+		prefixK8s,
+	}
+	disallowedPodAnnotationPrefixes = [...]string{
+		prefixSSHGW,
+		prefixKubectl,
+		prefixKubernetes,
+		prefixK8s,
+		"container.apparmor.security.beta.kubernetes.io/",
+		"seccomp.security.alpha.kubernetes.io/",
+		"vault.hashicorp.com/",
+		"sidecar.istio.io/",
+		"proxy.istio.io/",
+		"inject.istio.io/",
+		"traffic.sidecar.istio.io/",
+		"linkerd.io/",
+		"config.linkerd.io/",
+		"k8s.v1.cni.cncf.io/",
+		"cni.projectcalico.org/",
+		"policy.cilium.io/",
+		"io.cilium/",
+	}
+	disallowedServiceAnnotationPrefixes = [...]string{
+		prefixSSHGW,
+		prefixKubectl,
+		prefixKubernetes,
+		prefixK8s,
+	}
+)
+
+func hasAnyPrefix(s string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDisallowedPodLabel(k string) bool {
+	return k == "control-plane" || hasAnyPrefix(k, disallowedPodLabelPrefixes[:])
+}
+
+func isDisallowedPodAnnotation(k string) bool {
+	return hasAnyPrefix(k, disallowedPodAnnotationPrefixes[:])
+}
+
+func isDisallowedServiceAnnotation(k string) bool {
+	return hasAnyPrefix(k, disallowedServiceAnnotationPrefixes[:])
+}
+
+func validateDisallowedMetaKeys(field string, m map[string]string, disallow func(string) bool) (string, string) {
+	if len(m) == 0 {
+		return "", ""
+	}
+	var badKey string
+	for k := range m {
+		if disallow(k) && (badKey == "" || k < badKey) {
+			badKey = k
+		}
+	}
+	if badKey != "" {
+		return v1.SSHReasonInvalid, fmt.Sprintf("%s key %q is reserved or disallowed", field, badKey)
+	}
+	return "", ""
+}
 
 type validatedGatewayConfig struct {
 	listener            v1.SSHListener
@@ -180,6 +256,18 @@ func (r *SSHGatewayReconciler) validateGatewaySpec(
 		return validatedGatewayConfig{}, v1.SSHReasonInvalid, "invalid externalHost", nil
 	}
 	if reason, msg := validateGatewayServiceSpec(gw); reason != "" {
+		return validatedGatewayConfig{}, reason, msg, nil
+	}
+	if gw.Spec.MaxUsernamesPerNamespace != nil && *gw.Spec.MaxUsernamesPerNamespace < 1 {
+		return validatedGatewayConfig{}, v1.SSHReasonInvalid, "maxUsernamesPerNamespace must be at least 1", nil
+	}
+	if reason, msg := validateDisallowedMetaKeys("podLabels", gw.Spec.PodLabels, isDisallowedPodLabel); reason != "" {
+		return validatedGatewayConfig{}, reason, msg, nil
+	}
+	if reason, msg := validateDisallowedMetaKeys("podAnnotations", gw.Spec.PodAnnotations, isDisallowedPodAnnotation); reason != "" {
+		return validatedGatewayConfig{}, reason, msg, nil
+	}
+	if reason, msg := validateDisallowedMetaKeys("serviceAnnotations", gw.Spec.ServiceAnnotations, isDisallowedServiceAnnotation); reason != "" {
 		return validatedGatewayConfig{}, reason, msg, nil
 	}
 	sourceRanges, err := sshgateway.ParseCIDRList(gw.Spec.LoadBalancerSourceRanges)
@@ -430,6 +518,15 @@ func validateProxyProtocol(pp *v1.SSHGatewayProxyProtocolSpec) ([]string, string
 	if err != nil {
 		return nil, v1.SSHReasonInvalidCIDR, fmt.Sprintf("invalid proxyProtocol.allowedAddresses: %s", err)
 	}
+	for _, entry := range addrs {
+		if !strings.Contains(entry, "/") {
+			continue
+		}
+		if pfx, parseErr := netip.ParsePrefix(entry); parseErr == nil && pfx.Bits() == 0 {
+			return nil, v1.SSHReasonInvalidCIDR,
+				fmt.Sprintf("invalid proxyProtocol.allowedAddresses: wildcard prefix %q is not allowed", entry)
+		}
+	}
 	if pp.ReadHeaderTimeout != nil {
 		d := pp.ReadHeaderTimeout.Duration
 		if d <= 0 || d > maxProxyReadHeaderTimeout {
@@ -502,20 +599,20 @@ func (r *SSHGatewayReconciler) validateExtraHostKey(
 		return nil, "", "", "", err
 	}
 	if !found {
-		return nil, "", v1.SSHReasonInvalid, fmt.Sprintf("extraHostKeySecretName Secret %q not found", secretName), nil
+		return nil, "", v1.SSHReasonInvalid, extraHostKeyNotFoundMsg, nil
 	}
 	if ctrlRef := metav1.GetControllerOf(sec); ctrlRef != nil &&
 		ctrlRef.Kind == kindSSHGateway && ctrlRef.UID != gw.UID {
-		return nil, "", v1.SSHReasonInvalid,
-			fmt.Sprintf("extraHostKeySecretName Secret %q is owned by another SSHGateway", secretName), nil
+		return nil, "", v1.SSHReasonInvalid, extraHostKeyNotFoundMsg, nil
 	}
 	if ownerGW := sec.Labels[naming.LabelSSHGateway]; ownerGW != "" && ownerGW != gw.Name {
-		return nil, "", v1.SSHReasonInvalid,
-			fmt.Sprintf("extraHostKeySecretName Secret %q belongs to another SSHGateway", secretName), nil
+		return nil, "", v1.SSHReasonInvalid, extraHostKeyNotFoundMsg, nil
 	}
 	if sec.Type != "" && sec.Type != corev1.SecretTypeOpaque {
-		return nil, "", v1.SSHReasonInvalid,
-			fmt.Sprintf("extraHostKeySecretName Secret %q must have type Opaque (got %q)", secretName, sec.Type), nil
+		return nil, "", v1.SSHReasonInvalid, extraHostKeyNotFoundMsg, nil
+	}
+	if !hasHostKeyLabel(sec.Labels) {
+		return nil, "", v1.SSHReasonInvalid, extraHostKeyNotFoundMsg, nil
 	}
 	var foundKey string
 	for _, k := range extraHostKeyDataKeys {
@@ -1122,6 +1219,13 @@ func (r *SSHGatewayReconciler) suspendDataPlane(ctx context.Context, gw *v1.SSHG
 	deploy := &appsv1.Deployment{}
 	key := types.NamespacedName{Namespace: gw.Namespace, Name: naming.SSHGatewayName(gw.Name)}
 	if err := reader.Get(ctx, key, deploy); err != nil {
+		if !inGWNS && apierrors.IsForbidden(err) {
+			logf.FromContext(ctx).Info(
+				"Skipping out-of-namespace Deployment suspension due to missing RBAC permissions",
+				"sshgateway", client.ObjectKeyFromObject(gw), "deployment", key,
+			)
+			return nil
+		}
 		return client.IgnoreNotFound(err)
 	}
 	if !metav1.IsControlledBy(deploy, gw) ||
@@ -1140,9 +1244,8 @@ func (r *SSHGatewayReconciler) suspendDataPlane(ctx context.Context, gw *v1.SSHG
 			return client.IgnoreNotFound(err)
 		}
 	} else {
-		// Outside GatewayNamespace the ClusterRole grants only deployments get and
-		// deployments/scale update so the controller can fail-closed suspend old
-		// gateways without cluster-wide Deployment write privileges.
+		// Outside GatewayNamespace, cluster-wide Deployment scale suspension is an
+		// optional Helm RBAC opt-in (rbac.allowOutOfNamespaceSuspend).
 		scale := &autoscalingv1.Scale{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace:       deploy.Namespace,
@@ -1158,6 +1261,13 @@ func (r *SSHGatewayReconciler) suspendDataPlane(ctx context.Context, gw *v1.SSHG
 			client.WithSubResourceBody(scale),
 			fieldOwner,
 		); err != nil {
+			if apierrors.IsForbidden(err) {
+				logf.FromContext(ctx).Info(
+					"Skipping out-of-namespace Deployment scale suspension due to missing RBAC permissions",
+					"sshgateway", client.ObjectKeyFromObject(gw), "deployment", key,
+				)
+				return nil
+			}
 			return client.IgnoreNotFound(err)
 		}
 	}
@@ -1400,7 +1510,12 @@ func proxyLabels(gw *v1.SSHGateway) map[string]string {
 func proxyService(gw *v1.SSHGateway, name string, port int32, sourceRanges []string) *corev1.Service {
 	objMeta := proxyMeta(gw, name)
 	if len(gw.Spec.ServiceAnnotations) > 0 {
-		ann := maps.Clone(gw.Spec.ServiceAnnotations)
+		ann := make(map[string]string, len(gw.Spec.ServiceAnnotations)+1)
+		for k, v := range gw.Spec.ServiceAnnotations {
+			if !isDisallowedServiceAnnotation(k) {
+				ann[k] = v
+			}
+		}
 		delete(ann, naming.AnnotationManagedServiceAnnotations)
 		delete(ann, naming.AnnotationSpecHash)
 		if len(ann) > 0 {
@@ -1573,7 +1688,11 @@ func proxyDeployment(
 ) *appsv1.Deployment {
 	selectorLabels := proxyLabels(gw)
 	podLabels := make(map[string]string, len(selectorLabels)+len(gw.Spec.PodLabels))
-	maps.Copy(podLabels, gw.Spec.PodLabels)
+	for k, v := range gw.Spec.PodLabels {
+		if !isDisallowedPodLabel(k) {
+			podLabels[k] = v
+		}
+	}
 	maps.Copy(podLabels, selectorLabels)
 
 	podAnnotations := proxyPodAnnotations(gw, hostKeyHash)
@@ -1695,11 +1814,13 @@ func proxyPodAnnotations(gw *v1.SSHGateway, hostKeyHash string) map[string]strin
 			"prometheus.io/path":   "/metrics",
 		}
 	}
-	if len(gw.Spec.PodAnnotations) > 0 {
-		if out == nil {
-			out = make(map[string]string, len(gw.Spec.PodAnnotations)+1)
+	for k, v := range gw.Spec.PodAnnotations {
+		if !isDisallowedPodAnnotation(k) {
+			if out == nil {
+				out = make(map[string]string, len(gw.Spec.PodAnnotations)+1)
+			}
+			out[k] = v
 		}
-		maps.Copy(out, gw.Spec.PodAnnotations)
 	}
 	if hostKeyHash != "" {
 		if out == nil {
@@ -1758,6 +1879,7 @@ func proxyArgs(gw *v1.SSHGateway, cfg validatedGatewayConfig, gracePeriod int64,
 		args = append(args,
 			"--audit-dir", proxyRecordingsDir,
 			"--audit-format", auditFormat(gw),
+			"--audit-gateway-subdir", gw.Name,
 		)
 		if auditUsernameAsSubdir(gw) {
 			args = append(args, "--audit-username-subdir")

@@ -135,9 +135,13 @@ func TestPhase2_ExtraHostKeyCrossGatewayRejected(t *testing.T) {
 
 	otherPrimaryName := naming.SSHHostKeySecret(naming.SSHGatewayName(gwB.Name))
 	ownedByB := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "custom-sec-b", Namespace: configNamespace},
-		Type:       corev1.SecretTypeOpaque,
-		Data:       map[string][]byte{sshHostECDSAKey: ecdsaPriv},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "custom-sec-b",
+			Namespace: configNamespace,
+			Labels:    map[string]string{naming.LabelHostKey: testAuthorizedKeysVal},
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{sshHostECDSAKey: ecdsaPriv},
 	}
 	setControllerOwner(gwB, ownedByB)
 
@@ -145,7 +149,10 @@ func TestPhase2_ExtraHostKeyCrossGatewayRejected(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "labeled-sec-b",
 			Namespace: configNamespace,
-			Labels:    map[string]string{naming.LabelSSHGateway: gwB.Name},
+			Labels: map[string]string{
+				naming.LabelHostKey:    testAuthorizedKeysVal,
+				naming.LabelSSHGateway: gwB.Name,
+			},
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: map[string][]byte{sshHostECDSAKey: ecdsaPriv},
@@ -421,10 +428,20 @@ func TestPhase2_UnlabeledAuthorizedKeysSecretNoOracle(t *testing.T) {
 		Type: corev1.SecretTypeOpaque,
 		Data: map[string][]byte{testPhase2SecretKeysKey: []byte("not-a-valid-key")},
 	}
-	cl := newTestFakeClient(t, unlabeledBad, unlabeledGood, labeledBad)
+	labeledGood := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "labeled-pub",
+			Namespace: testTenantNS,
+			Labels:    map[string]string{naming.LabelAuthorizedKeys: testAuthorizedKeysVal},
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{sshgateway.DefaultAuthorizedKeysDataKey: []byte(pub + "\n")},
+	}
+	cl := newTestFakeClient(t, unlabeledBad, unlabeledGood, labeledBad, labeledGood)
 
-	// Missing Secret, unlabeled Secret missing key, and unlabeled Secret with non-key data
-	// MUST return identical sourceErr (secretAuthKeysNotFoundMsg) and empty parseErr.
+	// Missing Secret, unlabeled Secret missing key, unlabeled Secret with non-key data,
+	// and unlabeled Secret with valid public keys MUST return identical sourceErr
+	// (secretAuthKeysNotFoundMsg) and empty parseErr.
 	for _, tc := range []struct {
 		name string
 		ref  v1.SSHObjectKeySelector
@@ -432,6 +449,7 @@ func TestPhase2_UnlabeledAuthorizedKeysSecretNoOracle(t *testing.T) {
 		{"missing secret", v1.SSHObjectKeySelector{Name: "does-not-exist", Key: testPhase2SecretPassKey}},
 		{"unlabeled missing key", v1.SSHObjectKeySelector{Name: unlabeledBad.Name, Key: "other-key"}},
 		{"unlabeled existing non-key data", v1.SSHObjectKeySelector{Name: unlabeledBad.Name, Key: testPhase2SecretPassKey}},
+		{"unlabeled existing valid pubkey", v1.SSHObjectKeySelector{Name: unlabeledGood.Name}},
 	} {
 		res, err := loadAuthorizedKeysSource(
 			t.Context(), cl, testTenantNS,
@@ -456,14 +474,14 @@ func TestPhase2_UnlabeledAuthorizedKeysSecretNoOracle(t *testing.T) {
 		t.Fatalf("labeled bad secret = (%q, %q, %v), want parseErr", resLabeled.sourceErr, resLabeled.parseErr, err)
 	}
 
-	// Unlabeled Secret containing valid public keys still works.
+	// Labeled Secret containing valid public keys succeeds.
 	resGood, err := loadAuthorizedKeysSource(
 		t.Context(), cl, testTenantNS,
-		v1.SSHAuthorizedKeysSource{SecretRef: &v1.SSHObjectKeySelector{Name: unlabeledGood.Name}},
+		v1.SSHAuthorizedKeysSource{SecretRef: &v1.SSHObjectKeySelector{Name: labeledGood.Name}},
 		nil, nil, nil,
 	)
 	if err != nil || resGood.sourceErr != "" || resGood.parseErr != "" || resGood.keySet.Len() != 1 {
-		t.Fatalf("unlabeled valid secret = (%+v, %v), want 1 key", resGood, err)
+		t.Fatalf("labeled valid secret = (%+v, %v), want 1 key", resGood, err)
 	}
 
 	// Malformed inline AuthorizedKeys must NOT be masked when AuthorizedKeysFrom is missing.
@@ -642,7 +660,10 @@ func TestPhase2_ConfigTooLargeRouteStatusSync(t *testing.T) {
 	cl := newTestFakeClient(t,
 		gw, route,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS},
 			Type:       corev1.SecretTypeOpaque,
@@ -734,7 +755,10 @@ func TestPhase2_StateCacheGenerationKeyingZeroRetentionAndWatchEpochs(t *testing
 	base := newTestFakeClient(t,
 		gw, pol, route,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS, ResourceVersion: "1"}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS, ResourceVersion: "2"}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS, ResourceVersion: "2"},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS, ResourceVersion: "3"},
 			Type:       corev1.SecretTypeOpaque,

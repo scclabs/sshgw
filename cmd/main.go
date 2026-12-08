@@ -157,11 +157,37 @@ func parseManagerFlags() (managerConfig, error) {
 	if cfg.gatewayImage == "" {
 		return cfg, errors.New("flag --gateway-image must not be empty")
 	}
+	if isUnpinnedGatewayImage(cfg.gatewayImage) {
+		setupLog.Info(
+			"Warning: gateway image uses mutable tag or omits tag or digest; pin an explicit release tag or digest",
+			"gatewayImage", cfg.gatewayImage,
+		)
+	}
 	if cfg.watchNamespace != "" {
 		setupLog.Info("Running in single-namespace mode; disabling cluster-scoped watches",
 			"watchNamespace", cfg.watchNamespace, "gatewayNamespace", cfg.gatewayNamespace)
 	}
 	return cfg, nil
+}
+
+func isUnpinnedGatewayImage(image string) bool {
+	trimmed := strings.TrimSpace(image)
+	if trimmed == "" {
+		return true
+	}
+	tail := trimmed
+	if slash := strings.LastIndexByte(trimmed, '/'); slash >= 0 {
+		tail = trimmed[slash+1:]
+	}
+	if name, digest, hasDigest := strings.Cut(tail, "@"); hasDigest {
+		if digest == "" {
+			return true
+		}
+		_, tag, hasTag := strings.Cut(name, ":")
+		return hasTag && (tag == "" || tag == "latest")
+	}
+	_, tag, hasTag := strings.Cut(tail, ":")
+	return !hasTag || tag == "" || tag == "latest"
 }
 
 func buildMetricsServerOptions(cfg managerConfig) metricsserver.Options {

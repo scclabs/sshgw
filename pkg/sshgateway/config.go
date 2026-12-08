@@ -107,6 +107,13 @@ type Rule struct {
 	// RefNotPermitted indicates a cross-namespace backend reference was not
 	// permitted by any SSHReferenceGrant.
 	RefNotPermitted bool
+	// BackendInvalid indicates the referenced backend Service is invalid (for
+	// example type ExternalName or lacking a pod selector) and must not
+	// reserve usernames.
+	BackendInvalid bool
+	// BackendError holds an optional diagnostic detail when backend Service
+	// resolution failed.
+	BackendError string
 	// BackendRef is an optional human-readable backend target (e.g. "ns/svc")
 	// used in diagnostic messages.
 	BackendRef string
@@ -142,6 +149,13 @@ type ConfigShard struct {
 	Index    int
 	FileName string
 	Data     []byte
+}
+
+// BuildOptions configures gateway route table planning.
+type BuildOptions struct {
+	// MaxUsernamesPerNamespace caps distinct claimed usernames per route
+	// namespace in deterministic route order. Zero or negative means unlimited.
+	MaxUsernamesPerNamespace int
 }
 
 // Plan is the desired routing state of one gateway: its accepted RouteEntries,
@@ -354,10 +368,12 @@ func checkRuleRefs(rule Rule) (Problem, bool, bool) {
 	}
 	if rule.Backend == "" {
 		msg := "the backend Service does not exist"
-		if rule.BackendRef != "" {
+		if rule.BackendError != "" {
+			msg = rule.BackendError
+		} else if rule.BackendRef != "" {
 			msg = fmt.Sprintf("the backend Service %q does not exist", rule.BackendRef)
 		}
-		return Problem{Reason: ReasonBackendNotFound, Message: msg}, true, true
+		return Problem{Reason: ReasonBackendNotFound, Message: msg}, true, !rule.BackendInvalid
 	}
 	if !isValidBackendAddr(rule.Backend) {
 		return Problem{Reason: ReasonInvalid, Message: "backend address is invalid"}, true, false
@@ -507,7 +523,7 @@ func ruleLocalFieldsValid(rule Rule, claimed, seen map[string]bool, bc *buildCac
 }
 
 func disabledRuleCanReserve(rule Rule, claimed, seen map[string]bool, bc *buildCache) bool {
-	if rule.RefNotPermitted || rule.HostKeyInlineInvalid ||
+	if rule.RefNotPermitted || rule.BackendInvalid || rule.HostKeyInlineInvalid ||
 		rule.AuthKeysSourceError != "" || rule.AuthKeysParseError != "" {
 		return false
 	}
@@ -703,31 +719,35 @@ func ValidateRoute(route Route) (Problem, bool) {
 	return p, bad
 }
 
-func reserveRouteUsernames(route Route, claimed map[string]bool, bc *buildCache) {
+func collectReservedUsernames(route Route, claimed map[string]bool, bc *buildCache) []string {
+	seen := make(map[string]bool, len(route.Rules))
+	var added []string
 	if route.ReserveOnly || route.Disabled {
 		for i := range route.Rules {
 			for _, u := range route.Rules[i].Usernames {
-				if IsValidUsername(u) {
-					claimed[u] = true
+				if IsValidUsername(u) && !claimed[u] && !seen[u] {
+					seen[u] = true
+					added = append(added, u)
 				}
 			}
 		}
-		return
+		return added
 	}
 	for i := range route.Rules {
 		if route.Rules[i].Disabled {
 			continue
 		}
 		for _, u := range route.Rules[i].Usernames {
-			if IsValidUsername(u) {
-				claimed[u] = true
+			if IsValidUsername(u) && !claimed[u] && !seen[u] {
+				seen[u] = true
+				added = append(added, u)
 			}
 		}
 	}
-	reserveDisabledRuleUsernames(route, claimed, bc)
+	return append(added, collectDisabledReservedUsernames(route, claimed, bc)...)
 }
 
-func reserveDisabledRuleUsernames(route Route, claimed map[string]bool, bc *buildCache) {
+func collectDisabledReservedUsernames(route Route, claimed map[string]bool, bc *buildCache) []string {
 	hasDisabled := false
 	for i := range route.Rules {
 		if route.Rules[i].Disabled {
@@ -736,7 +756,7 @@ func reserveDisabledRuleUsernames(route Route, claimed map[string]bool, bc *buil
 		}
 	}
 	if !hasDisabled {
-		return
+		return nil
 	}
 	seen := make(map[string]bool, len(route.Rules))
 	for i := range route.Rules {
@@ -746,6 +766,7 @@ func reserveDisabledRuleUsernames(route Route, claimed map[string]bool, bc *buil
 			}
 		}
 	}
+	var added []string
 	for i := range route.Rules {
 		if !route.Rules[i].Disabled {
 			continue
@@ -753,9 +774,37 @@ func reserveDisabledRuleUsernames(route Route, claimed map[string]bool, bc *buil
 		if !disabledRuleCanReserve(route.Rules[i], claimed, seen, bc) {
 			continue
 		}
-		for _, u := range route.Rules[i].Usernames {
-			claimed[u] = true
-		}
+		added = append(added, route.Rules[i].Usernames...)
+	}
+	return added
+}
+
+func reserveRouteUsernames(route Route, claimed map[string]bool, bc *buildCache) int {
+	added := collectReservedUsernames(route, claimed, bc)
+	for _, u := range added {
+		claimed[u] = true
+	}
+	return len(added)
+}
+
+func countPreparedUsernames(single preparedRule, multi []preparedRule) int {
+	if len(multi) == 0 {
+		return len(single.rule.Usernames)
+	}
+	n := 0
+	for i := range multi {
+		n += len(multi[i].rule.Usernames)
+	}
+	return n
+}
+
+func namespaceQuotaProblem(namespace string, limit int) Problem {
+	return Problem{
+		Reason: ReasonInvalid,
+		Message: fmt.Sprintf(
+			"namespace %q exceeds maxUsernamesPerNamespace (%d)",
+			namespace, limit,
+		),
 	}
 }
 
@@ -765,10 +814,49 @@ func reserveDisabledRuleUsernames(route Route, claimed map[string]bool, bc *buil
 // no unauthorized references) still reserve their usernames against hijacking
 // by newer routes; expired routes release them.
 func Build(routes []Route) Plan {
+	return BuildWithOptions(routes, BuildOptions{})
+}
+
+// BuildWithOptions plans the routing table of a gateway with additional
+// planning constraints such as per-namespace username quotas.
+func BuildWithOptions(routes []Route, opts BuildOptions) Plan {
+	plan, _ := buildPlan(routes, opts)
+	return plan
+}
+
+// CheckRouteConflictAndQuota evaluates whether route conflicts on a username
+// claimed by older routes or pushes route.Namespace past
+// opts.MaxUsernamesPerNamespace.
+func CheckRouteConflictAndQuota(route Route, older []Route, opts BuildOptions) Problem {
+	plan, nsClaimCount := buildPlan(older, opts)
+	claimed := plan.ClaimedUsernames
+	for i := range route.Rules {
+		if route.Rules[i].Disabled {
+			continue
+		}
+		for _, u := range route.Rules[i].Usernames {
+			if claimed != nil && claimed[u] {
+				return Problem{
+					Reason:  ReasonUsernameConflict,
+					Message: fmt.Sprintf("username %q is used by another route", u),
+				}
+			}
+		}
+	}
+	if opts.MaxUsernamesPerNamespace > 0 && !route.Expired && !route.Disabled {
+		needed := len(collectReservedUsernames(route, claimed, nil))
+		if nsClaimCount[route.Namespace]+needed > opts.MaxUsernamesPerNamespace {
+			return namespaceQuotaProblem(route.Namespace, opts.MaxUsernamesPerNamespace)
+		}
+	}
+	return Problem{}
+}
+
+func buildPlan(routes []Route, opts BuildOptions) (Plan, map[string]int) {
 	if len(routes) == 0 {
 		return Plan{
 			Problems: map[string]Problem{},
-		}
+		}, nil
 	}
 	ordered := slices.Clone(routes)
 	slices.SortStableFunc(ordered, func(a, b Route) int {
@@ -786,6 +874,10 @@ func Build(routes []Route) Plan {
 		Routes:   make([]RouteEntry, 0, len(ordered)),
 	}
 	claimed := make(map[string]bool, len(ordered))
+	var nsClaimCount map[string]int
+	if opts.MaxUsernamesPerNamespace > 0 {
+		nsClaimCount = make(map[string]int)
+	}
 	seenKeySets := make(map[string]struct{}, 64)
 	seenHostKeys := make(map[string]struct{}, 64)
 	seenPolicies := make(map[string]struct{}, 16)
@@ -793,7 +885,7 @@ func Build(routes []Route) Plan {
 	allUsernames := make([]string, 0, len(ordered))
 	totalEstBytes := 96 // shard 0 revision + gateway header line
 
-	appendPrepared := func(routeKey string, pr preparedRule) {
+	appendPrepared := func(routeKey string, pr preparedRule) int {
 		for _, u := range pr.rule.Usernames {
 			claimed[u] = true
 		}
@@ -816,6 +908,7 @@ func Build(routes []Route) Plan {
 			DeniedCIDRs:    pr.deniedCIDRs,
 			AccessPolicies: pr.accessPolicies,
 		})
+		return len(pr.rule.Usernames)
 	}
 
 	for i := range ordered {
@@ -824,12 +917,34 @@ func Build(routes []Route) Plan {
 		if bad {
 			plan.Problems[key(route)] = p
 			if !route.Expired && canReserve {
-				reserveRouteUsernames(route, claimed, bc)
+				added := collectReservedUsernames(route, claimed, bc)
+				if opts.MaxUsernamesPerNamespace <= 0 ||
+					nsClaimCount[route.Namespace]+len(added) <= opts.MaxUsernamesPerNamespace {
+					for _, u := range added {
+						claimed[u] = true
+					}
+					if nsClaimCount != nil {
+						nsClaimCount[route.Namespace] += len(added)
+					}
+				}
 			}
 			continue
 		}
 		if count == 0 {
 			continue
+		}
+		var disabledAdded []string
+		if !route.Expired {
+			disabledAdded = collectDisabledReservedUsernames(route, claimed, bc)
+		}
+		if opts.MaxUsernamesPerNamespace > 0 {
+			newUsers := countPreparedUsernames(single, multi) + len(disabledAdded)
+			if nsClaimCount[route.Namespace]+newUsers > opts.MaxUsernamesPerNamespace {
+				plan.Problems[key(route)] = namespaceQuotaProblem(
+					route.Namespace, opts.MaxUsernamesPerNamespace,
+				)
+				continue
+			}
 		}
 		var routeEst int
 		if len(multi) == 0 {
@@ -850,28 +965,35 @@ func Build(routes []Route) Plan {
 			// An older route rejected only for size still owns its usernames:
 			// a newer route must not take them over.
 			if !route.Expired {
-				reserveRouteUsernames(route, claimed, bc)
+				n := reserveRouteUsernames(route, claimed, bc)
+				if nsClaimCount != nil {
+					nsClaimCount[route.Namespace] += n
+				}
 			}
 			continue
 		}
 		totalEstBytes += routeEst
 		plan.AcceptedRoutes++
 		rk := key(route)
+		var addedCount int
 		if len(multi) == 0 {
-			appendPrepared(rk, single)
+			addedCount += appendPrepared(rk, single)
 		} else {
 			for j := range multi {
-				appendPrepared(rk, multi[j])
+				addedCount += appendPrepared(rk, multi[j])
 			}
 		}
-		if !route.Expired {
-			reserveDisabledRuleUsernames(route, claimed, bc)
+		for _, u := range disabledAdded {
+			claimed[u] = true
+		}
+		if nsClaimCount != nil {
+			nsClaimCount[route.Namespace] += addedCount + len(disabledAdded)
 		}
 	}
 
 	fitShardBuckets(&plan)
 	plan.ClaimedUsernames = claimed
-	return plan
+	return plan, nsClaimCount
 }
 
 func accessPolicyKey(p AccessPolicy) string {

@@ -88,7 +88,8 @@ func accessPolicySpecChangedPredicate() predicate.Predicate {
 
 func serviceSpecChangedPredicate() predicate.Predicate {
 	return updatePredicate(func(oldSvc, newSvc *corev1.Service) bool {
-		return oldSvc.Spec.Type != newSvc.Spec.Type
+		return oldSvc.Spec.Type != newSvc.Spec.Type ||
+			(len(oldSvc.Spec.Selector) == 0) != (len(newSvc.Spec.Selector) == 0)
 	})
 }
 
@@ -168,6 +169,10 @@ func isIdentitySecret(sec *corev1.Secret, gwNS string) bool {
 		sec.Name == naming.SSHIdentitySecretName
 }
 
+func hasHostKeyLabel(lbls map[string]string) bool {
+	return lbls[naming.LabelHostKey] == boolTrueString
+}
+
 // gatewaySecretPredicate consolidates identity, extra-hostkey, and route-referenced
 // Secret predicates into a single watch filter for SSHGatewayReconciler.
 func gatewaySecretPredicate(gwNS string) predicate.Predicate {
@@ -196,6 +201,11 @@ func gatewaySecretPredicate(gwNS string) predicate.Predicate {
 			if deletionChanged(oldSec, newSec) ||
 				!maps.EqualFunc(oldSec.Data, newSec.Data, bytes.Equal) ||
 				hasAuthorizedKeysLabel(oldSec.Labels) != hasAuthorizedKeysLabel(newSec.Labels) {
+				return true
+			}
+			if inGWNS(newSec) && (oldSec.Type != newSec.Type ||
+				hasHostKeyLabel(oldSec.Labels) != hasHostKeyLabel(newSec.Labels) ||
+				oldSec.Labels[naming.LabelSSHGateway] != newSec.Labels[naming.LabelSSHGateway]) {
 				return true
 			}
 			if isIdentitySecret(newSec, gwNS) {
@@ -311,8 +321,13 @@ func routeRelevantGatewayPredicate(gwNS string) predicate.Predicate {
 				oldReason != newReason ||
 				oldMsg != newMsg ||
 				!slices.Equal(oldGW.Status.Addresses, newGW.Status.Addresses) ||
-				!equality.Semantic.DeepEqual(oldGW.Spec.Listeners, newGW.Spec.Listeners)
+				!equality.Semantic.DeepEqual(oldGW.Spec.Listeners, newGW.Spec.Listeners) ||
+				!int32PtrEqual(oldGW.Spec.MaxUsernamesPerNamespace, newGW.Spec.MaxUsernamesPerNamespace)
 		},
 		GenericFunc: func(e event.GenericEvent) bool { return e.Object != nil },
 	}
+}
+
+func int32PtrEqual(a, b *int32) bool {
+	return (a == nil && b == nil) || (a != nil && b != nil && *a == *b)
 }

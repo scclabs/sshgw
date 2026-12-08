@@ -28,7 +28,7 @@ Deployment sshgw-<gateway>  (sshgw-proxy: 原生 Go SSH 代理引擎, 纯公钥�
 | 资源 | 作用域 | 简称 | 作用 |
 | --- | --- | --- | --- |
 | `SSHGatewayClass` | 集群级 | `sgc` | 声明由哪个控制器处理；`controllerName` 必须为 `sshgw.scclabs.dev/ssh-gateway`，其他值被忽略。 |
-| `SSHGateway` | 命名空间级 | `sgw` | 一个独立的原生 `sshgw proxy` 数据面实例（名称须为 ≤49 字符的 DNS 标签）。位于 `--gateway-namespace` 且归属本控制器的**所有 `SSHGateway` 均可并行独立服务**，互不共享主机密钥与路由表；不在网关命名空间的网关置为 `Accepted=False`（`NotGatewayNamespace`）。已在服网关若被拒（`Accepted=False`，包括切换 `--gateway-namespace` 后遗留在旧命名空间的网关，或 `extraHostKeySecretName` 被删除/配置非法），控制器会把其数据面 `Deployment` 缩容到 0（跨命名空间时通过最小权限 `deployments/scale` 执行，fail-closed 停止使用旧路由表），同时保留 `Service`、分片 `ConfigMap` 与主机密钥，恢复 `Accepted=True` 或回滚 `--gateway-namespace` 后自动扩回。 |
+| `SSHGateway` | 命名空间级 | `sgw` | 一个独立的原生 `sshgw proxy` 数据面实例（名称须为 ≤49 字符的 DNS 标签）。位于 `--gateway-namespace` 且归属本控制器的**所有 `SSHGateway` 均可并行独立服务**，互不共享主机密钥与路由表；不在网关命名空间的网关置为 `Accepted=False`（`NotGatewayNamespace`）。已在服网关若被拒（`Accepted=False`）且处于网关命名空间时，控制器会把其数据面 `Deployment` 缩容到 0（fail-closed 停止使用旧路由表），同时保留 `Service`、分片 `ConfigMap` 与主机密钥，恢复 `Accepted=True` 后自动扩回；位于其他命名空间的遗留网关在显式启用 `rbac.allowOutOfNamespaceSuspend=true` 时通过 `deployments/scale` 缩容，未授权时记录 Warning 日志并洁净标记 `Accepted=False`。 |
 | `SSHRoute` | 命名空间级 | `sroute` | 一条或多条 用户名 → 后端 `sshd` 转发规则，可挂载到 1–8 个父网关，支持外部公钥源、来源 CIDR ACL、临时停用与定时过期。 |
 | `SSHReferenceGrant` | 命名空间级 | `srg` | 置于目标后端 `Service` 所在命名空间，显式授权指定来源命名空间的 `SSHRoute` 跨命名空间引用特定或全部 `Service`，并可选限定允许的后端 `usernames` 与 `ports`。 |
 | `SSHAccessPolicy` | 命名空间级 | `sap` | 置于目标后端 `Service` 所在命名空间，对访问本命名空间全部或指定 `Service` 的连接（含跨命名空间路由）强制叠加来源 IP 白/黑名单，支持单条 CIDR `expiresAt` 自动回收与 `AllowList` 空表/异常 fail-closed。 |
@@ -101,13 +101,13 @@ Deployment sshgw-<gateway>  (sshgw-proxy: 原生 Go SSH 代理引擎, 纯公钥�
 | `spec.disabled=true` 或所有规则均 `disabled=true` | `Accepted=False`，`Disabled`（保留用户名占用） |
 | `spec.expiresAt` 已到达 | `Accepted=False`（`Expired`），且 `Expired=True`（`Expired`）（释放用户名） |
 | 跨命名空间 `backendRefs[]`（命名空间、`Service` 名、后端 `username` 或 `port`）未被目标命名空间 `SSHReferenceGrant` 授权 | `ResolvedRefs=False`，`RefNotPermitted`（不探测目标 `Service`/`Secret`，防止存在性泄漏） |
-| 后端 `Service` 不存在或类型为 `ExternalName` | `ResolvedRefs=False`，`BackendNotFound` |
+| 后端 `Service` 不存在、类型为 `ExternalName` 或无非空 `spec.selector` | `ResolvedRefs=False`，`BackendNotFound`（`ExternalName` 与无 selector Service 均禁止保留用户名占用） |
 | 未提供内联 `hostKey` 且 `<service>-hostkey` 缺失或无有效主机密钥 | `ResolvedRefs=False`，`HostKeyNotFound` |
-| `authorizedKeysFrom` 引用的同命名空间 `ConfigMap`/`Secret` 或指定 key 缺失 | `ResolvedRefs=False`，`AuthorizedKeysSourceNotFound`（`secretRef` 统一报错以防 Secret 存在性探测） |
+| `authorizedKeysFrom` 引用的同命名空间 `ConfigMap`/`Secret` 或指定 key 缺失、`secretRef` 指向受保护网关密钥或缺少 `sshgw.scclabs.dev/authorized-keys: "true"` | `ResolvedRefs=False`，`AuthorizedKeysSourceNotFound`（统一报错以防存在性探测 Oracle） |
 | 公钥内容非法（含 options、证书、DSA、RSA 不在 2048–8192 位、解析为空或单规则去重后超过 256 把） | `Accepted=False`，`InvalidAuthorizedKeys` |
 | `allowedCIDRs`/`deniedCIDRs` 非法 | `Accepted=False`，`InvalidCIDR` |
 | 单条规则序列化超过 `64 KiB`（`MaxRuleBytes`），或所在分片桶/网关总容量已满（拒绝最新路由） | `Accepted=False`，`ConfigTooLarge` |
-| 后端地址或用户名语法非法 | `Accepted=False`，`Invalid` |
+| 后端地址/用户名语法非法，或所在命名空间超过网关 `spec.maxUsernamesPerNamespace` 配额 | `Accepted=False`，`Invalid`（超配额路由不保留用户名） |
 | 用户名已被同网关内更早创建的路由占用，或同一路由跨规则重复声明 | `Accepted=False`，`UsernameConflict` |
 
 说明：
@@ -124,5 +124,5 @@ Deployment sshgw-<gateway>  (sshgw-proxy: 原生 Go SSH 代理引擎, 纯公钥�
 - **增量状态缓存（`GatewayStateCache`）与零驻留分片缓存**：按 `(UID, Generation)`（不受状态子资源回写影响）与 Watch 驱动的依赖纪元（含目标后端命名空间的 `SSHAccessPolicy` 集合与最近 `expiresAt` 到期时间）缓存已解析的 `sshgateway.Route`；分片缓存仅保留输入哈希、配置哈希、数据摘要与字节大小（零 24 MiB 原始分片字节驻留，仅 ~3 KiB/网关），单条路由变更仅重新序列化受影响的 1 个分片（O(N/S)）并直接按预计算摘要比对跳过未变分片写入；临时 CIDR 到期时自动失效缓存并触发重规划。
 - **增量路由规划器（`sshgateway.Builder`）与脏分片掩码**：按 `(routeKey, version)` 增量评估路由冲突裁决并产出确定性排序与 `RouteKey`，配合 `planShardsHinted` 基于 `ChangedShardMaskSince` 的 32 位分片脏掩码跳过未变分片的重估算与重序列化；当总字节或单分片桶字节逼近 `builderIncrementalBudget` / `builderBucketBudget` 上限时自动回退到完整 `Build` + `fitShardBuckets` 裁剪以保持输出完全一致。
 - **64 分片 SHA-256 密钥缓存**：`pkg/sshgateway` 使用 64 分片有界缓存（按规范 `<type> <b64>` 摘要索引，避免重复注释占用与 16 KiB 原始公钥字符串留存），满槽重建小 map 以释放 Go map 桶内存。
-- **对象裁剪与 `UnsafeDisableDeepCopy`**：集群范围仅缓存 `type=Opaque` 的 `Secret`，完整保留网关命名空间 Secret 的 Finalizers/数据键；跨命名空间后端 `*-hostkey` Secret 受 `64 KiB` 上限约束并在 `Transform` 阶段即提取为 ~70B 公钥行（控制面堆中不驻留任何后端私钥 PEM）；外部 `authorizedKeysFrom` 源标注 `sshgw.scclabs.dev/authorized-keys: "true"` 时保留完整键值（≤256 KiB；超限或 PEM 私钥以哨兵标记保留从而准确报 `InvalidAuthorizedKeys` 而非被误判缺失），未标注对象则按 `BEGIN ... PRIVATE KEY` 与空格/制表符公钥前缀筛选。只读缓存类型（含 `Secret`、`SSHGateway`、`SSHRoute`、`SSHAccessPolicy`）启用 `UnsafeDisableDeepCopy`，并以单一合并 `Secret` Watch 降低事件分发开销。
+- **对象裁剪与 `UnsafeDisableDeepCopy`**：集群范围仅缓存 `type=Opaque` 的 `Secret`，完整保留网关命名空间 Secret 的 Finalizers/数据键；跨命名空间后端 `*-hostkey` Secret 受 `64 KiB` 上限约束并在 `Transform` 阶段即提取为 ~70B 公钥行（控制面堆中不驻留任何后端私钥 PEM）；网关命名空间外的 `Secret` 仅在标注 `sshgw.scclabs.dev/authorized-keys: "true"` 时保留非 `ssh_host_ed25519_key` 键，未标注 `Secret` 的全部非主机密钥均在 `Transform` 阶段直接丢弃；`authorizedKeysFrom` ConfigMap 标注 `sshgw.scclabs.dev/authorized-keys: "true"` 时完整保留合法/报错上下文。只读缓存类型（含 `Secret`、`SSHGateway`、`SSHRoute`、`SSHAccessPolicy`）启用 `UnsafeDisableDeepCopy`，并以单一合并 `Secret` Watch 降低事件分发开销。
 - **O(1) 冲突解析与精准索引**：在 `SSHRoute` 上维护 `backend`、`parent`、`username`、`backendNamespace`、`allBackendNamespaces`、`authKeysConfigMap`、`authKeysSecret` 七项 FieldIndex；`SSHRouteReconciler` 仅按 `username` 索引查询竞争路由完成 O(1) 冲突裁决，并在任意依赖变更时通过全量 BFS 同步入队多跳冲突兄弟路由以消除状态陈旧；`SSHAccessPolicy` 变更通过 `allBackendNamespaces` 索引 O(1) 精准唤醒受影响网关。

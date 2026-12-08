@@ -51,6 +51,7 @@ const (
 	testBackendRef  = "ns/svc"
 	testNSProd      = "prod"
 	testNSEvil      = "evil"
+	testNSA         = "ns-a"
 )
 
 func TestBuildPlanForRule(t *testing.T) {
@@ -650,5 +651,122 @@ func TestBuildTransientRefReservationValidatesInlineKeysAndPolicies(t *testing.T
 	}
 	if p, rejected := plan.Problems["prod/claim-bad-pol"]; rejected {
 		t.Fatalf("claim-bad-pol rejected (%+v), want accepted", p)
+	}
+}
+
+func TestBuildBackendInvalidDoesNotReserveUsernames(t *testing.T) {
+	key := clientKey(t)
+	hk := hostKey(t)
+	const wantMsg = `backend Service "evil/headless" must define a non-empty pod selector`
+
+	plan := Build([]Route{
+		route(testNSEvil, "no-selector", time.Unix(1, 0), Rule{
+			Usernames:      []string{testUserAlice},
+			AuthorizedKeys: []string{key},
+			BackendRef:     "evil/headless",
+			BackendInvalid: true,
+			BackendError:   wantMsg,
+			BackendUser:    testBackendUser,
+		}),
+		route(testNSProd, "legit", time.Unix(2, 0), Rule{
+			Usernames:      []string{testUserAlice},
+			AuthorizedKeys: []string{key},
+			Backend:        testBackend,
+			BackendUser:    testBackendUser,
+			HostKey:        hk,
+		}),
+	})
+
+	p, rejected := plan.Problems["evil/no-selector"]
+	if !rejected || p.Reason != ReasonBackendNotFound || p.Message != wantMsg {
+		t.Fatalf("evil/no-selector problem = %+v, want Reason=%s Msg=%q", p, ReasonBackendNotFound, wantMsg)
+	}
+	if p2, rejected2 := plan.Problems["prod/legit"]; rejected2 {
+		t.Fatalf("prod/legit rejected (%+v), invalid backend must not reserve usernames", p2)
+	}
+	if plan.AcceptedRoutes != 1 {
+		t.Fatalf("AcceptedRoutes = %d, want 1", plan.AcceptedRoutes)
+	}
+}
+
+func TestBuildWithOptionsMaxUsernamesPerNamespace(t *testing.T) {
+	key := clientKey(t)
+	hk := hostKey(t)
+	opts := BuildOptions{MaxUsernamesPerNamespace: 2}
+
+	r1 := route(testNSA, "r1", time.Unix(1, 0), Rule{
+		Usernames:      []string{"u1", "u2"},
+		AuthorizedKeys: []string{key},
+		Backend:        testBackend,
+		BackendUser:    testBackendUser,
+		HostKey:        hk,
+	})
+	r2OverQuota := route(testNSA, "r2-over", time.Unix(2, 0), Rule{
+		Usernames:      []string{"u3"},
+		AuthorizedKeys: []string{key},
+		Backend:        testBackend,
+		BackendUser:    testBackendUser,
+		HostKey:        hk,
+	})
+	r3OtherNS := route("ns-b", "r3-other-ns", time.Unix(3, 0), Rule{
+		Usernames:      []string{"u3"},
+		AuthorizedKeys: []string{key},
+		Backend:        testBackend,
+		BackendUser:    testBackendUser,
+		HostKey:        hk,
+	})
+	r4ReservedQuota := route("ns-c", "r4-missing", time.Unix(4, 0), Rule{
+		Usernames:      []string{"u4", "u5"},
+		AuthorizedKeys: []string{key},
+		BackendRef:     "ns-c/missing",
+		BackendUser:    testBackendUser,
+	})
+	r5NSCOver := route("ns-c", "r5-over", time.Unix(5, 0), Rule{
+		Usernames:      []string{"u6"},
+		AuthorizedKeys: []string{key},
+		Backend:        testBackend,
+		BackendUser:    testBackendUser,
+		HostKey:        hk,
+	})
+	r6NSDOverSingle := route("ns-d", "r6-too-many", time.Unix(6, 0), Rule{
+		Usernames:      []string{"u7", "u8", "u9"},
+		AuthorizedKeys: []string{key},
+		Backend:        testBackend,
+		BackendUser:    testBackendUser,
+		HostKey:        hk,
+	})
+
+	plan := BuildWithOptions([]Route{
+		r1, r2OverQuota, r3OtherNS, r4ReservedQuota, r5NSCOver, r6NSDOverSingle,
+	}, opts)
+
+	if p, bad := plan.Problems["ns-a/r2-over"]; !bad || p.Reason != ReasonInvalid {
+		t.Fatalf("ns-a/r2-over = %+v, want Reason=%s", p, ReasonInvalid)
+	}
+	if p, bad := plan.Problems["ns-b/r3-other-ns"]; bad {
+		t.Fatalf("ns-b/r3-other-ns rejected (%+v), rejected over-quota route must not reserve", p)
+	}
+	if p, bad := plan.Problems["ns-c/r5-over"]; !bad || p.Reason != ReasonInvalid {
+		t.Fatalf("ns-c/r5-over = %+v, want Reason=%s from reserved quota", p, ReasonInvalid)
+	}
+	if p, bad := plan.Problems["ns-d/r6-too-many"]; !bad || p.Reason != ReasonInvalid {
+		t.Fatalf("ns-d/r6-too-many = %+v, want Reason=%s", p, ReasonInvalid)
+	}
+	if plan.ClaimedUsernames["u7"] {
+		t.Fatalf("u7 from rejected over-quota route must not be claimed")
+	}
+
+	if p := CheckRouteConflictAndQuota(r2OverQuota, []Route{r1}, opts); p.Reason != ReasonInvalid {
+		t.Fatalf("CheckRouteConflictAndQuota over quota = %+v, want Reason=%s", p, ReasonInvalid)
+	}
+	dup := route(testNSA, "dup", time.Unix(7, 0), Rule{
+		Usernames:      []string{"u1"},
+		AuthorizedKeys: []string{key},
+		Backend:        testBackend,
+		BackendUser:    testBackendUser,
+		HostKey:        hk,
+	})
+	if p := CheckRouteConflictAndQuota(dup, []Route{r1}, opts); p.Reason != ReasonUsernameConflict {
+		t.Fatalf("CheckRouteConflictAndQuota conflict = %+v, want Reason=%s", p, ReasonUsernameConflict)
 	}
 }
