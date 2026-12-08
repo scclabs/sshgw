@@ -33,13 +33,6 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - pods
-  verbs:
-  - list
-  - patch
-- apiGroups:
-  - ""
-  resources:
   - secrets
   verbs:
   - create
@@ -90,7 +83,9 @@ rules:
   resources:
   - configmaps
   - namespaces
+{{- if .Values.rbac.legacyClusterSecretRead }}
   - secrets
+{{- end }}
   - services
   verbs:
   - get
@@ -178,13 +173,6 @@ rules:
   - patch
   - update
   - watch
-- apiGroups:
-  - ""
-  resources:
-  - pods
-  verbs:
-  - list
-  - patch
 - apiGroups:
   - ""
   resources:

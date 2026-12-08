@@ -150,8 +150,9 @@ gateway:
   namespace: ""
 
   ## The sshgw proxy image that serves each SSHGateway.
-  ## Empty defaults to the manager image (the same single binary provides both
-  ## the controller and the native proxy engine).
+  ## Empty defaults to the manager image (which bundles both /manager and the
+  ## standalone /sshgw-proxy binary). You may also point this to a minimal
+  ## standalone zero-k8s sshgw-proxy image built with `docker build --target proxy`.
   ##
   image: ""
 
@@ -171,7 +172,8 @@ gatewayClass:
 ##
 rbac:
   ## RBAC resource scope
-  ## - false (default): read-only ClusterRole + gateway.namespace Role for data-plane writes
+  ## - false (default): read-only ClusterRole (no cluster-wide Secrets read unless
+  ##   legacyClusterSecretRead=true) + gateway.namespace Role for data-plane writes
   ##   (Secrets grant create/get/list/patch/update/watch without delete). Cluster-wide
   ##   out-of-namespace Deployment suspension is disabled unless allowOutOfNamespaceSuspend=true.
   ## - true: single-namespace Role in gateway.namespace (passes --watch-namespace; disables
@@ -179,6 +181,14 @@ rbac:
   ##   spec.gatewayClassName and cannot use allowedRoutes.namespaces.from=Selector)
   ##
   namespaced: false
+
+  ## Grant cluster-wide secrets get/list/watch in ClusterRole and pass
+  ## --legacy-cluster-secret-read to the controller for legacy cross-namespace
+  ## Secret authorizedKeysFrom/hostkey migration. Keep false (default) to
+  ## enforce zero cluster-wide Secret read RBAC (use inline keys or labeled
+  ## ConfigMaps instead).
+  ##
+  legacyClusterSecretRead: false
 
   ## Grant cluster-wide apps/deployments (get) and apps/deployments/scale (update) in
   ## ClusterRole so switching gateway.namespace can automatically scale down leftover
@@ -276,8 +286,16 @@ prometheus:
     ##
     # annotations: {}
 
+## Optional Hyperscale signed binary snapshot server for streaming shard distribution.
+##
+snapshot:
+  enabled: false
+  port: 9443
+
 ## Network policies for controlling traffic flow.
-## Enable to restrict ingress to the controller manager (health probe port and, when enabled, metrics port).
+## Enable to restrict controller manager Ingress (health probe, optional metrics
+## port, and optional snapshot port when enabled) and Egress (strictly DNS 53/UDP,TCP
+## and kube-apiserver 443/TCP, 6443/TCP).
 ##
 networkPolicy:
   enabled: false

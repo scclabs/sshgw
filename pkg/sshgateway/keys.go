@@ -273,20 +273,76 @@ func ParsePublicKey(line string) (ssh.PublicKey, error) {
 	return entry.pub, nil
 }
 
-// ParseHostKey parses a backend host key stored in a <service>-hostkey Secret.
-// It accepts either a single-line OpenSSH public key or an OpenSSH PEM private
-// key (from which only the public key is extracted).
-func ParseHostKey(raw []byte) (ssh.PublicKey, error) {
+const errForbiddenPrivateHostKey = "parse host key: private key PEM is forbidden for backend host " +
+	"verification; provide an OpenSSH public key"
+
+func isPrivateKeyPEMLine(trimmed string) bool {
+	if len(trimmed) < 16 || !strings.HasPrefix(trimmed, "-----BEGIN ") {
+		return false
+	}
+	return strings.Contains(strings.ToUpper(trimmed), "PRIVATE KEY-----")
+}
+
+// ParseHostKeys parses one or more OpenSSH public keys stored in a
+// <service>-hostkey Secret or inline hostKey field. Blank lines and '#'
+// comments are skipped; every key line is validated (Ed25519, ECDSA, SK, and
+// RSA 2048-8192 only; DSA, certificates, and key options are rejected). PEM
+// private keys are explicitly forbidden and return an error.
+func ParseHostKeys(raw []byte) ([]ssh.PublicKey, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("parse host key: empty key data")
 	}
 	if len(raw) > MaxPrivateKeyPEMBytes {
 		return nil, fmt.Errorf("parse host key: exceeds %d bytes", MaxPrivateKeyPEMBytes)
 	}
-	if bytes.HasPrefix(bytes.TrimSpace(raw), []byte("-----BEGIN ")) {
-		return PublicKeyOf(raw)
+	var (
+		out  []ssh.PublicKey
+		seen map[string]struct{}
+	)
+	lineNum := 0
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		lineNum++
+		trimmed := strings.Trim(strings.TrimSuffix(line, "\r"), " \t")
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if isPrivateKeyPEMLine(trimmed) {
+			return nil, errors.New(errForbiddenPrivateHostKey)
+		}
+		entry, err := normalizeAuthorizedKeyCached(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("parse host key: line %d: %w", lineNum, err)
+		}
+		if len(out) == 0 {
+			out = append(out, entry.pub)
+			seen = make(map[string]struct{}, 4)
+			seen[entry.wireKeyB64] = struct{}{}
+			continue
+		}
+		if _, dup := seen[entry.wireKeyB64]; dup {
+			continue
+		}
+		if len(out) >= MaxAuthorizedKeysPerRule {
+			return nil, fmt.Errorf("parse host key: exceeds maximum of %d host keys", MaxAuthorizedKeysPerRule)
+		}
+		seen[entry.wireKeyB64] = struct{}{}
+		out = append(out, entry.pub)
 	}
-	return ParsePublicKey(string(raw))
+	if len(out) == 0 {
+		return nil, errors.New("parse host key: empty key data")
+	}
+	return out, nil
+}
+
+// ParseHostKey parses the primary OpenSSH public key stored in a
+// <service>-hostkey Secret. Multi-line inputs are validated in full and PEM
+// private keys are strictly rejected.
+func ParseHostKey(raw []byte) (ssh.PublicKey, error) {
+	keys, err := ParseHostKeys(raw)
+	if err != nil {
+		return nil, err
+	}
+	return keys[0], nil
 }
 
 func marshalAuthorizedKeyLine(key ssh.PublicKey) string {
@@ -570,21 +626,6 @@ func parseAuthorizedKeysBlock(raw string, maxKeys int) (AuthorizedKeySet, error)
 		keysetSig:   strings.Join(wireB64, ","),
 		wireBytes:   wireBytes,
 	}, nil
-}
-
-// ParseAuthorizedKeysBlock parses a multi-line OpenSSH authorized_keys block
-// such as a ConfigMap or Secret value. Blank lines and '#' comment lines are
-// skipped; every remaining line is strictly validated via NormalizeAuthorizedKey
-// (rejecting options, certificates, DSA, unsupported key types, weak/oversized
-// RSA keys, and control characters). Duplicate keys are collapsed preserving
-// first-seen order. An empty key set or more than maxKeys distinct keys returns
-// an error. When maxKeys <= 0, MaxAuthorizedKeysPerRule is used.
-func ParseAuthorizedKeysBlock(raw string, maxKeys int) ([]string, error) {
-	ks, err := parseAuthorizedKeysBlock(raw, maxKeys)
-	if err != nil {
-		return nil, err
-	}
-	return ks.keys, nil
 }
 
 // ParseAuthorizedKeySet parses and validates a multi-line authorized_keys block

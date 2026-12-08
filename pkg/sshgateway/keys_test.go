@@ -204,7 +204,7 @@ func TestShardedKeyCacheOver20KUniqueKeys(t *testing.T) {
 	}
 }
 
-func TestParseAuthorizedKeysBlockAndSet(t *testing.T) {
+func TestParseAuthorizedKeySet(t *testing.T) {
 	_, k1, err := GenerateEd25519()
 	if err != nil {
 		t.Fatal(err)
@@ -240,15 +240,7 @@ func TestParseAuthorizedKeysBlockAndSet(t *testing.T) {
 			k2 + " bob@desktop",
 			k1 + " alice@backup\r",
 		}, "\n")
-		got, err := ParseAuthorizedKeysBlock(block, 2)
-		if err != nil {
-			t.Fatalf("ParseAuthorizedKeysBlock() error = %v", err)
-		}
 		want := []string{k1, k2}
-		if !slices.Equal(got, want) {
-			t.Fatalf("ParseAuthorizedKeysBlock() = %v, want %v", got, want)
-		}
-
 		ks, err := ParseAuthorizedKeySet(block, 2)
 		if err != nil {
 			t.Fatalf("ParseAuthorizedKeySet() error = %v", err)
@@ -263,12 +255,12 @@ func TestParseAuthorizedKeysBlockAndSet(t *testing.T) {
 	})
 
 	t.Run("zero maxKeys defaults to MaxAuthorizedKeysPerRule", func(t *testing.T) {
-		got, err := ParseAuthorizedKeysBlock(k1+"\n", 0)
+		ks, err := ParseAuthorizedKeySet(k1+"\n", 0)
 		if err != nil {
-			t.Fatalf("ParseAuthorizedKeysBlock() error = %v", err)
+			t.Fatalf("ParseAuthorizedKeySet() error = %v", err)
 		}
-		if !slices.Equal(got, []string{k1}) {
-			t.Fatalf("ParseAuthorizedKeysBlock() = %v, want [%s]", got, k1)
+		if !slices.Equal(ks.Keys(), []string{k1}) {
+			t.Fatalf("ParseAuthorizedKeySet() = %v, want [%s]", ks.Keys(), k1)
 		}
 	})
 
@@ -290,18 +282,23 @@ func TestParseAuthorizedKeysBlockAndSet(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := ParseAuthorizedKeysBlock(tt.raw, tt.maxKeys)
+			got, err := ParseAuthorizedKeySet(tt.raw, tt.maxKeys)
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("ParseAuthorizedKeysBlock() = (%v, %v), want error containing %q", got, err, tt.wantErr)
+				t.Fatalf("ParseAuthorizedKeySet() = (%v, %v), want error containing %q", got.Keys(), err, tt.wantErr)
 			}
 		})
 	}
 }
 
 const (
-	testAllowCIDR  = "10.0.0.0/8"
-	testAllowCIDR2 = "172.16.0.0/12"
-	testIPv4       = "10.0.0.1"
+	testAllowCIDR   = "10.0.0.0/8"
+	testAllowCIDR2  = "172.16.0.0/12"
+	testIPv4        = "10.0.0.1"
+	testIPv6        = "2001:db8::1"
+	testIPv6CIDR    = "2001:db8::/32"
+	testIPv6SubCIDR = "2001:db8:1::/48"
+	testClientIPv4  = "10.10.1.5"
+	testProbeIPv4   = "10.1.2.3"
 )
 
 func TestParseCIDRList(t *testing.T) {
@@ -309,7 +306,7 @@ func TestParseCIDRList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseCIDRList() error = %v", err)
 	}
-	want := []string{testAllowCIDR, "192.168.1.0/24", "2001:db8::/32"}
+	want := []string{testAllowCIDR, "192.168.1.0/24", testIPv6CIDR}
 	if !slices.Equal(got, want) {
 		t.Fatalf("ParseCIDRList() = %v, want %v", got, want)
 	}
@@ -356,7 +353,7 @@ func TestParseIPOrCIDRList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseIPOrCIDRList() error = %v", err)
 	}
-	want := []string{testIPv4, "2001:db8::1", "192.168.2.0/24", testAllowCIDR, "2001:db8:1::/48"}
+	want := []string{testIPv4, testIPv6, "192.168.2.0/24", testAllowCIDR, testIPv6SubCIDR}
 	if !slices.Equal(got, want) {
 		t.Fatalf("ParseIPOrCIDRList() = %v, want %v", got, want)
 	}
@@ -405,8 +402,7 @@ func TestParsePublicKeyAndParseHostKey(t *testing.T) {
 		t.Fatal("ParsePublicKey(empty) succeeded, want error")
 	}
 
-	// ParseHostKey accepts both a public key line (including comments mentioning
-	// "PRIVATE KEY") and a legacy private PEM.
+	// ParseHostKey strictly requires OpenSSH public key format and forbids private PEMs.
 	fromPub, err := ParseHostKey([]byte(pubLine + "\n"))
 	if err != nil {
 		t.Fatalf("ParseHostKey(pubLine) error = %v", err)
@@ -423,12 +419,13 @@ func TestParsePublicKeyAndParseHostKey(t *testing.T) {
 		t.Fatalf("ParseHostKey(pubLine with comment) = %q, want %q", got, pubLine)
 	}
 
-	fromPriv, err := ParseHostKey(privPEM)
-	if err != nil {
-		t.Fatalf("ParseHostKey(privPEM) error = %v", err)
+	const wantPEMErr = "private key PEM is forbidden for backend host verification; provide an OpenSSH public key"
+	if _, err := ParseHostKey(privPEM); err == nil || !strings.Contains(err.Error(), wantPEMErr) {
+		t.Fatalf("ParseHostKey(privPEM) err = %v, want containing %q", err, wantPEMErr)
 	}
-	if got := AuthorizedKeyLine(fromPriv); got != pubLine {
-		t.Fatalf("ParseHostKey(privPEM) = %q, want %q", got, pubLine)
+	if _, err := ParseHostKey([]byte(pubLine + "\n" + string(privPEM))); err == nil ||
+		!strings.Contains(err.Error(), wantPEMErr) {
+		t.Fatalf("ParseHostKey(pub+privPEM) err = %v, want containing %q", err, wantPEMErr)
 	}
 
 	if _, err := ParseHostKey(nil); err == nil {
@@ -442,6 +439,23 @@ func TestParsePublicKeyAndParseHostKey(t *testing.T) {
 	}
 	if got := AuthorizedKeyLine(fromPubBeginComment); got != pubLine {
 		t.Fatalf("ParseHostKey(BEGIN comment) = %q, want %q", got, pubLine)
+	}
+
+	// Multi-line host keys deduplicate and preserve order across Ed25519 + RSA + ECDSA.
+	rsaHost := syntheticRSAPublicKeyLine(t, 2048, 42)
+	multiBlock := strings.Join([]string{
+		"# primary ed25519 host key",
+		"",
+		pubLine,
+		rsaHost + " rsa-backup",
+		pubLine + " dup",
+	}, "\n")
+	hostKeys, err := ParseHostKeys([]byte(multiBlock))
+	if err != nil {
+		t.Fatalf("ParseHostKeys(multi) error = %v", err)
+	}
+	if len(hostKeys) != 2 || AuthorizedKeyLine(hostKeys[0]) != pubLine || AuthorizedKeyLine(hostKeys[1]) != rsaHost {
+		t.Fatalf("ParseHostKeys(multi) got %d keys", len(hostKeys))
 	}
 }
 

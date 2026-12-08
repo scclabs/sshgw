@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -63,10 +64,7 @@ type Route struct {
 	Disabled  bool
 	Expired   bool
 	ExpiredAt time.Time
-	// ReserveOnly reserves the route's syntactically valid usernames against
-	// newer routes without emitting active route entries.
-	ReserveOnly bool
-	Rules       []Rule
+	Rules     []Rule
 }
 
 // AccessPolicy enforces an independent source-CIDR policy on a route rule
@@ -208,16 +206,170 @@ func ParsePort(s string) (int, bool) {
 	return port, true
 }
 
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// IsValidHostname reports whether host is a non-unspecified IP literal or an
+// RFC 1123 DNS hostname (up to 253 bytes, 1..63 byte labels).
+func IsValidHostname(host string) bool {
+	if host == "" || len(host) > 253 || hasDisallowedControlChars(host) ||
+		strings.ContainsAny(host, " \t\r\n@/*[]") {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Zone() == "" && !addr.IsUnspecified()
+	}
+	if strings.ContainsRune(host, ':') {
+		return false
+	}
+	h := host
+	if len(h) > 1 && h[len(h)-1] == '.' {
+		h = h[:len(h)-1]
+	}
+	if h == "" || len(h) > 253 {
+		return false
+	}
+	lastLabel := ""
+	for label := range strings.SplitSeq(h, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if !isASCIIAlphaNum(label[0]) || !isASCIIAlphaNum(label[len(label)-1]) {
+			return false
+		}
+		for i := 1; i < len(label)-1; i++ {
+			if !isASCIIAlphaNum(label[i]) && label[i] != '-' {
+				return false
+			}
+		}
+		lastLabel = label
+	}
+	return !isAllDigits(lastLabel)
+}
+
 func isValidBackendAddr(addr string) bool {
 	if addr == "" || hasDisallowedControlChars(addr) || strings.ContainsAny(addr, " \t\r\n@/") {
 		return false
 	}
 	host, portStr, err := net.SplitHostPort(addr)
-	if err != nil || host == "" {
+	if err != nil || !IsValidHostname(host) {
 		return false
 	}
 	_, ok := ParsePort(portStr)
 	return ok
+}
+
+// RouteValidationError describes a single validation failure on a route rule
+// or its inputs, pairing a machine-readable Reason with a Message.
+type RouteValidationError struct {
+	Reason  string
+	Message string
+}
+
+// Error implements the error interface.
+func (e RouteValidationError) Error() string {
+	if e.Reason == "" {
+		return e.Message
+	}
+	if e.Message == "" {
+		return e.Reason
+	}
+	return e.Reason + ": " + e.Message
+}
+
+// Problem converts the validation error into a Problem value.
+func (e RouteValidationError) Problem() Problem {
+	return Problem(e)
+}
+
+// RouteInputs holds raw or pre-resolved rule inputs validated uniformly by
+// ValidateRouteInputs.
+type RouteInputs struct {
+	Usernames         []string
+	Hostname          string
+	Port              int
+	BackendUser       string
+	AuthorizedKeys    []string
+	AuthorizedKeySets []AuthorizedKeySet
+	AllowedCIDRs      []string
+	DeniedCIDRs       []string
+	AccessPolicies    []AccessPolicy
+	HostKey           ssh.PublicKey
+	// AllowEmptyKeys permits an empty key list while an authorizedKeysFrom
+	// source reference is transiently missing or blocked.
+	AllowEmptyKeys bool
+}
+
+// ValidateRouteInputs validates a route rule's local inputs (hostname, port,
+// backend/client usernames, authorized keys up to 256 distinct keys, CIDRs,
+// access policies, and the 64 KiB rule budget). On failure it returns a
+// RouteValidationError.
+func ValidateRouteInputs(in RouteInputs) error {
+	if !IsValidHostname(in.Hostname) {
+		return RouteValidationError{
+			Reason:  ReasonInvalid,
+			Message: fmt.Sprintf("backend hostname %q is invalid", in.Hostname),
+		}
+	}
+	if in.Port < 1 || in.Port > 65535 {
+		return RouteValidationError{
+			Reason:  ReasonInvalid,
+			Message: fmt.Sprintf("backend port %d is out of range [1, 65535]", in.Port),
+		}
+	}
+	if !IsValidUsername(in.BackendUser) {
+		return RouteValidationError{
+			Reason:  ReasonInvalid,
+			Message: fmt.Sprintf("backend username %q is invalid", in.BackendUser),
+		}
+	}
+	var wireBytes int
+	if !in.AllowEmptyKeys || len(in.AuthorizedKeys) > 0 || len(in.AuthorizedKeySets) > 0 {
+		var keyProb Problem
+		var keyBad bool
+		_, _, wireBytes, keyProb, keyBad = prepareRuleAuthorizedKeys(in.AuthorizedKeys, in.AuthorizedKeySets)
+		if keyBad {
+			return RouteValidationError(keyProb)
+		}
+	}
+	cleanAllowed, cleanDenied, _, policyKeys, prob, bad := validateRuleUsernamesAndACLs(
+		in.Usernames, in.AllowedCIDRs, in.DeniedCIDRs, in.AccessPolicies, nil, nil, nil,
+	)
+	if bad {
+		return RouteValidationError(prob)
+	}
+	backend := net.JoinHostPort(in.Hostname, strconv.Itoa(in.Port))
+	if budgetProb, over := checkRuleBudget(
+		in.Usernames, backend, in.BackendUser, wireBytes, len(AuthorizedKeyLine(in.HostKey)),
+		cleanAllowed, cleanDenied, policyKeys,
+	); over {
+		return RouteValidationError(budgetProb)
+	}
+	return nil
+}
+
+// ValidateRouteRule validates one Rule (cluster refs, backend host:port,
+// usernames, authorized keys up to 256 distinct keys, CIDRs, access policies,
+// and 64 KiB rule budget). On failure it returns a RouteValidationError.
+func ValidateRouteRule(rule Rule) error {
+	_, p, bad, _ := prepareRule(rule, nil, nil, nil)
+	if bad {
+		return RouteValidationError(p)
+	}
+	return nil
 }
 
 type preparedRule struct {
@@ -291,10 +443,6 @@ func prepareRoute(
 			msg = fmt.Sprintf("the route expired at %s", route.ExpiredAt.UTC().Format(time.RFC3339))
 		}
 		return preparedRule{}, nil, 0, Problem{Reason: ReasonExpired, Message: msg}, true, false
-	}
-	if route.ReserveOnly {
-		return preparedRule{}, nil, 0,
-			Problem{Reason: ReasonDisabled, Message: "the route is reserved"}, true, true
 	}
 	if len(route.Rules) == 0 {
 		return preparedRule{}, nil, 0,
@@ -400,6 +548,91 @@ func checkRuleRefs(rule Rule) (Problem, bool, bool) {
 	return Problem{}, false, false
 }
 
+func validateRuleUsernamesAndACLs(
+	usernames, allowedCIDRs, deniedCIDRs []string,
+	accessPolicies []AccessPolicy,
+	claimed, seen map[string]bool,
+	bc *buildCache,
+) (cleanAllowed, cleanDenied []string, cleanPolicies []AccessPolicy, policyKeys []string, prob Problem, bad bool) {
+	if len(usernames) == 0 {
+		return nil, nil, nil, nil, Problem{
+			Reason:  ReasonInvalid,
+			Message: "rule must match at least one username",
+		}, true
+	}
+	var err error
+	cleanAllowed, err = parseCIDRListCached(allowedCIDRs, bc)
+	if err != nil {
+		return nil, nil, nil, nil, Problem{
+			Reason:  ReasonInvalidCIDR,
+			Message: fmt.Sprintf("source CIDR ACL: %v", err),
+		}, true
+	}
+	cleanDenied, err = parseCIDRListCached(deniedCIDRs, bc)
+	if err != nil {
+		return nil, nil, nil, nil, Problem{
+			Reason:  ReasonInvalidCIDR,
+			Message: fmt.Sprintf("source CIDR ACL: %v", err),
+		}, true
+	}
+	cleanPolicies, policyKeys, err = prepareAccessPolicies(accessPolicies, bc)
+	if err != nil {
+		return nil, nil, nil, nil, Problem{
+			Reason:  ReasonInvalidCIDR,
+			Message: fmt.Sprintf("access policy CIDR ACL: %v", err),
+		}, true
+	}
+	if seen == nil && len(usernames) > 1 {
+		seen = make(map[string]bool, len(usernames))
+	}
+	for _, u := range usernames {
+		if !IsValidUsername(u) {
+			return nil, nil, nil, nil, Problem{
+				Reason:  ReasonInvalid,
+				Message: fmt.Sprintf("username %q is invalid", u),
+			}, true
+		}
+		if seen != nil && seen[u] {
+			return nil, nil, nil, nil, Problem{
+				Reason:  ReasonUsernameConflict,
+				Message: fmt.Sprintf("duplicate username %q in route", u),
+			}, true
+		}
+		if claimed != nil && claimed[u] {
+			return nil, nil, nil, nil, Problem{
+				Reason:  ReasonUsernameConflict,
+				Message: fmt.Sprintf("username %q is used by another route", u),
+			}, true
+		}
+		if seen != nil {
+			seen[u] = true
+		}
+	}
+	return cleanAllowed, cleanDenied, cleanPolicies, policyKeys, Problem{}, false
+}
+
+func checkRuleBudget(
+	usernames []string,
+	backend, backendUser string,
+	wireBytes, hostKeyLen int,
+	allowCIDRs, denyCIDRs, policyKeys []string,
+) (Problem, bool) {
+	estBytes := estimateSingleRuleBytes(
+		usernames, backend, backendUser, wireBytes, hostKeyLen,
+		allowCIDRs, denyCIDRs, policyKeys,
+	)
+	if estBytes > MaxRuleBytes {
+		return Problem{
+			Reason: ReasonConfigTooLarge,
+			Message: fmt.Sprintf(
+				"rule entry size (%d bytes) exceeds maximum of %d bytes",
+				estBytes, MaxRuleBytes,
+			),
+		}, true
+	}
+	return Problem{}, false
+}
+
 func prepareRule(
 	rule Rule,
 	claimed, seen map[string]bool,
@@ -424,67 +657,19 @@ func prepareRule(
 	if keyBad {
 		return preparedRule{}, keyProb, true, false
 	}
-	if len(rule.Usernames) == 0 {
-		return preparedRule{}, Problem{
-			Reason:  ReasonInvalid,
-			Message: "rule must match at least one username",
-		}, true, false
+	cleanAllowed, cleanDenied, cleanPolicies, policyKeys, prob, bad := validateRuleUsernamesAndACLs(
+		rule.Usernames, rule.AllowedCIDRs, rule.DeniedCIDRs, rule.AccessPolicies,
+		claimed, seen, bc,
+	)
+	if bad {
+		return preparedRule{}, prob, true, false
 	}
-	cleanAllowed, err := parseCIDRListCached(rule.AllowedCIDRs, bc)
-	if err != nil {
-		return preparedRule{}, Problem{
-			Reason:  ReasonInvalidCIDR,
-			Message: fmt.Sprintf("source CIDR ACL: %v", err),
-		}, true, false
-	}
-	cleanDenied, err := parseCIDRListCached(rule.DeniedCIDRs, bc)
-	if err != nil {
-		return preparedRule{}, Problem{
-			Reason:  ReasonInvalidCIDR,
-			Message: fmt.Sprintf("source CIDR ACL: %v", err),
-		}, true, false
-	}
-	cleanPolicies, policyKeys, err := prepareAccessPolicies(rule.AccessPolicies, bc)
-	if err != nil {
-		return preparedRule{}, Problem{
-			Reason:  ReasonInvalidCIDR,
-			Message: fmt.Sprintf("access policy CIDR ACL: %v", err),
-		}, true, false
-	}
-	for _, u := range rule.Usernames {
-		if !IsValidUsername(u) {
-			return preparedRule{}, Problem{
-				Reason:  ReasonInvalid,
-				Message: fmt.Sprintf("username %q is invalid", u),
-			}, true, false
-		}
-		if seen != nil && seen[u] {
-			return preparedRule{}, Problem{
-				Reason:  ReasonUsernameConflict,
-				Message: fmt.Sprintf("duplicate username %q in route", u),
-			}, true, false
-		}
-		if claimed != nil && claimed[u] {
-			return preparedRule{}, Problem{
-				Reason:  ReasonUsernameConflict,
-				Message: fmt.Sprintf("username %q is used by another route", u),
-			}, true, false
-		}
-		if seen != nil {
-			seen[u] = true
-		}
-	}
-
 	hkLine := AuthorizedKeyLine(rule.HostKey)
-	estBytes := estimateSingleRuleBytes(
+	if budgetProb, over := checkRuleBudget(
 		rule.Usernames, rule.Backend, rule.BackendUser,
 		wireBytes, len(hkLine), cleanAllowed, cleanDenied, policyKeys,
-	)
-	if estBytes > MaxRuleBytes {
-		return preparedRule{}, Problem{
-			Reason:  ReasonConfigTooLarge,
-			Message: fmt.Sprintf("rule entry size (%d bytes) exceeds maximum of %d bytes", estBytes, MaxRuleBytes),
-		}, true, false
+	); over {
+		return preparedRule{}, budgetProb, true, false
 	}
 	return preparedRule{
 		rule:           rule,
@@ -722,7 +907,7 @@ func ValidateRoute(route Route) (Problem, bool) {
 func collectReservedUsernames(route Route, claimed map[string]bool, bc *buildCache) []string {
 	seen := make(map[string]bool, len(route.Rules))
 	var added []string
-	if route.ReserveOnly || route.Disabled {
+	if route.Disabled {
 		for i := range route.Rules {
 			for _, u := range route.Rules[i].Usernames {
 				if IsValidUsername(u) && !claimed[u] && !seen[u] {

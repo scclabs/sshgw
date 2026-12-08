@@ -60,3 +60,34 @@ func TestIsUnpinnedGatewayImage(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildMetricsServerOptions(t *testing.T) {
+	secure := buildMetricsServerOptions(managerConfig{
+		metricsAddr:   ":8443",
+		secureMetrics: true,
+	})
+	if !secure.SecureServing {
+		t.Fatalf("expected SecureServing=true")
+	}
+	if secure.FilterProvider == nil {
+		t.Fatalf("expected native FilterProvider when secureMetrics=true")
+	}
+	if len(secure.TLSOpts) != 1 {
+		t.Fatalf("expected 1 TLS option to disable HTTP/2 by default, got %d", len(secure.TLSOpts))
+	}
+
+	insecure := buildMetricsServerOptions(managerConfig{
+		metricsAddr:   ":8080",
+		secureMetrics: false,
+		enableHTTP2:   true,
+	})
+	if insecure.SecureServing {
+		t.Fatalf("expected SecureServing=false")
+	}
+	if insecure.FilterProvider != nil {
+		t.Fatalf("expected nil FilterProvider when secureMetrics=false")
+	}
+	if len(insecure.TLSOpts) != 0 {
+		t.Fatalf("expected 0 TLS options when enableHTTP2=true, got %d", len(insecure.TLSOpts))
+	}
+}

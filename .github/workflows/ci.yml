@@ -44,6 +44,15 @@ jobs:
       - name: Verify Helm CRDs match config/crd/bases
         run: make verify-crd-sync
 
+      - name: Verify standalone proxy dependency isolation
+        run: make verify-proxy-deps
+
+      - name: Verify docs, API GoDoc, and metrics consistency
+        run: make verify-doc-consistency
+
+      - name: Smoke-test benchmarks
+        run: go test -run=^$ -bench=. -benchtime=1x ./pkg/sshgateway ./internal/proxy ./internal/controller
+
   lint:
     name: Lint
     runs-on: ubuntu-latest

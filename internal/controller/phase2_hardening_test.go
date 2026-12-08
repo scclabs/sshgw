@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -68,7 +67,15 @@ func TestPhase2_CrossGatewayOwnershipRejection(t *testing.T) {
 	setControllerOwner(gwB, existingPDB)
 	existingNP := proxyNetworkPolicy(gwB, gwBName, gwB.Spec.Listeners[0], nil)
 	setControllerOwner(gwB, existingNP)
-	existingCM := proxyConfigShardMap(gwB, sshgateway.ConfigShard{Index: 0, FileName: sshgateway.RouteShardFileName(0), Data: []byte("abc")})
+	existingShard := plannedShard{
+		Index:      0,
+		FileName:   sshgateway.RouteShardFileName(0),
+		ConfigHash: hashSingleConfigMapEntry(sshgateway.RouteShardFileName(0), []byte("abc")),
+		DataDigest: configMapDataDigestBytes([]byte("abc")),
+		SizeBytes:  3,
+		Data:       []byte("abc"),
+	}
+	existingCM := proxyPlannedConfigShardMap(gwB, gwBName, &existingShard, existingShard.Data)
 	setControllerOwner(gwB, existingCM)
 
 	// Unmanaged Service without LabelManagedBy must also be rejected.
@@ -99,13 +106,19 @@ func TestPhase2_CrossGatewayOwnershipRejection(t *testing.T) {
 		t.Fatal("reconcilePDB() hijacked foreign-owned PodDisruptionBudget")
 	}
 	gwA.Spec.NetworkPolicy = &v1.SSHGatewayNetworkPolicySpec{Enabled: true}
-	if err := r.reconcileNetworkPolicy(testCtx, gwA, gwBName, gwA.Spec.Listeners[0], nil); err == nil {
+	if err := r.reconcileNetworkPolicy(testCtx, gwA, gwBName, gwA.Spec.Listeners[0], nil, ""); err == nil {
 		t.Fatal("reconcileNetworkPolicy() hijacked foreign-owned NetworkPolicy")
 	}
-	cmAttempt := proxyConfigShardMap(gwA, sshgateway.ConfigShard{Index: 0, FileName: sshgateway.RouteShardFileName(0), Data: []byte("xyz")})
-	cmAttempt.Name = gwBName
-	if err := r.reconcileConfigMap(testCtx, gwA, cmAttempt); err == nil {
-		t.Fatal("reconcileConfigMap() hijacked foreign-owned ConfigMap")
+	attemptShard := plannedShard{
+		Index:      0,
+		FileName:   sshgateway.RouteShardFileName(0),
+		ConfigHash: hashSingleConfigMapEntry(sshgateway.RouteShardFileName(0), []byte("xyz")),
+		DataDigest: configMapDataDigestBytes([]byte("xyz")),
+		SizeBytes:  3,
+		Data:       []byte("xyz"),
+	}
+	if err := r.reconcilePlannedConfigShard(testCtx, gwA, gwBName, &attemptShard); err == nil {
+		t.Fatal("reconcilePlannedConfigShard() hijacked foreign-owned ConfigMap")
 	}
 
 	// Unmanaged pre-existing Service must also be rejected.
@@ -114,17 +127,13 @@ func TestPhase2_CrossGatewayOwnershipRejection(t *testing.T) {
 		t.Fatal("reconcileService() hijacked unmanaged pre-existing Service")
 	}
 
-	// Sanity-check configMapMatches, hashSingleConfigMapEntry == hashConfigMapData, and configMapDataMatches.
+	// Sanity-check plannedConfigMapMatches and configMapBinaryDataMatchesDigest.
 	rawPayload := []byte("0123456789abcdef\nG\t1\t\t\n")
-	fileName := sshgateway.RouteShardFileName(0)
-	if got, want := hashSingleConfigMapEntry(fileName, rawPayload), hashConfigMapData(map[string]string{fileName: string(rawPayload)}); got != want {
-		t.Fatalf("hashSingleConfigMapEntry = %q, hashConfigMapData = %q", got, want)
+	if !configMapBinaryDataMatchesDigest([]byte(configMapDataDigestBytes(rawPayload)), configMapDataDigestBytes(rawPayload)) {
+		t.Fatal("configMapBinaryDataMatchesDigest(digest, digest) = false, want true")
 	}
-	if !configMapDataMatches(configMapDataDigest(string(rawPayload)), string(rawPayload)) {
-		t.Fatal("configMapDataMatches(digest, raw) = false, want true")
-	}
-	if !configMapMatches(gwB, existingCM.DeepCopy(), existingCM) {
-		t.Fatal("configMapMatches() = false for identical ConfigMap")
+	if !plannedConfigMapMatches(gwB, existingCM.DeepCopy(), &existingShard) {
+		t.Fatal("plannedConfigMapMatches() = false for identical ConfigMap")
 	}
 }
 
@@ -245,10 +254,10 @@ func TestPhase2_CacheTransformHostKeyBoundAndConfigMapLabelCheck(t *testing.T) {
 	secTransform := transformSecret(configNamespace)
 	cmTransform := transformConfigMap(configNamespace)
 
-	// Valid PEM private key in *-hostkey is compacted to ~70B public key only (no PRIVATE KEY bytes).
-	outObj, err := secTransform(&corev1.Secret{
+	// Private key PEM in *-hostkey is strictly rejected (replaced with invalid sentinel).
+	outPrivObj, err := secTransform(&corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            "sshd-hostkey",
+			Name:            testSSHDHostKeyName,
 			Namespace:       testTenantNS,
 			Labels:          map[string]string{"unrelated": testDropValue, naming.LabelAuthorizedKeys: testAuthorizedKeysVal},
 			OwnerReferences: []metav1.OwnerReference{{Name: "parent-owner"}},
@@ -259,16 +268,32 @@ func TestPhase2_CacheTransformHostKeyBoundAndConfigMapLabelCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	outSec := outObj.(*corev1.Secret)
-	gotKey := string(outSec.Data[sshgateway.SSHHostKeyKey])
-	if gotKey != pub || strings.Contains(gotKey, privateKeyPEMMarker) {
-		t.Fatalf("compacted hostkey = %q, want canonical public key %q", gotKey, pub)
+	outPrivSec := outPrivObj.(*corev1.Secret)
+	if gotKey := string(outPrivSec.Data[sshgateway.SSHHostKeyKey]); gotKey != invalidCachedHostKeySentinel {
+		t.Fatalf("private PEM hostkey = %q, want sentinel %q", gotKey, invalidCachedHostKeySentinel)
 	}
-	if outSec.OwnerReferences != nil || len(outSec.Labels) != 1 || outSec.Labels[naming.LabelAuthorizedKeys] != testAuthorizedKeysVal {
-		t.Fatalf("hostkey Secret metadata not trimmed: labels=%v owners=%v", outSec.Labels, outSec.OwnerReferences)
+	if outPrivSec.OwnerReferences != nil || len(outPrivSec.Labels) != 1 || outPrivSec.Labels[naming.LabelAuthorizedKeys] != testAuthorizedKeysVal {
+		t.Fatalf("hostkey Secret metadata not trimmed: labels=%v owners=%v", outPrivSec.Labels, outPrivSec.OwnerReferences)
 	}
-	if parsed, err := sshgateway.ParseHostKey(outSec.Data[sshgateway.SSHHostKeyKey]); err != nil || sshgateway.AuthorizedKeyLine(parsed) != pub {
-		t.Fatalf("ParseHostKey(compacted) = (%v, %v), want %q", parsed, err, pub)
+
+	// Public key in *-hostkey ConfigMap is preserved cleanly.
+	outPubObj, err := cmTransform(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      testSSHDHostKeyName,
+			Namespace: testTenantNS,
+			Labels:    map[string]string{naming.LabelHostKeys: boolTrueString},
+		},
+		Data: map[string]string{naming.HostPublicKeysDataKey: pub},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outPubCM := outPubObj.(*corev1.ConfigMap)
+	if gotKey := outPubCM.Data[naming.HostPublicKeysDataKey]; gotKey != pub {
+		t.Fatalf("public hostkey ConfigMap = %q, want %q", gotKey, pub)
+	}
+	if parsed, err := sshgateway.ParseHostKey([]byte(outPubCM.Data[naming.HostPublicKeysDataKey])); err != nil || sshgateway.AuthorizedKeyLine(parsed) != pub {
+		t.Fatalf("ParseHostKey(cached) = (%v, %v), want %q", parsed, err, pub)
 	}
 
 	// Oversized (>64 KiB) or corrupt PEM hostkey is replaced with short invalid sentinel.
@@ -373,7 +398,7 @@ func TestPhase2_DisabledRouteAndRuleLocalAndGrantValidation(t *testing.T) {
 	spySame := &spyTargetGetClient{Client: spyTarget, watchNS: testCallerNS}
 
 	gwRoute1, _, err := buildGatewayRoute(
-		t.Context(), spySame, configNamespace, "", xnsDisabled, false, time.Time{}, now,
+		t.Context(), spySame, configNamespace, "", false, xnsDisabled, false, time.Time{}, now,
 		nil, nil, nil, nil, nil, nil,
 	)
 	if err != nil {
@@ -391,7 +416,7 @@ func TestPhase2_DisabledRouteAndRuleLocalAndGrantValidation(t *testing.T) {
 	}
 
 	gwRoute2, _, err := buildGatewayRoute(
-		t.Context(), spySame, configNamespace, "", ruleDisabled, false, time.Time{}, now,
+		t.Context(), spySame, configNamespace, "", false, ruleDisabled, false, time.Time{}, now,
 		nil, nil, nil, nil, nil, nil,
 	)
 	if err != nil {
@@ -452,7 +477,7 @@ func TestPhase2_UnlabeledAuthorizedKeysSecretNoOracle(t *testing.T) {
 		{"unlabeled existing valid pubkey", v1.SSHObjectKeySelector{Name: unlabeledGood.Name}},
 	} {
 		res, err := loadAuthorizedKeysSource(
-			t.Context(), cl, testTenantNS,
+			t.Context(), cl, configNamespace, true, testTenantNS,
 			v1.SSHAuthorizedKeysSource{SecretRef: &tc.ref}, nil, nil, nil,
 		)
 		if err != nil {
@@ -464,9 +489,9 @@ func TestPhase2_UnlabeledAuthorizedKeysSecretNoOracle(t *testing.T) {
 		}
 	}
 
-	// Labeled Secret with invalid key still reports parseErr (InvalidAuthorizedKeys).
+	// Labeled Secret with invalid key still reports parseErr (InvalidAuthorizedKeys) when legacy read is enabled.
 	resLabeled, err := loadAuthorizedKeysSource(
-		t.Context(), cl, testTenantNS,
+		t.Context(), cl, configNamespace, true, testTenantNS,
 		v1.SSHAuthorizedKeysSource{SecretRef: &v1.SSHObjectKeySelector{Name: labeledBad.Name, Key: testPhase2SecretKeysKey}},
 		nil, nil, nil,
 	)
@@ -474,9 +499,9 @@ func TestPhase2_UnlabeledAuthorizedKeysSecretNoOracle(t *testing.T) {
 		t.Fatalf("labeled bad secret = (%q, %q, %v), want parseErr", resLabeled.sourceErr, resLabeled.parseErr, err)
 	}
 
-	// Labeled Secret containing valid public keys succeeds.
+	// Labeled Secret containing valid public keys succeeds when legacy read is enabled.
 	resGood, err := loadAuthorizedKeysSource(
-		t.Context(), cl, testTenantNS,
+		t.Context(), cl, configNamespace, true, testTenantNS,
 		v1.SSHAuthorizedKeysSource{SecretRef: &v1.SSHObjectKeySelector{Name: labeledGood.Name}},
 		nil, nil, nil,
 	)
@@ -484,15 +509,29 @@ func TestPhase2_UnlabeledAuthorizedKeysSecretNoOracle(t *testing.T) {
 		t.Fatalf("labeled valid secret = (%+v, %v), want 1 key", resGood, err)
 	}
 
+	// When legacyClusterSecretRead is false (default), cross-namespace SecretRef fails closed.
+	resBlocked, err := loadAuthorizedKeysSource(
+		t.Context(), cl, configNamespace, false, testTenantNS,
+		v1.SSHAuthorizedKeysSource{SecretRef: &v1.SSHObjectKeySelector{Name: labeledGood.Name}},
+		nil, nil, nil,
+	)
+	if err != nil || resBlocked.sourceErr != secretAuthKeysNotFoundMsg {
+		t.Fatalf("cross-ns secret without legacy flag = (%+v, %v), want sourceErr", resBlocked, err)
+	}
+
 	// Malformed inline AuthorizedKeys must NOT be masked when AuthorizedKeysFrom is missing.
-	badInlineRule := &sshgateway.Rule{
+	badInlineRule := sshgateway.Rule{
 		Usernames:           []string{testPhase2User},
 		BackendUser:         testBackendUser,
 		AuthorizedKeys:      []string{"not-a-valid-inline-key"},
 		AuthKeysSourceError: secretAuthKeysNotFoundMsg,
 	}
-	if p := evaluateRuleAcceptProblem(badInlineRule, map[string]bool{}, false); p.Reason != sshgateway.ReasonInvalidAuthorizedKeys {
-		t.Fatalf("evaluateRuleAcceptProblem(bad inline + missing source) = %+v, want InvalidAuthorizedKeys", p)
+	dummyRoute := &v1.SSHRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "r-bad", Namespace: testTenantNS},
+		Spec:       v1.SSHRouteSpec{Rules: []v1.SSHRouteRule{{}}},
+	}
+	if p, _ := evaluateRouteProblems(dummyRoute, []sshgateway.Rule{badInlineRule}); p.Reason != sshgateway.ReasonInvalidAuthorizedKeys {
+		t.Fatalf("evaluateRouteProblems(bad inline + missing source) = %+v, want InvalidAuthorizedKeys", p)
 	}
 }
 
@@ -643,7 +682,7 @@ func TestPhase2_ServiceTypeTransitionMergePatch(t *testing.T) {
 }
 
 func TestPhase2_ConfigTooLargeRouteStatusSync(t *testing.T) {
-	priv, pub := mustGenEd25519(t)
+	_, pub := mustGenEd25519(t)
 	gw := makeUnitGateway("cap-gw")
 	gw.Status.Addresses = []string{testExtHostAddr}
 	route := &v1.SSHRoute{
@@ -664,10 +703,9 @@ func TestPhase2_ConfigTooLargeRouteStatusSync(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS},
 			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
 		},
-		&corev1.Secret{
+		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
 	)
 
@@ -724,7 +762,7 @@ func TestPhase2_ConfigTooLargeRouteStatusSync(t *testing.T) {
 }
 
 func TestPhase2_StateCacheGenerationKeyingZeroRetentionAndWatchEpochs(t *testing.T) {
-	priv, pub := mustGenEd25519(t)
+	_, pub := mustGenEd25519(t)
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	gw := makeUnitGateway("cache-gw")
 	pol := &v1.SSHAccessPolicy{
@@ -759,24 +797,21 @@ func TestPhase2_StateCacheGenerationKeyingZeroRetentionAndWatchEpochs(t *testing
 			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS, ResourceVersion: "2"},
 			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
 		},
-		&corev1.Secret{
+		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS, ResourceVersion: "3"},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
 	)
 	spy := &spyTargetGetClient{Client: base, watchNS: testTenantNS}
 	stateCache := NewGatewayStateCache()
 	stateCache.EnableWatchEpochs()
 
-	res1, err := planSSHGatewayWithCache(t.Context(), spy, configNamespace, "", gw, now, stateCache)
+	res1, err := planSSHGatewayWithCache(t.Context(), spy, configNamespace, "", false, gw, now, stateCache)
 	if err != nil || res1.plan.AcceptedRoutes != 1 {
 		t.Fatalf("initial plan = (%d, %v), want 1", res1.plan.AcceptedRoutes, err)
 	}
 	initialGets := spy.targetGets
 
-	// Status-only ResourceVersion bumps on SSHRoute and SSHAccessPolicy (Generation unchanged)
-	// with no watch epoch bump must stay a 100% cache hit with ZERO backend Get calls.
 	gotRoute := &v1.SSHRoute{}
 	if err := base.Get(t.Context(), client.ObjectKeyFromObject(route), gotRoute); err != nil {
 		t.Fatal(err)
@@ -794,7 +829,7 @@ func TestPhase2_StateCacheGenerationKeyingZeroRetentionAndWatchEpochs(t *testing
 		t.Fatal(err)
 	}
 
-	res2, err := planSSHGatewayWithCache(t.Context(), spy, configNamespace, "", gw, now, stateCache)
+	res2, err := planSSHGatewayWithCache(t.Context(), spy, configNamespace, "", false, gw, now, stateCache)
 	if err != nil || res2.plan.AcceptedRoutes != 1 {
 		t.Fatalf("status-bump plan = (%d, %v), want 1", res2.plan.AcceptedRoutes, err)
 	}
@@ -813,11 +848,9 @@ func assertZeroRetentionShardCache(
 	plan sshgateway.Plan,
 ) {
 	t.Helper()
-	// Zero-retention shard cache: first call marshals Data; second call returns Data == nil,
-	// and reconcilePlannedConfigShards skips writes without materializing until a ConfigMap drifts.
-	shards1, err := stateCache.PlanShardsCached(gw.Name, plan, sshgateway.DefaultMaxShardBytes)
+	shards1, err := stateCache.planShardsHinted(gw.Name, plan, shardPlanHint{}, sshgateway.DefaultMaxShardBytes)
 	if err != nil || len(shards1) != 1 || len(shards1[0].Data) == 0 {
-		t.Fatalf("first PlanShardsCached = (%+v, %v), want materialized shard 0", shards1, err)
+		t.Fatalf("first planShardsHinted = (%+v, %v), want materialized shard 0", shards1, err)
 	}
 	r := &SSHGatewayReconciler{Client: base, Scheme: base.Scheme(), GatewayNamespace: configNamespace, StateCache: stateCache}
 	if err := r.reconcilePlannedConfigShards(t.Context(), gw, shards1); err != nil {
@@ -827,9 +860,9 @@ func assertZeroRetentionShardCache(
 		t.Fatal("CanSkipOrphanShardList() = false after clean shard apply")
 	}
 
-	shards2, err := stateCache.PlanShardsCached(gw.Name, plan, sshgateway.DefaultMaxShardBytes)
+	shards2, err := stateCache.planShardsHinted(gw.Name, plan, shardPlanHint{}, sshgateway.DefaultMaxShardBytes)
 	if err != nil || len(shards2) != 1 || shards2[0].Data != nil {
-		t.Fatalf("second PlanShardsCached = (%+v, %v), want nil Data (zero-retention cache hit)", shards2, err)
+		t.Fatalf("second planShardsHinted = (%+v, %v), want nil Data (zero-retention cache hit)", shards2, err)
 	}
 	if err := r.reconcilePlannedConfigShards(t.Context(), gw, shards2); err != nil {
 		t.Fatal(err)
@@ -838,7 +871,6 @@ func assertZeroRetentionShardCache(
 		t.Fatal("unchanged ConfigMap unnecessarily materialized plannedShard.Data")
 	}
 
-	// Deleting the shard ConfigMap forces on-demand Materialize() and self-healing!
 	cmKey := types.NamespacedName{Namespace: configNamespace, Name: naming.SSHGatewayConfigShardName(gw.Name, 0)}
 	if err := base.Delete(t.Context(), &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: cmKey.Namespace, Name: cmKey.Name}}); err != nil {
 		t.Fatal(err)
@@ -858,15 +890,7 @@ func assertZeroRetentionShardCache(
 		t.Fatalf("shard ConfigMap was not self-healed: %v", err)
 	}
 
-	// Compatibility wrappers MarshalShardsCached and reconcileConfigShards remain consistent.
-	rawShards, err := stateCache.MarshalShardsCached(gw.Name, plan, sshgateway.DefaultMaxShardBytes)
-	if err != nil || len(rawShards) != 1 || len(rawShards[0].Data) == 0 {
-		t.Fatalf("MarshalShardsCached = (%+v, %v), want 1 materialized shard", rawShards, err)
-	}
-	if err := r.reconcileConfigShards(t.Context(), gw, rawShards); err != nil {
-		t.Fatalf("reconcileConfigShards() err = %v", err)
-	}
-	assertOrphanShardScaleCleanup(t, base, r, stateCache, gw, rawShards)
+	assertOrphanShardScaleCleanup(t, base, r, stateCache, gw, shards1)
 }
 
 func assertOrphanShardScaleCleanup(
@@ -875,35 +899,39 @@ func assertOrphanShardScaleCleanup(
 	r *SSHGatewayReconciler,
 	stateCache *GatewayStateCache,
 	gw *v1.SSHGateway,
-	rawShards []sshgateway.ConfigShard,
+	oneShard []plannedShard,
 ) {
 	t.Helper()
-	// Scale-up (1 -> 2) must update appliedShardCount so an immediate scale-down
-	// (2 -> 1) without async watch delivery still prunes orphan shard-1.
 	shard1File := sshgateway.RouteShardFileName(1)
-	twoShards := []sshgateway.ConfigShard{
-		rawShards[0],
-		{Index: 1, FileName: shard1File, Data: []byte("shard1\n")},
+	s1Bytes := []byte("shard1\n")
+	twoShards := []plannedShard{
+		oneShard[0],
+		{
+			Index:      1,
+			FileName:   shard1File,
+			ConfigHash: hashSingleConfigMapEntry(shard1File, s1Bytes),
+			DataDigest: configMapDataDigestBytes(s1Bytes),
+			SizeBytes:  len(s1Bytes),
+			Data:       s1Bytes,
+		},
 	}
 	if stateCache.CanSkipOrphanShardList(gw.Name, 2) {
 		t.Fatal("CanSkipOrphanShardList(2) = true while appliedShardCount is 1")
 	}
-	if err := r.reconcileConfigShards(t.Context(), gw, twoShards); err != nil {
-		t.Fatalf("scale-up reconcileConfigShards() err = %v", err)
+	if err := r.reconcilePlannedConfigShards(t.Context(), gw, twoShards); err != nil {
+		t.Fatalf("scale-up reconcilePlannedConfigShards() err = %v", err)
 	}
 	if !stateCache.CanSkipOrphanShardList(gw.Name, 2) {
 		t.Fatal("CanSkipOrphanShardList(2) = false after clean 2-shard apply")
 	}
-	if err := r.reconcileConfigShards(t.Context(), gw, rawShards); err != nil {
-		t.Fatalf("scale-down reconcileConfigShards() err = %v", err)
+	if err := r.reconcilePlannedConfigShards(t.Context(), gw, oneShard); err != nil {
+		t.Fatalf("scale-down reconcilePlannedConfigShards() err = %v", err)
 	}
 	shard1Key := types.NamespacedName{Namespace: configNamespace, Name: naming.SSHGatewayConfigShardName(gw.Name, 1)}
 	if err := base.Get(t.Context(), shard1Key, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("orphan shard-1 after scale-down err = %v, want NotFound", err)
 	}
 
-	// Partial-failure scale-up: creating a new shard marks cache dirty before
-	// returning so a subsequent 1-shard reconcile cleans up the leftover shard.
 	const partialBody = "partial\n"
 	partialBytes := []byte(partialBody)
 	partialShard := plannedShard{
@@ -914,14 +942,14 @@ func assertOrphanShardScaleCleanup(
 		SizeBytes:  len(partialBytes),
 		Data:       partialBytes,
 	}
-	if _, err := r.reconcilePlannedConfigShard(t.Context(), gw, shard1Key.Name, &partialShard); err != nil {
+	if err := r.reconcilePlannedConfigShard(t.Context(), gw, shard1Key.Name, &partialShard); err != nil {
 		t.Fatalf("reconcilePlannedConfigShard(partial) err = %v", err)
 	}
 	if stateCache.CanSkipOrphanShardList(gw.Name, 1) {
 		t.Fatal("CanSkipOrphanShardList(1) = true after creating new shard-1")
 	}
-	if err := r.reconcileConfigShards(t.Context(), gw, rawShards); err != nil {
-		t.Fatalf("cleanup reconcileConfigShards() err = %v", err)
+	if err := r.reconcilePlannedConfigShards(t.Context(), gw, oneShard); err != nil {
+		t.Fatalf("cleanup reconcilePlannedConfigShards() err = %v", err)
 	}
 	if err := base.Get(t.Context(), shard1Key, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("orphan shard-1 after partial scale-up err = %v, want NotFound", err)

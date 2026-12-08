@@ -41,9 +41,9 @@ var (
 		[]string{metricLabelGateway, metricLabelStatus},
 	)
 
-	sshgwGatewayPipes = prometheus.NewGaugeVec(
+	sshgwGatewayRoutes = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
-			Name: "sshgw_gateway_pipes",
+			Name: "sshgw_gateway_routes",
 			Help: "Number of active proxy routes rendered for an SSHGateway.",
 		},
 		[]string{metricLabelGateway},
@@ -86,7 +86,7 @@ var (
 func init() {
 	ctrlmetrics.Registry.MustRegister(
 		sshgwRoutesTotal,
-		sshgwGatewayPipes,
+		sshgwGatewayRoutes,
 		sshgwGatewayReady,
 		sshgwGatewayConfigBytes,
 		sshgwGatewayConfigShards,
@@ -97,7 +97,7 @@ func init() {
 func observeGatewayPlan(
 	gateway string,
 	planDuration time.Duration,
-	accepted, unresolved, rejected, pipes, shards int,
+	accepted, unresolved, rejected, routes, shards int,
 	configBytes int64,
 	ready bool,
 ) {
@@ -105,7 +105,7 @@ func observeGatewayPlan(
 	sshgwRoutesTotal.WithLabelValues(gateway, routeStatusAccepted).Set(float64(accepted))
 	sshgwRoutesTotal.WithLabelValues(gateway, routeStatusUnresolved).Set(float64(unresolved))
 	sshgwRoutesTotal.WithLabelValues(gateway, routeStatusRejected).Set(float64(rejected))
-	sshgwGatewayPipes.WithLabelValues(gateway).Set(float64(pipes))
+	sshgwGatewayRoutes.WithLabelValues(gateway).Set(float64(routes))
 	sshgwGatewayConfigShards.WithLabelValues(gateway).Set(float64(shards))
 	sshgwGatewayConfigBytes.WithLabelValues(gateway).Set(float64(configBytes))
 	if ready {
@@ -119,7 +119,7 @@ func observeGatewayRejected(gateway string) {
 	sshgwRoutesTotal.WithLabelValues(gateway, routeStatusAccepted).Set(0)
 	sshgwRoutesTotal.WithLabelValues(gateway, routeStatusUnresolved).Set(0)
 	sshgwRoutesTotal.WithLabelValues(gateway, routeStatusRejected).Set(0)
-	sshgwGatewayPipes.WithLabelValues(gateway).Set(0)
+	sshgwGatewayRoutes.WithLabelValues(gateway).Set(0)
 	sshgwGatewayConfigShards.WithLabelValues(gateway).Set(0)
 	sshgwGatewayConfigBytes.WithLabelValues(gateway).Set(0)
 	sshgwGatewayReady.WithLabelValues(gateway).Set(0)
@@ -128,7 +128,7 @@ func observeGatewayRejected(gateway string) {
 func clearGatewayMetrics(gateway string) {
 	match := prometheus.Labels{metricLabelGateway: gateway}
 	sshgwRoutesTotal.DeletePartialMatch(match)
-	sshgwGatewayPipes.DeletePartialMatch(match)
+	sshgwGatewayRoutes.DeletePartialMatch(match)
 	sshgwGatewayReady.DeletePartialMatch(match)
 	sshgwGatewayConfigBytes.DeletePartialMatch(match)
 	sshgwGatewayConfigShards.DeletePartialMatch(match)

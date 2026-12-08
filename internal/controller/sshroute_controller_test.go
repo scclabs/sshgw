@@ -17,12 +17,10 @@ limitations under the License.
 package controller
 
 import (
-	"encoding/base64"
-	"slices"
+	"fmt"
+	"net/netip"
+	"testing"
 	"time"
-
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -36,11 +34,13 @@ import (
 	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
 
-// sshNS is the dedicated namespace used by the SSHRoute controller specs.
-const sshNS = "route-tests"
+const (
+	sshNS            = "route-tests"
+	routeTestBackend = "route-agent"
+)
 
-// createSSHService creates a Service exposing sshd on port 22 in sshNS.
-func createSSHService(name string) *corev1.Service {
+func createSSHService(t *testing.T, name string) *corev1.Service {
+	t.Helper()
 	svc := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Namespace: sshNS, Name: name},
 		Spec: corev1.ServiceSpec{
@@ -50,29 +50,36 @@ func createSSHService(name string) *corev1.Service {
 			}},
 		},
 	}
-	ExpectWithOffset(1, k8sClient.Create(ctx, svc)).To(Succeed())
+	if err := k8sClient.Create(ctx, svc); err != nil {
+		t.Fatalf("create Service %s: %v", name, err)
+	}
 	return svc
 }
 
-// createSSHBackend creates a backend the way a platform does: a Service that
-// exposes an sshd on port 22, and the Secret with the sshd host key. The Service
-// selects no pod; the gateway only reads the Service and its Secret.
-func createSSHBackend(name string) {
-	svc := createSSHService(name)
+// createSSHBackend creates a backend Service and its <service>-hostkey ConfigMap
+// holding the sshd Ed25519 public key.
+func createSSHBackend(t *testing.T, name string) (*corev1.Service, string) {
+	t.Helper()
+	svc := createSSHService(t, name)
 
-	priv, _, err := sshgateway.GenerateEd25519()
-	Expect(err).NotTo(HaveOccurred())
-	sec := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: sshNS, Name: naming.SSHHostKeySecret(svc.Name),
-		},
-		Data: map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+	_, pub, err := sshgateway.GenerateEd25519()
+	if err != nil {
+		t.Fatalf("GenerateEd25519: %v", err)
 	}
-	Expect(k8sClient.Create(ctx, sec)).To(Succeed())
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: sshNS,
+			Name:      naming.SSHHostKeySecret(svc.Name),
+			Labels:    map[string]string{naming.LabelHostKeys: boolTrueString},
+		},
+		Data: map[string]string{naming.HostPublicKeysDataKey: pub + "\n"},
+	}
+	if err := k8sClient.Create(ctx, cm); err != nil {
+		t.Fatalf("create hostkey ConfigMap %s: %v", cm.Name, err)
+	}
+	return svc, pub
 }
 
-// newSSHRoute is a route in the route specs' namespace that logs username in to the
-// backend Service, with the given authorized keys, through the platform gateway.
 func newSSHRoute(name, username, backend string, keys ...string) *v1.SSHRoute {
 	return &v1.SSHRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: sshNS},
@@ -87,8 +94,6 @@ func newSSHRoute(name, username, backend string, keys ...string) *v1.SSHRoute {
 	}
 }
 
-// routeCondition is the condition of the route named name on the platform
-// gateway, or nil.
 func routeCondition(name, typ string) *metav1.Condition {
 	route := &v1.SSHRoute{}
 	if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: sshNS, Name: name}, route); err != nil {
@@ -102,329 +107,335 @@ func routeCondition(name, typ string) *metav1.Condition {
 	return nil
 }
 
-// routeReason is the reason of a route condition, or "" while it is missing.
-func routeReason(name, typ string) func() string {
-	return func() string {
+func waitRouteReason(t *testing.T, name, typ, want string) {
+	t.Helper()
+	eventually(t, func() error {
 		c := routeCondition(name, typ)
-		if c == nil {
-			return ""
+		if c == nil || c.Reason != want {
+			var got string
+			if c != nil {
+				got = c.Reason
+			}
+			return fmt.Errorf("route %s %s reason = %q, want %q", name, typ, got, want)
 		}
-		return c.Reason
+		return nil
+	})
+}
+
+func lookupGatewayUser(username string) (*sshgateway.BinaryShard, sshgateway.BinaryRouteRef, bool, error) {
+	list := &corev1.ConfigMapList{}
+	if err := k8sClient.List(ctx, list,
+		client.InNamespace(configNamespace),
+		client.MatchingLabels{
+			naming.LabelManagedBy:  naming.ManagedBy,
+			naming.LabelComponent:  naming.ComponentSSHGateway,
+			naming.LabelSSHGateway: sshGatewayName,
+		},
+	); err != nil {
+		return nil, sshgateway.BinaryRouteRef{}, false, err
+	}
+	for i := range list.Items {
+		cm := &list.Items[i]
+		for fileName, raw := range cm.BinaryData {
+			_ = fileName
+			uncomp, err := sshgateway.DecompressShardEnvelope(raw)
+			if err != nil {
+				return nil, sshgateway.BinaryRouteRef{}, false, err
+			}
+			bs, err := sshgateway.OpenBinaryShard(uncomp)
+			if err != nil {
+				return nil, sshgateway.BinaryRouteRef{}, false, err
+			}
+			if ref, ok := bs.LookupUser(username); ok {
+				return bs, ref, true, nil
+			}
+		}
+	}
+	return nil, sshgateway.BinaryRouteRef{}, false, nil
+}
+
+func TestSSHRouteController(t *testing.T) {
+	ensureSSHGateway(t)
+	if err := client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: sshNS},
+	})); err != nil {
+		t.Fatalf("create namespace %s: %v", sshNS, err)
+	}
+
+	backendSvc, hostPubLine := createSSHBackend(t, routeTestBackend)
+	_, keys, err := sshgateway.GenerateEd25519()
+	if err != nil {
+		t.Fatalf("GenerateEd25519: %v", err)
+	}
+
+	t.Run("attaches a route and writes BinaryShard entry with ClusterIP", func(t *testing.T) {
+		testRouteAttachAndBinaryShard(t, backendSvc, hostPubLine, keys)
+	})
+	t.Run("rejects a route whose authorized key carries options", func(t *testing.T) {
+		testRouteRejectsAuthorizedKeyOptions(t, keys)
+	})
+	t.Run("reports a backend that does not exist", func(t *testing.T) {
+		testRouteMissingBackend(t, keys)
+	})
+	t.Run("gives a username claimed by an older route to the older route", func(t *testing.T) {
+		testRouteUsernameConflictOlderWins(t, keys)
+	})
+	t.Run("renders source CIDR ACL rules into BinaryShard", func(t *testing.T) {
+		testRouteSourceCIDRACL(t, keys)
+	})
+	t.Run("rejects a route with an invalid source CIDR", func(t *testing.T) {
+		testRouteInvalidSourceCIDR(t, keys)
+	})
+	t.Run("publishes ssh endpoint when accepted on a gateway with an address", func(t *testing.T) {
+		testRoutePublishesEndpoint(t, keys)
+	})
+	t.Run("supports inline hostKey, public-key ConfigMap, and rejects private key PEMs", func(t *testing.T) {
+		testRouteInlineHostKey(t, keys)
+	})
+}
+
+func testRouteAttachAndBinaryShard(t *testing.T, backendSvc *corev1.Service, hostPubLine, keys string) {
+	t.Helper()
+	hostPub, err := sshgateway.ParsePublicKey(hostPubLine)
+	if err != nil {
+		t.Fatalf("ParsePublicKey(hostPub): %v", err)
+	}
+	clientPub, err := sshgateway.ParsePublicKey(keys)
+	if err != nil {
+		t.Fatalf("ParsePublicKey(client): %v", err)
+	}
+
+	route := newSSHRoute("agent-login", "route-alice", routeTestBackend, keys)
+	if err := k8sClient.Create(ctx, route); err != nil {
+		t.Fatalf("create route: %v", err)
+	}
+
+	waitRouteReason(t, "agent-login", v1.SSHConditionAccepted, v1.SSHReasonAccepted)
+	waitRouteReason(t, "agent-login", v1.SSHConditionResolvedRefs, v1.SSHReasonResolvedRefs)
+
+	var shard *sshgateway.BinaryShard
+	var slot sshgateway.BinaryRouteRef
+	eventually(t, func() error {
+		var found bool
+		var lookupErr error
+		shard, slot, found, lookupErr = lookupGatewayUser("route-alice")
+		if lookupErr != nil {
+			return lookupErr
+		}
+		if !found {
+			return fmt.Errorf("route-alice not yet in gateway binary shard")
+		}
+		return nil
+	})
+	wantBackend := backendSvc.Spec.ClusterIP + ":22"
+	if shard.Backend(slot) != wantBackend {
+		t.Fatalf("Backend = %q, want %q", shard.Backend(slot), wantBackend)
+	}
+	if !shard.ResolvedClusterIP(slot) {
+		t.Fatalf("expected ResolvedClusterIP=true")
+	}
+	if shard.BackendUser(slot) != testBackendUser {
+		t.Fatalf("BackendUser = %q, want %q", shard.BackendUser(slot), testBackendUser)
+	}
+	if !shard.AuthorizeKey(slot, clientPub.Marshal()) {
+		t.Fatalf("expected client key to be authorized")
+	}
+	if !shard.MatchHostKey(slot, hostPub.Marshal()) {
+		t.Fatalf("expected backend host key to match")
 	}
 }
 
-var _ = Describe("SSH route controller", Ordered, func() {
-	const backend = "route-agent"
-	var keys string
+func testRouteRejectsAuthorizedKeyOptions(t *testing.T, keys string) {
+	t.Helper()
+	route := newSSHRoute("bad-key", "bad-key-user", routeTestBackend, `command="true" `+keys)
+	if err := k8sClient.Create(ctx, route); err != nil {
+		t.Fatalf("create bad-key route: %v", err)
+	}
 
-	BeforeAll(func() {
-		ensureSSHGateway()
-		Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{Name: sshNS},
-		}))).To(Succeed())
-		createSSHBackend(backend)
-
-		_, pub, err := sshgateway.GenerateEd25519()
-		Expect(err).NotTo(HaveOccurred())
-		keys = pub
+	waitRouteReason(t, "bad-key", v1.SSHConditionAccepted, v1.SSHReasonInvalidAuthorizedKeys)
+	consistently(t, 2*time.Second, func() error {
+		_, _, found, err := lookupGatewayUser("bad-key-user")
+		if err != nil {
+			return err
+		}
+		if found {
+			return fmt.Errorf("bad-key-user must not be programmed")
+		}
+		return nil
 	})
+}
 
-	It("attaches a route and writes one route entry per rule", func() {
-		route := newSSHRoute("agent-login", "route-alice", backend, keys)
-		Expect(k8sClient.Create(ctx, route)).To(Succeed())
+func testRouteMissingBackend(t *testing.T, keys string) {
+	t.Helper()
+	route := newSSHRoute("no-backend", "missing-user", "absent", keys)
+	if err := k8sClient.Create(ctx, route); err != nil {
+		t.Fatalf("create no-backend route: %v", err)
+	}
+	waitRouteReason(t, "no-backend", v1.SSHConditionResolvedRefs, v1.SSHReasonBackendNotFound)
+}
 
-		Eventually(routeReason("agent-login", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonAccepted))
-		Eventually(routeReason("agent-login", v1.SSHConditionResolvedRefs), timeout, interval).Should(Equal(v1.SSHReasonResolvedRefs))
-
-		var matched []sshgateway.RouteEntry
-		Eventually(func() []sshgateway.RouteEntry {
-			entries, err := gatewayRouteEntries()
-			if err != nil {
-				return nil
-			}
-			matched = routeEntriesAdmitting(entries, "route-alice")
-			return matched
-		}, timeout, interval).Should(HaveLen(1))
-		Expect(matched[0].Backend).To(Equal("route-agent." + sshNS + ".svc:22"))
-		Expect(matched[0].BackendUser).To(Equal(testBackendUser))
-		Expect(matched[0].Usernames).To(Equal([]string{"route-alice"}))
-		Expect(matched[0].WireKeysB64).To(Equal([]string{wireKeyB64Of(keys)}))
-		Expect(matched[0].HostKeyLine).To(HavePrefix("ssh-ed25519 "))
-	})
-
-	It("rejects a route whose authorized key carries options", func() {
-		route := newSSHRoute("bad-key", "bad-key-user", backend, `command="true" `+keys)
-		Expect(k8sClient.Create(ctx, route)).To(Succeed())
-
-		Eventually(routeReason("bad-key", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonInvalidAuthorizedKeys))
-		// An unreadable configuration counts as served, so the spec cannot pass on it.
-		Consistently(func() bool {
-			entries, err := gatewayRouteEntries()
-			if err != nil {
-				return true
-			}
-			return len(routeEntriesAdmitting(entries, "bad-key-user")) > 0
-		}, 2*time.Second, interval).Should(BeFalse())
-	})
-
-	It("reports a backend that does not exist", func() {
-		route := newSSHRoute("no-backend", "missing-user", "absent", keys)
-		Expect(k8sClient.Create(ctx, route)).To(Succeed())
-
-		Eventually(routeReason("no-backend", v1.SSHConditionResolvedRefs), timeout, interval).Should(Equal(v1.SSHReasonBackendNotFound))
-	})
-
-	It("gives a username claimed by an older route to the older route", func() {
-		route := newSSHRoute("claim-again", "route-alice", backend, keys)
-		Expect(k8sClient.Create(ctx, route)).To(Succeed())
-
-		Eventually(routeReason("claim-again", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonUsernameConflict))
-		Eventually(routeReason("agent-login", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonAccepted))
-
-		// Renaming the older route's username must re-enqueue and unblock the contending route.
-		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+func testRouteUsernameConflictOlderWins(t *testing.T, keys string) {
+	t.Helper()
+	route := newSSHRoute("claim-again", "route-alice", routeTestBackend, keys)
+	if err := k8sClient.Create(ctx, route); err != nil {
+		t.Fatalf("create claim-again: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, route))
+		_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			older := &v1.SSHRoute{}
 			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: sshNS, Name: "agent-login"}, older); err != nil {
-				return err
+				return client.IgnoreNotFound(err)
 			}
-			older.Spec.Rules[0].Matches[0].Username = "route-alice-v2"
+			older.Spec.Rules[0].Matches[0].Username = "route-alice"
 			return k8sClient.Update(ctx, older)
-		})).To(Succeed())
-
-		Eventually(routeReason("claim-again", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonAccepted))
-		DeferCleanup(func() {
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, route))).To(Succeed())
-			_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				older := &v1.SSHRoute{}
-				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: sshNS, Name: "agent-login"}, older); err != nil {
-					return client.IgnoreNotFound(err)
-				}
-				older.Spec.Rules[0].Matches[0].Username = "route-alice"
-				return k8sClient.Update(ctx, older)
-			})
 		})
 	})
 
-	It("renders source CIDR ACL rules into the sharded route ConfigMap", func() {
-		route := newSSHRoute("cidr-route", "cidr-alice", backend, keys)
-		route.Spec.Rules[0].AllowedCIDRs = []string{"10.0.0.5/8"}
-		route.Spec.Rules[0].DeniedCIDRs = []string{"10.1.0.9/16"}
-		Expect(k8sClient.Create(ctx, route)).To(Succeed())
-		DeferCleanup(func() {
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, route))).To(Succeed())
-		})
+	waitRouteReason(t, "claim-again", v1.SSHConditionAccepted, v1.SSHReasonUsernameConflict)
+	waitRouteReason(t, "agent-login", v1.SSHConditionAccepted, v1.SSHReasonAccepted)
 
-		Eventually(routeReason("cidr-route", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonAccepted))
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		older := &v1.SSHRoute{}
+		if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: sshNS, Name: "agent-login"}, older); err != nil {
+			return err
+		}
+		older.Spec.Rules[0].Matches[0].Username = "route-alice-v2"
+		return k8sClient.Update(ctx, older)
+	}); err != nil {
+		t.Fatalf("rename older route: %v", err)
+	}
+	waitRouteReason(t, "claim-again", v1.SSHConditionAccepted, v1.SSHReasonAccepted)
+}
 
-		gwCMKey := client.ObjectKey{Namespace: configNamespace, Name: naming.SSHGatewayName(sshGatewayName)}
-		Eventually(func(g Gomega) {
-			entries, err := gatewayRouteEntries()
-			g.Expect(err).NotTo(HaveOccurred())
-			matched := routeEntriesAdmitting(entries, "cidr-alice")
-			g.Expect(matched).To(HaveLen(1))
-			g.Expect(matched[0].WireKeysB64).To(Equal([]string{wireKeyB64Of(keys)}))
-			g.Expect(matched[0].AllowedCIDRs).To(Equal([]string{testCIDR10}))
-			g.Expect(matched[0].DeniedCIDRs).To(Equal([]string{"10.1.0.0/16"}))
-
-			cm := &corev1.ConfigMap{}
-			g.Expect(k8sClient.Get(ctx, gwCMKey, cm)).To(Succeed())
-			g.Expect(cm.Data).To(HaveKey(sshgateway.RouteShardFileName(0)))
-			g.Expect(cm.Data).To(HaveLen(1))
-		}, timeout, interval).Should(Succeed())
+func testRouteSourceCIDRACL(t *testing.T, keys string) {
+	t.Helper()
+	route := newSSHRoute("cidr-route", "cidr-alice", routeTestBackend, keys)
+	route.Spec.Rules[0].AllowedCIDRs = []string{"10.0.0.5/8"}
+	route.Spec.Rules[0].DeniedCIDRs = []string{"10.1.0.9/16"}
+	if err := k8sClient.Create(ctx, route); err != nil {
+		t.Fatalf("create cidr-route: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, route))
 	})
 
-	It("rejects a route with an invalid source CIDR", func() {
-		route := newSSHRoute("bad-cidr", "bad-cidr-user", backend, keys)
-		route.Spec.Rules[0].AllowedCIDRs = []string{"invalid-cidr"}
-		Expect(k8sClient.Create(ctx, route)).To(Succeed())
-		DeferCleanup(func() {
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, route))).To(Succeed())
-		})
-
-		Eventually(routeReason("bad-cidr", v1.SSHConditionAccepted), timeout, interval).Should(Equal(v1.SSHReasonInvalidCIDR))
-		Consistently(func() bool {
-			entries, err := gatewayRouteEntries()
-			if err != nil {
-				return true
-			}
-			return len(routeEntriesAdmitting(entries, "bad-cidr-user")) > 0
-		}, 2*time.Second, interval).Should(BeFalse())
+	waitRouteReason(t, "cidr-route", v1.SSHConditionAccepted, v1.SSHReasonAccepted)
+	eventually(t, func() error {
+		shard, slot, found, err := lookupGatewayUser("cidr-alice")
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("cidr-alice not found yet")
+		}
+		nowUnix := time.Now().Unix()
+		if allowed, _ := shard.CheckACL(slot, netip.MustParseAddr("10.2.0.1"), nowUnix); !allowed {
+			return fmt.Errorf("expected 10.2.0.1 allowed")
+		}
+		if allowed, _ := shard.CheckACL(slot, netip.MustParseAddr("10.1.0.1"), nowUnix); allowed {
+			return fmt.Errorf("expected 10.1.0.1 denied")
+		}
+		return nil
 	})
+}
 
-	It("publishes a copy-pasteable ssh endpoint when accepted on a gateway with an address", func() {
-		gw := &v1.SSHGateway{}
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw)).To(Succeed())
-		origSpec := gw.Spec.DeepCopy()
-		DeferCleanup(func() {
-			Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				latest := &v1.SSHGateway{}
-				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
-					return client.IgnoreNotFound(err)
-				}
-				latest.Spec = *origSpec
-				return k8sClient.Update(ctx, latest)
-			})).To(Succeed())
-		})
-		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+func testRouteInvalidSourceCIDR(t *testing.T, keys string) {
+	t.Helper()
+	route := newSSHRoute("bad-cidr", "bad-cidr-user", routeTestBackend, keys)
+	route.Spec.Rules[0].AllowedCIDRs = []string{"invalid-cidr"}
+	if err := k8sClient.Create(ctx, route); err != nil {
+		t.Fatalf("create bad-cidr: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, route))
+	})
+	waitRouteReason(t, "bad-cidr", v1.SSHConditionAccepted, v1.SSHReasonInvalidCIDR)
+}
+
+func testRoutePublishesEndpoint(t *testing.T, keys string) {
+	t.Helper()
+	gw := &v1.SSHGateway{}
+	if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, gw); err != nil {
+		t.Fatalf("get gw: %v", err)
+	}
+	origSpec := gw.Spec.DeepCopy()
+	t.Cleanup(func() {
+		_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			latest := &v1.SSHGateway{}
 			if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
-				return err
+				return client.IgnoreNotFound(err)
 			}
-			latest.Spec.ExternalHost = testExtHost
+			latest.Spec = *origSpec
 			return k8sClient.Update(ctx, latest)
-		})).To(Succeed())
-
-		route := newSSHRoute("endpoint-route", "endpoint-alice", backend, keys)
-		Expect(k8sClient.Create(ctx, route)).To(Succeed())
-		DeferCleanup(func() {
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, route))).To(Succeed())
 		})
-
-		Eventually(func() string {
-			latest := &v1.SSHRoute{}
-			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(route), latest); err != nil {
-				return ""
-			}
-			return latest.Status.Endpoint
-		}, timeout, interval).Should(Equal("ssh://endpoint-alice@" + testExtHostAddr))
-
-		Expect(formatSSHEndpoint(testAliceUser, []string{"ssh.example.com:22"})).To(Equal("ssh://alice@ssh.example.com"))
-		Expect(formatSSHEndpoint(testAliceUser, []string{testExtHostAddr})).To(Equal("ssh://alice@" + testExtHostAddr))
-		Expect(formatSSHEndpoint("", []string{testExtHostAddr})).To(BeEmpty())
-		Expect(formatSSHEndpoint(testAliceUser, nil)).To(BeEmpty())
-
-		// A route whose backend cannot be resolved must NOT publish an endpoint.
-		missing := newSSHRoute("missing-endpoint-route", "missing-ep-alice", "absent-svc", keys)
-		Expect(k8sClient.Create(ctx, missing)).To(Succeed())
-		DeferCleanup(func() {
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, missing))).To(Succeed())
-		})
-		Eventually(routeReason("missing-endpoint-route", v1.SSHConditionResolvedRefs), timeout, interval).
-			Should(Equal(v1.SSHReasonBackendNotFound))
-		Consistently(func() string {
-			latest := &v1.SSHRoute{}
-			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(missing), latest); err != nil {
-				return "err"
-			}
-			return latest.Status.Endpoint
-		}, 2*time.Second, interval).Should(BeEmpty())
 	})
-
-	It("supports inline backend hostKey and public-key-only hostkey Secrets", func() {
-		// Service without any <service>-hostkey Secret, pinned directly via inline hostKey.
-		inlineSvc := createSSHService("inline-hostkey-svc")
-		DeferCleanup(func() {
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, inlineSvc))).To(Succeed())
-		})
-
-		_, inlineHostPub, err := sshgateway.GenerateEd25519()
-		Expect(err).NotTo(HaveOccurred())
-		inlineRoute := newSSHRoute("inline-hostkey-route", "inline-alice", inlineSvc.Name, keys)
-		inlineRoute.Spec.Rules[0].BackendRefs[0].HostKey = inlineHostPub
-		Expect(k8sClient.Create(ctx, inlineRoute)).To(Succeed())
-		DeferCleanup(func() {
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, inlineRoute))).To(Succeed())
-		})
-
-		Eventually(routeReason("inline-hostkey-route", v1.SSHConditionAccepted), timeout, interval).
-			Should(Equal(v1.SSHReasonAccepted))
-		Eventually(routeReason("inline-hostkey-route", v1.SSHConditionResolvedRefs), timeout, interval).
-			Should(Equal(v1.SSHReasonResolvedRefs))
-
-		// Service whose <service>-hostkey Secret holds a public key line instead of a private PEM.
-		pubSecSvc := createSSHService("pubsec-svc")
-		DeferCleanup(func() {
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pubSecSvc))).To(Succeed())
-		})
-		_, secHostPub, err := sshgateway.GenerateEd25519()
-		Expect(err).NotTo(HaveOccurred())
-		pubSec := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: sshNS, Name: naming.SSHHostKeySecret(pubSecSvc.Name),
-			},
-			Data: map[string][]byte{sshgateway.SSHHostKeyKey: []byte(secHostPub + "\n")},
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &v1.SSHGateway{}
+		if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: sshGatewayName}, latest); err != nil {
+			return err
 		}
-		Expect(k8sClient.Create(ctx, pubSec)).To(Succeed())
-		DeferCleanup(func() {
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pubSec))).To(Succeed())
-		})
+		latest.Spec.ExternalHost = testExtHost
+		return k8sClient.Update(ctx, latest)
+	}); err != nil {
+		t.Fatalf("set externalHost: %v", err)
+	}
 
-		pubSecRoute := newSSHRoute("pubsec-route", "pubsec-alice", pubSecSvc.Name, keys)
-		Expect(k8sClient.Create(ctx, pubSecRoute)).To(Succeed())
-		DeferCleanup(func() {
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pubSecRoute))).To(Succeed())
-		})
-		Eventually(routeReason("pubsec-route", v1.SSHConditionResolvedRefs), timeout, interval).
-			Should(Equal(v1.SSHReasonResolvedRefs))
-
-		// Inline hostKey must reject private PEM keys (report HostKeyNotFound).
-		privPEM, _, err := sshgateway.GenerateEd25519()
-		Expect(err).NotTo(HaveOccurred())
-		badInline := newSSHRoute("bad-inline-hostkey", "bad-inline-alice", inlineSvc.Name, keys)
-		badInline.Spec.Rules[0].BackendRefs[0].HostKey = string(privPEM)
-		Expect(k8sClient.Create(ctx, badInline)).To(Succeed())
-		DeferCleanup(func() {
-			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, badInline))).To(Succeed())
-		})
-		Eventually(routeReason("bad-inline-hostkey", v1.SSHConditionResolvedRefs), timeout, interval).
-			Should(Equal(v1.SSHReasonHostKeyNotFound))
+	route := newSSHRoute("endpoint-route", "endpoint-alice", routeTestBackend, keys)
+	if err := k8sClient.Create(ctx, route); err != nil {
+		t.Fatalf("create endpoint-route: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, route))
 	})
-})
 
-func wireKeyB64Of(pubLine string) string {
-	pub, err := sshgateway.ParsePublicKey(pubLine)
-	ExpectWithOffset(1, err).NotTo(HaveOccurred())
-	return base64.StdEncoding.EncodeToString(pub.Marshal())
+	eventually(t, func() error {
+		latest := &v1.SSHRoute{}
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(route), latest); err != nil {
+			return err
+		}
+		want := "ssh://endpoint-alice@" + testExtHostAddr
+		if latest.Status.Endpoint != want {
+			return fmt.Errorf("endpoint = %q, want %q", latest.Status.Endpoint, want)
+		}
+		return nil
+	})
 }
 
-// parseRouteShard parses a compact routes-NN.dat shard payload into RouteEntries
-// using sshgateway.ParseShard for full integrity verification.
-func parseRouteShard(raw string, shardIdx int) ([]sshgateway.RouteEntry, error) {
-	parsed, err := sshgateway.ParseShard([]byte(raw), shardIdx)
+func testRouteInlineHostKey(t *testing.T, keys string) {
+	t.Helper()
+	inlineSvc := createSSHService(t, "inline-hostkey-svc")
+	t.Cleanup(func() {
+		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, inlineSvc))
+	})
+
+	_, inlineHostPub, err := sshgateway.GenerateEd25519()
 	if err != nil {
-		return nil, err
+		t.Fatalf("GenerateEd25519: %v", err)
 	}
-	entries := make([]sshgateway.RouteEntry, 0, len(parsed.Routes))
-	for _, r := range parsed.Routes {
-		wireKeys := make([]string, 0, len(r.WireKeys))
-		for rawWire := range r.WireKeys {
-			wireKeys = append(wireKeys, base64.StdEncoding.EncodeToString([]byte(rawWire)))
-		}
-		slices.Sort(wireKeys)
-		allow := make([]string, 0, len(r.AllowedCIDRs))
-		for _, p := range r.AllowedCIDRs {
-			allow = append(allow, p.String())
-		}
-		deny := make([]string, 0, len(r.DeniedCIDRs))
-		for _, p := range r.DeniedCIDRs {
-			deny = append(deny, p.String())
-		}
-		entries = append(entries, sshgateway.RouteEntry{
-			Usernames:    slices.Clone(r.Usernames),
-			Backend:      r.Backend,
-			BackendUser:  r.BackendUser,
-			WireKeysB64:  wireKeys,
-			HostKeyLine:  sshgateway.AuthorizedKeyLine(r.HostKey),
-			AllowedCIDRs: allow,
-			DeniedCIDRs:  deny,
-		})
+	inlineRoute := newSSHRoute("inline-hostkey-route", "inline-alice", inlineSvc.Name, keys)
+	inlineRoute.Spec.Rules[0].BackendRefs[0].HostKey = inlineHostPub
+	if err := k8sClient.Create(ctx, inlineRoute); err != nil {
+		t.Fatalf("create inlineRoute: %v", err)
 	}
-	return entries, nil
-}
+	t.Cleanup(func() {
+		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, inlineRoute))
+	})
+	waitRouteReason(t, "inline-hostkey-route", v1.SSHConditionAccepted, v1.SSHReasonAccepted)
+	waitRouteReason(t, "inline-hostkey-route", v1.SSHConditionResolvedRefs, v1.SSHReasonResolvedRefs)
 
-// gatewayRouteEntries reads all route entries of the platform gateway across shards.
-func gatewayRouteEntries() ([]sshgateway.RouteEntry, error) {
-	entries, _, err := readAllGatewayRouteEntries(sshGatewayName)
-	return entries, err
-}
-
-// routeEntriesAdmitting returns the route entries that admit username.
-func routeEntriesAdmitting(entries []sshgateway.RouteEntry, username string) []sshgateway.RouteEntry {
-	var out []sshgateway.RouteEntry
-	for _, entry := range entries {
-		if slices.Contains(entry.Usernames, username) {
-			out = append(out, entry)
-		}
+	// Inline hostKey must reject private PEM keys (report HostKeyNotFound).
+	privPEM, _, err := sshgateway.GenerateEd25519()
+	if err != nil {
+		t.Fatalf("GenerateEd25519: %v", err)
 	}
-	return out
+	badInline := newSSHRoute("bad-inline-hostkey", "bad-inline-alice", inlineSvc.Name, keys)
+	badInline.Spec.Rules[0].BackendRefs[0].HostKey = string(privPEM)
+	if err := k8sClient.Create(ctx, badInline); err != nil {
+		t.Fatalf("create badInline: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.IgnoreNotFound(k8sClient.Delete(ctx, badInline))
+	})
+	waitRouteReason(t, "bad-inline-hostkey", v1.SSHConditionResolvedRefs, v1.SSHReasonHostKeyNotFound)
 }

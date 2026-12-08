@@ -1166,7 +1166,9 @@ spec:
                   ignoreIPs:
                     description: |-
                       ignoreIPs lists client IPs or CIDRs exempt from banning. Loopback
-                      addresses are always ignored automatically.
+                      addresses (127.0.0.1/32, ::1/128) are NOT automatically exempted; add
+                      them to ignoreIPs explicitly if desired. Built-in /healthz and /readyz
+                      probes use the dedicated management port and are unaffected.
                     items:
                       maxLength: 64
                       type: string
@@ -1853,6 +1855,30 @@ spec:
                   labels.
                 maxProperties: 64
                 type: object
+              partition:
+                description: |-
+                  partition optionally assigns this gateway to one hash partition in
+                  Hyperscale partitioned sharding mode.
+                properties:
+                  count:
+                    description: count is the total number of partitions across the
+                      gateway group (>= 1).
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  index:
+                    description: index is the zero-based partition index served by
+                      this gateway (0 <= index < count).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                required:
+                - count
+                - index
+                type: object
+                x-kubernetes-validations:
+                - message: partition.index must be less than partition.count
+                  rule: self.index < self.count
               podAnnotations:
                 additionalProperties:
                   type: string
@@ -1943,7 +1969,9 @@ spec:
                   ignoreIPs:
                     description: |-
                       ignoreIPs lists client IPs or CIDRs exempt from rate limiting. Loopback
-                      addresses (127.0.0.1/32, ::1/128) are always ignored automatically.
+                      addresses (127.0.0.1/32, ::1/128) are NOT automatically exempted; add
+                      them to ignoreIPs explicitly if desired. Built-in /healthz and /readyz
+                      probes use the dedicated management port and are unaffected.
                     items:
                       maxLength: 64
                       type: string
@@ -1978,7 +2006,7 @@ spec:
                 description: replicas is the number of sshgw proxy gateway pods to
                   run. Defaults to 1.
                 format: int32
-                maximum: 128
+                maximum: 4096
                 minimum: 1
                 type: integer
               resources:
@@ -2042,6 +2070,16 @@ spec:
                       More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                     type: object
                 type: object
+              scaleProfile:
+                default: Standard
+                description: |-
+                  scaleProfile selects the route distribution mode: Standard (ConfigMap
+                  shards) or Hyperscale (Ed25519-signed streaming binary snapshots with
+                  optional partitioned sharding). Defaults to Standard.
+                enum:
+                - Standard
+                - Hyperscale
+                type: string
               serviceAnnotations:
                 additionalProperties:
                   type: string
@@ -2287,6 +2325,15 @@ spec:
                   type: object
                 maxItems: 16
                 type: array
+              upstreamDialTimeout:
+                default: 10s
+                description: |-
+                  upstreamDialTimeout bounds how long the sshgw proxy waits when dialing
+                  and handshaking with an upstream SSH backend (1s..60s). Defaults to 10s.
+                type: string
+                x-kubernetes-validations:
+                - message: upstreamDialTimeout must be between 1s and 60s
+                  rule: duration(self) >= duration('1s') && duration(self) <= duration('60s')
               upstreamMultiplexing:
                 description: |-
                   upstreamMultiplexing lets sessions from different clients that resolve to

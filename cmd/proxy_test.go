@@ -24,18 +24,26 @@ const (
 	testWantNonNegative          = "must be >= 0"
 	testWantWildcardPrefix       = "wildcard prefix"
 	testWantInvalidAuditSubdir   = "invalid --audit-gateway-subdir"
+	testFlagSnapshotURL          = "--snapshot-url"
 )
 
 func assertDefaultProxyConfig(t *testing.T, cfg proxy.ServerConfig) {
 	t.Helper()
-	if cfg.IdentityKeyPath != defaultIdentityKeyPath {
-		t.Fatalf("IdentityKeyPath = %q, want %q", cfg.IdentityKeyPath, defaultIdentityKeyPath)
+	if cfg.IdentityKeyPath != proxy.DefaultIdentityKeyPath {
+		t.Fatalf("IdentityKeyPath = %q, want %q", cfg.IdentityKeyPath, proxy.DefaultIdentityKeyPath)
 	}
 	if cfg.MaxConnections != 4096 || cfg.MaxUnauthConnections != 512 || cfg.MaxUnauthPerIP != 32 {
 		t.Fatalf("unexpected default connection caps: %+v", cfg)
 	}
-	if cfg.FailToBan.MaxTrackedIPs != defaultFailToBanMaxTrackedIPs || cfg.FailToBan.Enabled {
+	if cfg.FailToBan.MaxTrackedIPs != proxy.DefaultFailToBanMaxTrackedIPs || cfg.FailToBan.Enabled {
 		t.Fatalf("unexpected default FailToBan: %+v", cfg.FailToBan)
+	}
+	if cfg.Audit.MaxOpenFiles != proxy.DefaultAuditMaxOpenFiles {
+		t.Fatalf("Audit.MaxOpenFiles = %d, want %d", cfg.Audit.MaxOpenFiles, proxy.DefaultAuditMaxOpenFiles)
+	}
+	if cfg.SnapshotPollInterval != proxy.DefaultSnapshotPollInterval {
+		t.Fatalf("SnapshotPollInterval = %s, want %s",
+			cfg.SnapshotPollInterval, proxy.DefaultSnapshotPollInterval)
 	}
 	if cfg.ProxyProtocol.Enabled || cfg.Audit.Enabled {
 		t.Fatalf("expected proxy protocol and audit disabled by default")
@@ -65,8 +73,19 @@ func assertFullProxyConfig(t *testing.T, cfg proxy.ServerConfig) {
 	}
 	if !cfg.Audit.Enabled || cfg.Audit.Dir != "/var/log/rec" ||
 		cfg.Audit.Format != proxy.AuditFormatTypescript ||
-		cfg.Audit.GatewaySubdir != "gw-primary" || !cfg.Audit.UsernameAsSubdir {
+		cfg.Audit.GatewaySubdir != "gw-primary" || !cfg.Audit.UsernameAsSubdir ||
+		cfg.Audit.MaxOpenFiles != 2048 {
 		t.Fatalf("unexpected Audit: %+v", cfg.Audit)
+	}
+	if cfg.SnapshotURL != "https://snapshot.internal/manifest.json" ||
+		cfg.SnapshotVerifyPubKey != "/etc/sshgw/snapshot.pub" ||
+		cfg.SnapshotCacheDir != "/dev/shm/sshgw" ||
+		cfg.SnapshotPollInterval != 10*time.Second {
+		t.Fatalf("unexpected Snapshot config: %+v", cfg)
+	}
+	wantBlocked := []netip.Prefix{netip.MustParsePrefix("10.96.0.1/32"), netip.MustParsePrefix("198.51.100.0/24")}
+	if !slices.Equal(cfg.BlockedUpstreamCIDRs, wantBlocked) {
+		t.Fatalf("BlockedUpstreamCIDRs = %v, want %v", cfg.BlockedUpstreamCIDRs, wantBlocked)
 	}
 	if cfg.AllowLoopbackUpstream {
 		t.Fatal("AllowLoopbackUpstream must default to false from CLI args")
@@ -74,12 +93,12 @@ func assertFullProxyConfig(t *testing.T, cfg proxy.ServerConfig) {
 }
 
 func TestParseProxyArgsDefaultsAndFlags(t *testing.T) {
-	cfg, logger, err := parseProxyArgs(nil, io.Discard)
+	cfg, logger, err := proxy.ParseCLIArgs(nil, io.Discard)
 	if err != nil {
-		t.Fatalf("parseProxyArgs(nil) error = %v", err)
+		t.Fatalf("ParseCLIArgs(nil) error = %v", err)
 	}
 	if logger == nil {
-		t.Fatal("parseProxyArgs(nil) returned nil logger")
+		t.Fatal("ParseCLIArgs(nil) returned nil logger")
 	}
 	assertDefaultProxyConfig(t, cfg)
 
@@ -115,18 +134,24 @@ func TestParseProxyArgsDefaultsAndFlags(t *testing.T) {
 		"--audit-format", "typescript",
 		testFlagAuditGatewaySubdir, "gw-primary",
 		"--audit-username-subdir",
+		"--audit-max-open-files", "2048",
+		testFlagSnapshotURL, "https://snapshot.internal/manifest.json",
+		"--snapshot-verify-pubkey", "/etc/sshgw/snapshot.pub",
+		"--snapshot-cache-dir", "/dev/shm/sshgw",
+		"--snapshot-poll-interval", "10s",
+		"--blocked-upstream-ips", "10.96.0.1,198.51.100.0/24",
 	}
-	cfg, _, err = parseProxyArgs(args, io.Discard)
+	cfg, _, err = proxy.ParseCLIArgs(args, io.Discard)
 	if err != nil {
-		t.Fatalf("parseProxyArgs(full) error = %v", err)
+		t.Fatalf("ParseCLIArgs(full) error = %v", err)
 	}
 	assertFullProxyConfig(t, cfg)
 }
 
 func TestParseProxyArgsIdleAndAuditCap(t *testing.T) {
-	defCfg, _, err := parseProxyArgs(nil, io.Discard)
+	defCfg, _, err := proxy.ParseCLIArgs(nil, io.Discard)
 	if err != nil {
-		t.Fatalf("parseProxyArgs(nil) error = %v", err)
+		t.Fatalf("ParseCLIArgs(nil) error = %v", err)
 	}
 	if defCfg.IdleTimeout != 0 {
 		t.Fatalf("IdleTimeout = %s, want 0", defCfg.IdleTimeout)
@@ -136,12 +161,12 @@ func TestParseProxyArgsIdleAndAuditCap(t *testing.T) {
 			defCfg.Audit.MaxSessionBytes, proxy.DefaultAuditMaxSessionBytes)
 	}
 
-	cfg, _, err := parseProxyArgs([]string{
+	cfg, _, err := proxy.ParseCLIArgs([]string{
 		testFlagIdleTimeout, "15m",
 		testFlagAuditMaxSessionBytes, "1048576",
 	}, io.Discard)
 	if err != nil {
-		t.Fatalf("parseProxyArgs(idle+auditCap) error = %v", err)
+		t.Fatalf("ParseCLIArgs(idle+auditCap) error = %v", err)
 	}
 	if cfg.IdleTimeout != 15*time.Minute || cfg.Audit.MaxSessionBytes != 1048576 {
 		t.Fatalf("unexpected idle/auditCap: idle=%s auditMax=%d",
@@ -149,12 +174,12 @@ func TestParseProxyArgsIdleAndAuditCap(t *testing.T) {
 	}
 
 	// Explicit 0 disables idle timeout and per-session audit byte limit.
-	zeroCfg, _, err := parseProxyArgs([]string{
+	zeroCfg, _, err := proxy.ParseCLIArgs([]string{
 		testFlagIdleTimeout, "0s",
 		testFlagAuditMaxSessionBytes, "0",
 	}, io.Discard)
 	if err != nil {
-		t.Fatalf("parseProxyArgs(zero limits) error = %v", err)
+		t.Fatalf("ParseCLIArgs(zero limits) error = %v", err)
 	}
 	if zeroCfg.IdleTimeout != 0 || zeroCfg.Audit.MaxSessionBytes != 0 {
 		t.Fatalf("unexpected zero limits: idle=%s auditMax=%d",
@@ -163,8 +188,8 @@ func TestParseProxyArgsIdleAndAuditCap(t *testing.T) {
 }
 
 func TestParseProxyArgsRejectsInvalidInputs(t *testing.T) {
-	if _, _, err := parseProxyArgs([]string{"--help"}, io.Discard); !errors.Is(err, flag.ErrHelp) {
-		t.Fatalf("parseProxyArgs(--help) error = %v, want flag.ErrHelp", err)
+	if _, _, err := proxy.ParseCLIArgs([]string{"--help"}, io.Discard); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("ParseCLIArgs(--help) error = %v, want flag.ErrHelp", err)
 	}
 
 	cases := []struct {
@@ -182,6 +207,7 @@ func TestParseProxyArgsRejectsInvalidInputs(t *testing.T) {
 		{name: "zero drain timeout", args: []string{"--shutdown-drain-timeout", "0s"}, wantErr: testWantPositive},
 		{name: "zero proxy timeout", args: []string{"--proxy-protocol-timeout", "0s"}, wantErr: testWantPositive},
 		{name: "negative ban dur", args: []string{"--failtoban-ban-duration", "-1m"}, wantErr: testWantPositive},
+		{name: "zero snapshot poll", args: []string{"--snapshot-poll-interval", "0s"}, wantErr: testWantPositive},
 		{name: "zero max conns", args: []string{"--max-connections", "0"}, wantErr: testWantPositive},
 		{name: "negative unauth", args: []string{"--max-unauth-connections", "-1"}, wantErr: testWantPositive},
 		{name: "zero unauth per ip", args: []string{"--max-unauth-per-ip", "0"}, wantErr: testWantPositive},
@@ -190,6 +216,7 @@ func TestParseProxyArgsRejectsInvalidInputs(t *testing.T) {
 		{name: "huge mux sessions", args: []string{"--upstream-mux-max-sessions", "65"}, wantErr: "within"},
 		{name: "zero mux idle", args: []string{"--upstream-mux-idle-timeout", "0s"}, wantErr: testWantPositive},
 		{name: "zero ftb tracked ips", args: []string{"--failtoban-max-tracked-ips", "0"}, wantErr: testWantPositive},
+		{name: "zero audit max open files", args: []string{"--audit-max-open-files", "0"}, wantErr: testWantPositive},
 		{name: "negative idle timeout", args: []string{testFlagIdleTimeout, "-1s"}, wantErr: testWantNonNegative},
 		{
 			name:    "negative audit max session bytes",
@@ -210,6 +237,21 @@ func TestParseProxyArgsRejectsInvalidInputs(t *testing.T) {
 			name:    "trailing comma failtoban ignore",
 			args:    []string{testFlagFailToBanIgnore, testCIDR10 + ","},
 			wantErr: "empty entry",
+		},
+		{
+			name:    "explicit empty blocked upstream ips",
+			args:    []string{"--blocked-upstream-ips", ""},
+			wantErr: "at least one CIDR",
+		},
+		{
+			name:    "invalid snapshot url",
+			args:    []string{testFlagSnapshotURL, "ftp://bad/manifest"},
+			wantErr: "invalid --snapshot-url",
+		},
+		{
+			name:    "snapshot url without verify pubkey",
+			args:    []string{testFlagSnapshotURL, "https://snap.example/manifest.json"},
+			wantErr: "--snapshot-verify-pubkey is required",
 		},
 		{
 			name:    "4in6 below 96",
@@ -285,9 +327,9 @@ func TestParseProxyArgsRejectsInvalidInputs(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := parseProxyArgs(tc.args, io.Discard)
+			_, _, err := proxy.ParseCLIArgs(tc.args, io.Discard)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Fatalf("parseProxyArgs(%v) error = %v, want containing %q", tc.args, err, tc.wantErr)
+				t.Fatalf("ParseCLIArgs(%v) error = %v, want containing %q", tc.args, err, tc.wantErr)
 			}
 		})
 	}
@@ -316,9 +358,9 @@ func TestParseCgroupMemoryLimit(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			raw, soft, ok := parseCgroupMemoryLimit([]byte(tc.raw))
+			raw, soft, ok := proxy.ParseCgroupMemoryLimit([]byte(tc.raw))
 			if ok != tc.wantOK || raw != tc.wantRaw || soft != tc.wantSoft {
-				t.Fatalf("parseCgroupMemoryLimit(%q) = (%d, %d, %v), want (%d, %d, %v)",
+				t.Fatalf("ParseCgroupMemoryLimit(%q) = (%d, %d, %v), want (%d, %d, %v)",
 					tc.raw, raw, soft, ok, tc.wantRaw, tc.wantSoft, tc.wantOK)
 			}
 		})
@@ -329,7 +371,7 @@ func BenchmarkParseCIDRCSVFlag(b *testing.B) {
 	raw := testCIDR10 + ", 172.16.0.0/12, 192.168.0.0/16, ::ffff:203.0.113.10, 2001:db8::/32"
 	b.ReportAllocs()
 	for b.Loop() {
-		pfxs, err := parseCIDRCSVFlag(raw)
+		pfxs, err := proxy.ParseCIDRCSVFlag(raw)
 		if err != nil || len(pfxs) != 5 {
 			b.Fatalf("unexpected result: %v, %v", pfxs, err)
 		}

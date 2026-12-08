@@ -108,14 +108,10 @@ func (c *prefixedConn) RemoteAddr() net.Addr {
 	return c.remoteAddr
 }
 
-// unwrapProxyProtocol validates that conn's TCP peer is in cfg.AllowedPrefixes
+// unwrapProxyProtocolCompiled validates that conn's TCP peer is in cfg.AllowedPrefixes
 // and parses a strict PROXY protocol v1 or v2 header within ReadHeaderTimeout.
 // Untrusted peers, UNKNOWN/LOCAL/AF_UNSPEC/non-STREAM headers, and malformed
 // or timed-out headers are rejected fail-closed.
-func unwrapProxyProtocol(conn net.Conn, cfg ProxyProtocolConfig) (net.Conn, error) {
-	return unwrapProxyProtocolCompiled(conn, compileProxyProtocol(cfg))
-}
-
 func unwrapProxyProtocolCompiled(conn net.Conn, cfg compiledProxyProtocol) (net.Conn, error) {
 	if !cfg.enabled {
 		return conn, nil

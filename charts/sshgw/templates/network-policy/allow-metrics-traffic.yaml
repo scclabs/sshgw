@@ -16,6 +16,7 @@ spec:
       app.kubernetes.io/name: {{ include "sshgw.name" . }}
   policyTypes:
     - Ingress
+    - Egress
   ingress:
     # Allow kubelet / cluster health probes on the manager health probe port.
     - ports:
@@ -30,4 +31,27 @@ spec:
         - port: {{ .Values.metrics.port }}
           protocol: TCP
     {{- end }}
+    {{- if and .Values.snapshot .Values.snapshot.enabled }}
+    # Allow gateway proxy pods in gateway.namespace to pull signed snapshots when enabled.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ include "sshgw.gatewayNamespace" . }}
+      ports:
+        - port: {{ .Values.snapshot.port | default 9443 }}
+          protocol: TCP
+    {{- end }}
+  egress:
+    # Allow DNS resolution (UDP/TCP 53).
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    # Restrict Kubernetes API Server egress strictly to 443/TCP and 6443/TCP.
+    - ports:
+        - port: 443
+          protocol: TCP
+        - port: 6443
+          protocol: TCP
 {{- end }}

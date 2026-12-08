@@ -76,7 +76,7 @@ spec:
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `spec.replicas` | `1` | `sshgw-proxy` 副本数（1–128）。`replicas > 1` 时自动采用 `maxUnavailable: 0, maxSurge: 1` 零中断滚动更新。 |
+| `spec.replicas` | `1` | `sshgw-proxy` 副本数（`1–4096`）。`replicas > 1` 时自动采用 `maxUnavailable: 0, maxSurge: 1` 零中断滚动更新。 |
 | `spec.resources` | `10m/32Mi` → `500m/128Mi` | `sshgw-proxy` 容器资源请求与限制。 |
 | `spec.podDisruptionBudget.enabled` | 见说明 | 显式设置 `enabled: true` 时创建 `PodDisruptionBudget`（`sshgw-<gateway>`）；当 `podDisruptionBudget` 整体省略且 `replicas > 1` 时，控制器也会自动创建默认 `minAvailable: 1` 的 PDB（`replicas <= 1` 时不自动创建，避免阻塞 `kubectl drain`）。 |
 | `spec.podDisruptionBudget.minAvailable` | 启用且两者未设时为 `1` | 整数或百分比；与 `maxUnavailable` 互斥（CEL 校验）。 |
@@ -120,22 +120,23 @@ spec:
 | `spec.logLevel` | `info` | `sshgw-proxy` 日志级别：`debug` / `info` / `warn` / `error`。 |
 | `spec.loginGraceTime` | 默认 `30s` | SSH 登录握手宽限时长（`1s`–`10m`）。 |
 | `spec.idleTimeout` | 空（不超时） | 认证后连接空闲超时时长（`10s`–`24h`）。基于会话开启、通道请求及实际载荷 I/O（`stdin`/`stdout`/`stderr`）刷新活跃时间，忽略被动 `keepalive@openssh.com` 心跳；超时自动断连并递增 `sshgw_proxy_idle_timeouts_total`。 |
+| `spec.upstreamDialTimeout` | `10s` | 拨号并与上游后端 `sshd` 完成 SSH 握手的超时上限（`1s`–`60s`，CEL 校验），渲染为数据面 `--upstream-dial-timeout`。 |
 | `spec.bannerText` | 空 | 连接认证前展示的 SSH Banner 文本（≤4096 字节，禁止 NUL 字节；`$` 自动转义为 `$$` 防止 kubelet 环境变量展开）。**安全建议**：保持中性提示（如 `"Authorized access only.\n"`），避免泄露集群名、网关名或环境信息。 |
 | `spec.metrics.enabled` | `false` | 是否启用 `sshgw-proxy` 低基数 Prometheus 指标端点并创建内部 `ClusterIP` Service `sshgw-<gateway>-metrics`。 |
 | `spec.metrics.port` | `9000` | 指标监听端口（1–65535）；**CEL 校验**：启用时不得与 `listeners[0].port`（默认 `2222`）相同。 |
-| `spec.failToBan.enabled` | `false` | 是否启用内置 64 分片有界内存防爆破（按 IPv4 `/32`、IPv6 `/64` 聚合计数，自动忽略 `127.0.0.1/32` 与 `::1/128`；认证成功自动重置失败计数，且不将网关侧 `config_not_ready`/优雅退出计入失败；健康检查走独立 HTTP 探针端口）。 |
+| `spec.failToBan.enabled` | `false` | 是否启用内置 64 分片有界内存防爆破（按 IPv4 `/32`、IPv6 `/64` 聚合计数；**不会自动豁免 `127.0.0.1/32` 或 `::1/128`**，如需豁免回环流量请显式加入 `ignoreIPs`；内置 `/healthz` 与 `/readyz` 使用独立管理端口，不受影响；认证成功自动重置失败计数，且不将网关侧 `config_not_ready`/优雅退出计入失败）。 |
 | `spec.failToBan.maxFailures` | `5` | 触发封禁的连续失败阈值（1–1000）。 |
 | `spec.failToBan.banDuration` | `60m` | 封禁时长（CRD 默认 `60m`，需 `> 0`）。 |
 | `spec.failToBan.logOnly` | `false` | 仅记录告警日志不实际阻断（建议上线前先观察）。 |
-| `spec.failToBan.ignoreIPs` | 空 | 额外白名单 IP/CIDR（≤64，单项 ≤64 字符）。 |
+| `spec.failToBan.ignoreIPs` | 空 | 豁免封禁的 IP/CIDR 列表（≤64，单项 ≤64 字符；不会自动豁免回环地址 `127.0.0.1/32`、`::1/128`，如需豁免请显式添加）。 |
 | `spec.allowedCIDRs` | 空 | 网关级允许的客户端源 IPv4/IPv6 CIDR（≤64，单项 ≤64 字符），由 `sshgw-proxy` 在认证前 fail-closed 强制执行（适用于 `LoadBalancer`、`NodePort` 及 `ClusterIP + proxyProtocol`）；为空表示不限制（受 `deniedCIDRs` 约束）。 |
 | `spec.deniedCIDRs` | 空 | 网关级拒绝的客户端源 IPv4/IPv6 CIDR（≤64，单项 ≤64 字符），**优先于** `allowedCIDRs`，在连接极早期直接阻断恶意网段。 |
-| `spec.rateLimit.enabled` | `false` | 是否启用 `sshgw-proxy` 内置 64 分片有界内存单 IP 建连频率限制（按 IPv4 `/32`、IPv6 `/64` 聚合，自动忽略 `127.0.0.1/32` 与 `::1/128`）。 |
+| `spec.rateLimit.enabled` | `false` | 是否启用 `sshgw-proxy` 内置 64 分片有界内存单 IP 建连频率限制（按 IPv4 `/32`、IPv6 `/64` 聚合；**不会自动豁免 `127.0.0.1/32` 或 `::1/128`**，如需豁免请显式加入 `ignoreIPs`；内置 `/healthz` 与 `/readyz` 使用独立管理端口，不受影响）。 |
 | `spec.rateLimit.maxConnections` | `20` | 单 IP（IPv6 为 `/64`）在单个时间窗口内允许的最大新建连接数（1–10000）。 |
 | `spec.rateLimit.window` | `1m` | 限流统计窗口时长（整秒，`1s`–`1h`）。 |
 | `spec.rateLimit.maxTrackedIPs` | `8192` | 内存限流表最大追踪桶数上限（64–65536），超限时 O(K) 优先保留已限流桶并清理过期/低频项，防止随机 IP 洪水引发 OOM。 |
-| `spec.rateLimit.ignoreIPs` | 空 | 额外豁免限流的 IP/CIDR（≤64，单项 ≤64 字符）。 |
-| `spec.extraHostKeySecretName` | 空 | 网关命名空间内附加主机密钥 `type: Opaque` Secret 名（DNS 子域名，≤253，不得为 `sshgw-identity`、主主机密钥 Secret 或其他 `SSHGateway` 持有的 `sshgw-*-hostkey` Secret，且**必须带有标签 `sshgw.scclabs.dev/host-key: "true"`**；缺失、无标签、跨网关归属或类型错误均返回统一错误以消除存在性/类型探测 Oracle）。支持标准非 Ed25519 键名 `ssh_host_ecdsa_key` 或 `ssh_host_rsa_key`（同时兼容旧键名 `ssh_host_ed25519_key`）。因 OpenSSH/Go `AddHostKey` 每种算法仅保留一把主机密钥，**必须使用与主 ed25519 密钥不同的算法（ECDSA 或 RSA）**；传入 ed25519 会被拒绝。密钥变化时数据面自动热重载并同步更新 `sshgw.scclabs.dev/hostkey-hash`。 |
+| `spec.rateLimit.ignoreIPs` | 空 | 豁免限流的 IP/CIDR 列表（≤64，单项 ≤64 字符；不会自动豁免回环地址 `127.0.0.1/32`、`::1/128`，如需豁免请显式添加）。 |
+| `spec.extraHostKeySecretName` | 空 | 网关命名空间内附加主机密钥 `type: Opaque` Secret 名（DNS 子域名，≤253，不得为 `sshgw-identity`、主主机密钥 Secret 或其他 `SSHGateway` 持有的 `sshgw-*-hostkey` Secret，且**必须带有标签 `sshgw.scclabs.dev/host-key: "true"`**；缺失、无标签、跨网关归属或类型错误均返回统一错误以消除存在性/类型探测 Oracle）。支持标准非 Ed25519 键名 `ssh_host_ecdsa_key`、`ssh_host_rsa_key` 或 `ssh_host_key`。因 OpenSSH/Go `AddHostKey` 每种算法仅保留一把主机密钥，**必须使用与主 ed25519 密钥不同的算法（ECDSA 或 RSA）**；传入 ed25519 会被拒绝。密钥变化时数据面自动热重载并同步更新 `sshgw.scclabs.dev/hostkey-hash`。 |
 | `spec.audit.enabled` | `false` | 是否启用会话录屏审计（按网关子目录隔离写入容器 `/var/log/sshgw/recordings/<gateway>`，通过 `--audit-gateway-subdir` 与 `os.Root` 沙箱隔离，同时采集 `stdout` 与 `stderr`，打开/写入失败或单会话录屏超过 `spec.audit.maxSessionSize`（默认 `64Mi`）时 fail-closed 拒绝/中止会话）。生产环境建议使用 PVC + `maxSessionSize`。 |
 | `spec.audit.format` | `asciicast` | 录屏格式：`asciicast`（v2 `.cast`，带时间戳与窗口缩放，可用 `asciinema play` 回放）或 `typescript`（纯终端输出文本记录，不含 timing 文件）。 |
 | `spec.audit.usernameAsSubdir` | `true` | 是否按客户端登录用户名创建子目录。 |
@@ -156,6 +157,9 @@ spec:
 | `spec.upstreamMultiplexing.enabled` | `false` | 开启后，解析到相同后端地址、后端用户、固定主机公钥与网关身份密钥的会话共享已认证的上游 SSH 连接（只开 `session` 通道，上游主动通道一律拒绝，`hostkeys-00@openssh.com` 照常丢弃），适合 Git over SSH / Ansible 等高频短连接场景，可省去每次的上游 TCP + SSH 握手并避开后端 `sshd` 的 `MaxStartups` 限制。默认关闭以保持“每个客户端独占一条后端连接”的隔离语义（开启后后端日志中多个客户端会话共享同一条连接，`no-more-sessions@openssh.com` 仅在网关本地生效）。 |
 | `spec.upstreamMultiplexing.maxSessionsPerConnection` | `8` | 单条共享上游连接承载的并发会话上限（1–64），需小于后端 `sshd` 的 `MaxSessions`（OpenSSH 默认 `10`）。 |
 | `spec.upstreamMultiplexing.idleTimeout` | `60s` | 共享上游连接无会话持续该时长后关闭（`1s`–`1h`）。 |
+| `spec.scaleProfile` | `Standard` | 路由分发模式：`Standard`（通过 ConfigMap 承载 `SSHGWBIN v1` / 紧凑分片）或 `Hyperscale`（通过控制器 Ed25519 签名二进制增量快照流分发，突破 24 MiB etcd 限制）。 |
+| `spec.partition.index` | — | `Hyperscale` 分区裁剪模式下当前网关负责的从 0 开始的分区索引（`0 <= index < count`）。 |
+| `spec.partition.count` | — | `Hyperscale` 分区裁剪模式下的总分区数（`>= 1`）。 |
 
 ## SSHRoute
 
@@ -170,7 +174,7 @@ spec:
 | `spec.rules[].matches` | 是（1–16） | `username` 为客户端登录名，匹配 `^[a-z_][a-z0-9_-]{0,31}$`，在同一网关内全局唯一（同一路由跨规则重复亦报 `UsernameConflict`）。 |
 | `spec.rules[].disabled` | 否（默认 `false`） | 停用单条规则；若所有规则均停用则整条路由报 `Disabled`。 |
 | `spec.rules[].authorizedKeys` | 条件必填（≤64） | 内联 OpenSSH 公钥行（OpenAPI 模式校验每条不含 `\n`/`\r`；CEL 校验与 `authorizedKeysFrom` 至少设置一项）。禁止 options、证书、DSA 与不在 **2048–8192 位**范围内的 RSA。 |
-| `spec.rules[].authorizedKeysFrom` | 条件必填（≤16） | 从**同命名空间** `ConfigMap` 或 `type: Opaque` `Secret` 加载公钥（每项通过 `configMapRef` 或 `secretRef` **二选一**指定 `name`（DNS 子域名 ≤253）与可选 `key`，默认 `key: authorized_keys`；单键大小上限 `256 KiB`）。支持多行、`#` 注释与空行，同样严格校验公钥；单规则内联与外部去重后上限 `256` 把。**`secretRef` 禁止引用 `sshgw-identity` 或 `sshgw-*-hostkey`，且 Secret 必须带有标签 `sshgw.scclabs.dev/authorized-keys: "true"`**（未标注、缺失或无键均返回统一的 `AuthorizedKeysSourceNotFound` 错误以防 Secret Oracle）；`configMapRef` 未标注该标签时，缺失 ConfigMap、缺键及解析错误亦统一报 `AuthorizedKeysSourceNotFound`，**标注 `sshgw.scclabs.dev/authorized-keys: "true"` 的 `ConfigMap` 才在格式错误时报告详细 `InvalidAuthorizedKeys`**。 |
+| `spec.rules[].authorizedKeysFrom` | 条件必填（≤16） | 从**同命名空间** `ConfigMap`（推荐，配合默认零集群级 `Secret` RBAC 模式）或启用 `rbac.legacyClusterSecretRead=true`（`--legacy-cluster-secret-read`）时的 `type: Opaque` `Secret` 加载公钥（每项通过 `configMapRef` 或 `secretRef` **二选一**指定 `name`（DNS 子域名 ≤253）与可选 `key`，默认 `key: authorized_keys`；单键大小上限 `256 KiB`）。支持多行、`#` 注释与空行，同样严格校验公钥；单规则内联与外部去重后上限 `256` 把。**`secretRef` 禁止引用 `sshgw-identity` 或 `sshgw-*-hostkey`，且需要启用 `--legacy-cluster-secret-read` 并为 Secret 打上标签 `sshgw.scclabs.dev/authorized-keys: "true"`**（未启用该标志、未标注、缺失或无键均返回统一的 `AuthorizedKeysSourceNotFound` 错误以防 Secret Oracle）；`configMapRef` 未标注 `sshgw.scclabs.dev/authorized-keys: "true"` 时，缺失 ConfigMap、缺键及解析错误亦统一报 `AuthorizedKeysSourceNotFound`，**标注 `sshgw.scclabs.dev/authorized-keys: "true"` 的 `ConfigMap` 才在格式错误时报告详细 `InvalidAuthorizedKeys`**。 |
 | `spec.rules[].allowedCIDRs` | 否（≤64，单项 ≤64 字符） | 允许的客户端源 IPv4/IPv6 CIDR，由原生 `sshgw-proxy`（`routes-00..31.dat`）在认证阶段实时 fail-closed 强制执行；为空表示不限制（受 `deniedCIDRs` 约束）。 |
 | `spec.rules[].deniedCIDRs` | 否（≤64，单项 ≤64 字符） | 拒绝的客户端源 IPv4/IPv6 CIDR，**优先于** `allowedCIDRs`；与 `allowedCIDRs` 均要求网关保留真实客户端 IP（`externalTrafficPolicy: Local` 或 `proxyProtocol`）。 |
 | `spec.rules[].backendRefs` | 是（恰好 1 个） | `name`（DNS 标签 ≤63）为后端 `Service` 名（**必须定义非空 `spec.selector`**，禁止无 selector 的 Service 与 `ExternalName` 以防跨命名空间 `Endpoints` SSRF；违反时报 `BackendNotFound` 且不保留用户名）；`namespace`（可选，DNS 标签 ≤63，默认同命名空间；**跨命名空间时需目标命名空间存在匹配的 `SSHReferenceGrant`**）；`port`（1–65535，CRD 默认 `22`）；`username` 为网关登录后端的账号（≤32，`^[a-z_][a-z0-9_-]{0,31}$`）；`hostKey` 为可选内联 OpenSSH 主机公钥行（≤16384）。 |
@@ -254,25 +258,26 @@ spec:
 | `activeDeniedCIDRs` | 当前未过期且生效的去重 `deniedCIDRs` 数量。 |
 | `conditions` | `Accepted`（Reason：`Accepted`、`Disabled`、`InvalidCIDR`、`Invalid`）。 |
 
-## 后端主机公钥（`hostKey` 与 `<service>-hostkey` Secret）
+## 后端主机公钥（`hostKey` 与带标签 `ConfigMap` / `<service>-hostkey`）
 
-网关对后端执行严格主机密钥校验，支持两种方式：
+网关对后端执行**纯公钥**主机密钥校验（**严禁使用私钥 PEM**，`ParseHostKey` 检测并拒绝 `-----BEGIN ... PRIVATE KEY-----`），支持两种方式：
 
-1. **内联公钥（推荐，无需暴露后端私钥）**：直接在 `SSHRoute.spec.rules[].backendRefs[].hostKey` 填写单行 OpenSSH 主机公钥（如 `ssh-ed25519 AAAAC3...`）。
-2. **`<service>-hostkey` Secret（默认回落）**：未填写 `hostKey` 时，控制器读取**后端 Service 所在命名空间**的 Secret `<name>-hostkey`（跨命名空间时仅在 `SSHReferenceGrant` 放行后读取）：
+1. **内联公钥（推荐，无需额外外部对象）**：直接在 `SSHRoute.spec.rules[].backendRefs[].hostKey` 填写 OpenSSH 主机公钥行（如 `ssh-ed25519 AAAAC3...`，支持多行多算法公钥）。
+2. **目标命名空间带标签 `ConfigMap` / `<service>-hostkey`（回落）**：未填写 `hostKey` 时，控制器从**后端 Service 所在命名空间**读取主机公钥（跨命名空间时仅在 `SSHReferenceGrant` 放行后读取；默认零集群级 `Secret` RBAC 下推荐使用带标签 `sshgw.scclabs.dev/host-keys: "true"` 的 `ConfigMap`，兼容 `<name>-hostkey` Secret 需开启 `rbac.legacyClusterSecretRead=true`）：
 
 ```yaml
 apiVersion: v1
-kind: Secret
+kind: ConfigMap
 metadata:
   name: app-hostkey
-type: Opaque
-stringData:
-  ssh_host_ed25519_key: |
-    <OpenSSH 主机公钥行，或兼容旧格式的任意允许算法 OpenSSH 私钥 PEM（Ed25519/ECDSA/RSA 2048–8192/SK-*）>
+  labels:
+    sshgw.scclabs.dev/host-keys: "true"
+data:
+  host_public_keys: |
+    <OpenSSH 主机公钥行，仅接受公钥（Ed25519/ECDSA/RSA 2048–8192/SK-*）；严禁私钥 PEM>
 ```
 
-Secret 缺失、键名不是 `ssh_host_ed25519_key` 或密钥格式非法时，路由报 `HostKeyNotFound`（`ResolvedRefs=False`）。
+缺失、缺少对应公钥键名（`host_public_keys` / `ssh_host_ed25519_key`）、传入私钥 PEM 或格式非法时，路由报 `HostKeyNotFound`（`ResolvedRefs=False`）。
 
 > **多主机密钥算法后端支持与密码学基线**：原生 `sshgw-proxy` 在与后端 `sshd` 握手时，会根据该路由固定的 `hostKey` 公钥类型自动锁定 `HostKeyAlgorithms`（如 `ssh-ed25519` 或 `rsa-sha2-512,rsa-sha2-256`，已移除 SHA-1 `ssh-rsa`）。即使后端 `sshd` 同时配置了 ECDSA、RSA 与 Ed25519 多把主机密钥，网关也能精准协商匹配，不再发生算法错配。上下游连接均仅允许 `mlkem768x25519-sha256`/`curve25519-sha256`/`curve25519-sha256@libssh.org` KEX、AEAD 加密（`chacha20-poly1305`/`aes256-gcm`/`aes128-gcm`）与 EtM SHA-2 MAC（`hmac-sha2-256-etm`/`hmac-sha2-512-etm`），入站公钥认证仅接受 Ed25519、SHA-2 RSA（`rsa-sha2-512`/`rsa-sha2-256`）、ECDSA 与 SK 算法（禁用 `diffie-hellman-group14-sha1`、`ecdh-sha2-nistp*`、`hmac-sha1*`、非 EtM MAC、`ssh-rsa` SHA-1 与 `ssh-dss`）。
 
@@ -292,7 +297,7 @@ Secret 缺失、键名不是 `ssh_host_ed25519_key` 或密钥格式非法时，�
 | `configSizeBytes` | 路由表配置总字节数。 |
 | `conditions` | `Accepted`、`Programmed`、`Ready`（`Ready=True` 表示至少 1 个可用副本）。 |
 
-`SSHGateway` 常见异常 reason：`NotGatewayNamespace`（不在网关命名空间；若旧命名空间中遗留了曾创建的数据面 `Deployment`，也会被自动缩容到 0 以 fail-closed 停止服务）、`Invalid`（名称超长或配置项非法，如 `selector`、`externalHost`、`loadBalancerIP`、`loginGraceTime`、`idleTimeout`、`bannerText`、`proxyProtocol`、`failToBan`、`audit.maxSessionSize`、`extraHostKeySecretName` 等）、`InvalidCIDR`、`ConfigTooLarge`（分片编码意外超出 32 × 768 KiB 上限；此时网关保持 `Accepted=True` 以及当前在服的 `Ready`/`Addresses`/指纹，仅将 `Programmed` 置为 `False`。常规的分片桶溢出只会以 `ConfigTooLarge` 拒绝最新创建的路由）。已在服网关被拒（`Accepted=False`）时控制器会将其数据面 `Deployment` 缩容到 0（fail-closed），修复或回滚 `--gateway-namespace` 后自动恢复。若已有主主机密钥或 `sshgw-identity` 私钥损坏，控制器绝不自动重建，而是置 `Programmed=False` 并发出 Warning 事件。
+`SSHGateway` 常见异常 reason：`NotGatewayNamespace`（不在网关命名空间；若旧命名空间中遗留了曾创建的数据面 `Deployment`，也会被自动缩容到 0 以 fail-closed 停止服务）、`Invalid`（名称超长或配置项非法，如 `selector`、`externalHost`、`loadBalancerIP`、`loginGraceTime`、`idleTimeout`、`upstreamDialTimeout`、`scaleProfile`、`partition`、`bannerText`、`proxyProtocol`、`failToBan`、`audit.maxSessionSize`、`extraHostKeySecretName` 等）、`InvalidCIDR`、`ConfigTooLarge`（分片编码意外超出 32 × 768 KiB 上限；此时网关保持 `Accepted=True` 以及当前在服的 `Ready`/`Addresses`/指纹，仅将 `Programmed` 置为 `False`。常规的分片桶溢出只会以 `ConfigTooLarge` 拒绝最新创建的路由）。已在服网关被拒（`Accepted=False`）时控制器会将其数据面 `Deployment` 缩容到 0（fail-closed），修复或回滚 `--gateway-namespace` 后自动恢复。若已有主主机密钥或 `sshgw-identity` 私钥损坏，控制器绝不自动重建，而是置 `Programmed=False` 并发出 Warning 事件。
 
 ### `SSHRoute.status`
 

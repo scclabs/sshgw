@@ -36,7 +36,7 @@ func TestRouteShardFileNameAndShardKey(t *testing.T) {
 	}
 }
 
-func TestMarshalAndParseShardRoundTrip(t *testing.T) {
+func TestMarshalAndCompileShardRoundTrip(t *testing.T) {
 	_, keyLine1, err := GenerateEd25519()
 	if err != nil {
 		t.Fatal(err)
@@ -60,13 +60,13 @@ func TestMarshalAndParseShardRoundTrip(t *testing.T) {
 	b64k2 := base64.StdEncoding.EncodeToString(pub2.Marshal())
 
 	opts := ShardOptions{
-		GatewayAllowedCIDRs: []string{testOfficeCIDR, "2001:db8::/32"},
+		GatewayAllowedCIDRs: []string{testOfficeCIDR, testIPv6CIDR},
 		GatewayDeniedCIDRs:  []string{"203.0.113.250/32"},
 		GatewayRateLimit: &RateLimit{
 			MaxConnections: 20,
 			WindowSeconds:  60,
 			MaxTrackedIPs:  8192,
-			IgnoreCIDRs:    []string{"10.0.0.1", "10.1.0.0/16"},
+			IgnoreCIDRs:    []string{testIPv4, testDenyCIDR16},
 		},
 	}
 	sharedPol := AccessPolicy{
@@ -128,12 +128,6 @@ func TestMarshalAndParseShardRoundTrip(t *testing.T) {
 		t.Fatalf("body =\n%s\nwant:\n%s", body, wantBody)
 	}
 
-	parsed, err := ParseShard(raw, 0)
-	if err != nil {
-		t.Fatalf("ParseShard(0) error = %v", err)
-	}
-	assertParsedShardRoundTrip(t, parsed, rev, pub1, pub2, hk)
-
 	compiled, err := CompileShard(raw, 0)
 	if err != nil {
 		t.Fatalf("CompileShard(0) error = %v", err)
@@ -145,48 +139,16 @@ func TestMarshalAndParseShardRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MarshalShard(1, 2) error = %v", err)
 	}
-	parsedS1, err := ParseShard(rawS1, 1)
+	compiledS1, err := CompileShard(rawS1, 1)
 	if err != nil {
-		t.Fatalf("ParseShard(1) error = %v", err)
+		t.Fatalf("CompileShard(1) error = %v", err)
 	}
-	if parsedS1.ShardCount != 2 || parsedS1.ShardIndex != 1 {
-		t.Fatalf("parsedS1 = %+v, want count=2 idx=1", parsedS1)
+	if compiledS1.ShardCount != 2 || compiledS1.ShardIndex != 1 {
+		t.Fatalf("compiledS1 = %+v, want count=2 idx=1", compiledS1)
 	}
 	// Wrong expectedIndex must fail closed.
-	if _, err := ParseShard(rawS1, 2); err == nil {
-		t.Fatal("ParseShard with wrong expectedIndex succeeded, want error")
-	}
-}
-
-func assertParsedShardRoundTrip(t *testing.T, parsed *ParsedShard, rev string, pub1, pub2, hk ssh.PublicKey) {
-	t.Helper()
-	if parsed.Revision != rev || parsed.ShardCount != 1 || parsed.ShardIndex != 0 {
-		t.Fatalf("parsed header = %+v", parsed)
-	}
-	if len(parsed.GatewayAllowed) != 2 || parsed.GatewayAllowed[0] != netip.MustParsePrefix(testOfficeCIDR) {
-		t.Fatalf("GatewayAllowed = %v", parsed.GatewayAllowed)
-	}
-	if parsed.RateLimit == nil || parsed.RateLimit.MaxConnections != 20 || len(parsed.RateLimit.IgnoreCIDRs) != 2 {
-		t.Fatalf("RateLimit = %+v", parsed.RateLimit)
-	}
-	if len(parsed.Routes) != 2 {
-		t.Fatalf("Routes = %d, want 2", len(parsed.Routes))
-	}
-	r0 := parsed.Routes[0]
-	if r0.Backend != testBackend {
-		t.Fatalf("r0.Backend = %q, want %q", r0.Backend, testBackend)
-	}
-	if _, hasK1 := r0.WireKeys[string(pub1.Marshal())]; !hasK1 {
-		t.Fatal("parsed route missing pub1 raw wire key")
-	}
-	if _, hasK2 := r0.WireKeys[string(pub2.Marshal())]; !hasK2 {
-		t.Fatal("parsed route missing pub2 raw wire key")
-	}
-	if !bytes.Equal(r0.HostKey.Marshal(), hk.Marshal()) {
-		t.Fatal("parsed route hostKey mismatch")
-	}
-	if len(parsed.Routes[1].AccessPolicies) != 2 || !parsed.Routes[1].AccessPolicies[1].DenyAll {
-		t.Fatalf("bob policies = %+v, want second policy DenyAll=true", parsed.Routes[1].AccessPolicies)
+	if _, err := CompileShard(rawS1, 2); err == nil {
+		t.Fatal("CompileShard with wrong expectedIndex succeeded, want error")
 	}
 }
 
@@ -208,7 +170,7 @@ func assertCompiledShardRoundTrip(t *testing.T, compiled *CompiledShard, rev str
 		!bytes.Equal(crAlice.HostKeyWire, hk.Marshal()) ||
 		!slices.Equal(crAlice.HostKeyAlgos, HostKeyAlgorithmsFor(hk.Type())) ||
 		!crAlice.AllowCIDRs.Contains(netip.MustParseAddr("10.2.3.4")) ||
-		!crAlice.DenyCIDRs.Contains(netip.MustParseAddr("10.1.2.3")) ||
+		!crAlice.DenyCIDRs.Contains(netip.MustParseAddr(testProbeIPv4)) ||
 		crAlice.DenyAll {
 		t.Fatalf("compiled alice route mismatch: %+v", crAlice)
 	}
@@ -218,7 +180,7 @@ func assertCompiledShardRoundTrip(t *testing.T, compiled *CompiledShard, rev str
 	}
 }
 
-func TestParseShardRejectsCorruptionAndTampering(t *testing.T) {
+func TestCompileShardRejectsCorruptionAndTampering(t *testing.T) {
 	hkLine := AuthorizedKeyLine(hostKey(t))
 	_, kLine, err := GenerateEd25519()
 	if err != nil {
@@ -239,17 +201,17 @@ func TestParseShardRejectsCorruptionAndTampering(t *testing.T) {
 	}
 
 	// Corrupt body without updating SHA-256 revision -> must fail.
-	tampered := bytes.Replace(valid, []byte("alice"), []byte("mallory"), 1)
-	if _, err := ParseShard(tampered, 0); err == nil {
-		t.Fatal("ParseShard accepted tampered body, want digest error")
+	tampered := bytes.Replace(valid, []byte(testUserAlice), []byte("mallory"), 1)
+	if _, err := CompileShard(tampered, 0); err == nil {
+		t.Fatal("CompileShard accepted tampered body, want digest error")
 	}
 
 	// Corrupt revision header.
-	if _, err := ParseShard([]byte("short\nG\t1\t\t\n"), 0); err == nil {
-		t.Fatal("ParseShard accepted short revision, want error")
+	if _, err := CompileShard([]byte("short\nG\t1\t\t\n"), 0); err == nil {
+		t.Fatal("CompileShard accepted short revision, want error")
 	}
 
-	// Crafted valid-digest bodies with malformed records must fail closed on both ParseShard and CompileShard.
+	// Crafted valid-digest bodies with malformed records must fail closed on CompileShard.
 	makeShard := func(body string) []byte {
 		sum := sha256.Sum256([]byte(body))
 		return append([]byte(hex.EncodeToString(sum[:])+"\n"), body...)
@@ -304,9 +266,6 @@ func TestParseShardRejectsCorruptionAndTampering(t *testing.T) {
 	for _, tt := range badBodies {
 		t.Run(tt.name, func(t *testing.T) {
 			raw := makeShard(tt.body)
-			if _, err := ParseShard(raw, tt.index); err == nil {
-				t.Fatalf("ParseShard(%s) succeeded, want error", tt.name)
-			}
 			if _, err := CompileShard(raw, tt.index); err == nil {
 				t.Fatalf("CompileShard(%s) succeeded, want error", tt.name)
 			}
@@ -400,12 +359,12 @@ func TestMarshalShardedStabilityAndLimits(t *testing.T) {
 		t.Fatalf("got %d shards, want 4", len(shardsA))
 	}
 	for i, s := range shardsA {
-		parsed, parseErr := ParseShard(s.Data, i)
-		if parseErr != nil {
-			t.Fatalf("ParseShard(%d) error = %v", i, parseErr)
+		compiled, compErr := CompileShard(s.Data, i)
+		if compErr != nil {
+			t.Fatalf("CompileShard(%d) error = %v", i, compErr)
 		}
-		if parsed.ShardCount != 4 || s.FileName != RouteShardFileName(i) || len(s.Data) > limit {
-			t.Fatalf("shard %d invalid: count=%d len=%d limit=%d", i, parsed.ShardCount, len(s.Data), limit)
+		if compiled.ShardCount != 4 || s.FileName != RouteShardFileName(i) || len(s.Data) > limit {
+			t.Fatalf("shard %d invalid: count=%d len=%d limit=%d", i, compiled.ShardCount, len(s.Data), limit)
 		}
 	}
 
@@ -438,7 +397,7 @@ func TestParseIPOrCIDRToCIDRList(t *testing.T) {
 		"203.0.113.10/32",
 		"::ffff:203.0.113.10",
 		"10.0.1.5/16",
-		"2001:db8::1",
+		testIPv6,
 		"2001:db8:0:0::1/128",
 	})
 	if err != nil {
@@ -494,16 +453,12 @@ func TestShardDeduplicationLegacyCompatAndCrossShardUsers(t *testing.T) {
 	if !bytes.Contains(raw, []byte("\nB\t0\t")) || !bytes.Contains(raw, []byte("\nC\t0\t")) {
 		t.Fatalf("expected B and C dedup tables in shard:\n%s", string(raw))
 	}
-	parsed, err := ParseShard(raw, 0)
-	if err != nil || len(parsed.Routes) != 2 || len(parsed.Routes[1].AllowedCIDRs) != 2 {
-		t.Fatalf("ParseShard(dedup) = (%+v, %v)", parsed, err)
-	}
 	compiled, err := CompileShard(raw, 0)
 	if err != nil || !compiled.PrimaryUsers[testUserBob].AllowCIDRs.Contains(netip.MustParseAddr("172.16.1.1")) {
 		t.Fatalf("CompileShard(dedup) = (%+v, %v)", compiled, err)
 	}
 
-	// 2. Legacy shard without B or C tables still parses and compiles identically.
+	// 2. Legacy shard without B or C tables still compiles identically.
 	legacyBody := strings.Join([]string{
 		"G\t1\t\t",
 		"K\t0\t" + b64k,
@@ -513,10 +468,8 @@ func TestShardDeduplicationLegacyCompatAndCrossShardUsers(t *testing.T) {
 	}, "\n")
 	sum := sha256.Sum256([]byte(legacyBody))
 	legacyRaw := append([]byte(hex.EncodeToString(sum[:])+"\n"), legacyBody...)
-	if p, err := ParseShard(legacyRaw, 0); err != nil || len(p.Routes) != 1 || p.Routes[0].Backend != testBackend {
-		t.Fatalf("ParseShard(legacy) = (%+v, %v)", p, err)
-	}
-	if c, err := CompileShard(legacyRaw, 0); err != nil || c.PrimaryUsers[testUserAlice] == nil {
+	if c, err := CompileShard(legacyRaw, 0); err != nil || c.PrimaryUsers[testUserAlice] == nil ||
+		c.PrimaryUsers[testUserAlice].Backend != testBackend {
 		t.Fatalf("CompileShard(legacy) = (%+v, %v)", c, err)
 	}
 

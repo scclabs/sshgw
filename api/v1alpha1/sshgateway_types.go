@@ -210,7 +210,9 @@ type SSHGatewayFailToBanSpec struct {
 	// +optional
 	LogOnly bool `json:"logOnly,omitempty"`
 	// ignoreIPs lists client IPs or CIDRs exempt from banning. Loopback
-	// addresses are always ignored automatically.
+	// addresses (127.0.0.1/32, ::1/128) are NOT automatically exempted; add
+	// them to ignoreIPs explicitly if desired. Built-in /healthz and /readyz
+	// probes use the dedicated management port and are unaffected.
 	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:items:MaxLength=64
 	// +optional
@@ -243,7 +245,9 @@ type SSHGatewayRateLimitSpec struct {
 	// +optional
 	MaxTrackedIPs int32 `json:"maxTrackedIPs,omitempty"`
 	// ignoreIPs lists client IPs or CIDRs exempt from rate limiting. Loopback
-	// addresses (127.0.0.1/32, ::1/128) are always ignored automatically.
+	// addresses (127.0.0.1/32, ::1/128) are NOT automatically exempted; add
+	// them to ignoreIPs explicitly if desired. Built-in /healthz and /readyz
+	// probes use the dedicated management port and are unaffected.
 	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:items:MaxLength=64
 	// +optional
@@ -355,7 +359,7 @@ type SSHGatewaySpec struct {
 	Listeners []SSHListener `json:"listeners"`
 	// replicas is the number of sshgw proxy gateway pods to run. Defaults to 1.
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:validation:Maximum=128
+	// +kubebuilder:validation:Maximum=4096
 	// +kubebuilder:default=1
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`
@@ -501,6 +505,12 @@ type SSHGatewaySpec struct {
 	// connections are not timed out.
 	// +optional
 	IdleTimeout *metav1.Duration `json:"idleTimeout,omitempty"`
+	// upstreamDialTimeout bounds how long the sshgw proxy waits when dialing
+	// and handshaking with an upstream SSH backend (1s..60s). Defaults to 10s.
+	// +kubebuilder:default="10s"
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1s') && duration(self) <= duration('60s')",message="upstreamDialTimeout must be between 1s and 60s"
+	// +optional
+	UpstreamDialTimeout *metav1.Duration `json:"upstreamDialTimeout,omitempty"`
 	// logLevel sets the sshgw proxy log verbosity. Defaults to info.
 	// +kubebuilder:default=info
 	// +optional
@@ -544,6 +554,36 @@ type SSHGatewaySpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +optional
 	MaxUsernamesPerNamespace *int32 `json:"maxUsernamesPerNamespace,omitempty"`
+	// scaleProfile selects the route distribution mode: Standard (ConfigMap
+	// shards) or Hyperscale (Ed25519-signed streaming binary snapshots with
+	// optional partitioned sharding). Defaults to Standard.
+	// +kubebuilder:validation:Enum=Standard;Hyperscale
+	// +kubebuilder:default=Standard
+	// +optional
+	ScaleProfile string `json:"scaleProfile,omitempty"`
+	// partition optionally assigns this gateway to one hash partition in
+	// Hyperscale partitioned sharding mode.
+	// +optional
+	Partition *SSHGatewayPartitionSpec `json:"partition,omitempty"`
+}
+
+const (
+	// SSHScaleProfileStandard distributes routes via ConfigMap shards.
+	SSHScaleProfileStandard = "Standard"
+	// SSHScaleProfileHyperscale distributes routes via signed streaming binary snapshots.
+	SSHScaleProfileHyperscale = "Hyperscale"
+)
+
+// SSHGatewayPartitionSpec configures Hyperscale partitioned sharding so an
+// SSHGateway instance serves a deterministic hash slice of the route table.
+// +kubebuilder:validation:XValidation:rule="self.index < self.count",message="partition.index must be less than partition.count"
+type SSHGatewayPartitionSpec struct {
+	// index is the zero-based partition index served by this gateway (0 <= index < count).
+	// +kubebuilder:validation:Minimum=0
+	Index int32 `json:"index"`
+	// count is the total number of partitions across the gateway group (>= 1).
+	// +kubebuilder:validation:Minimum=1
+	Count int32 `json:"count"`
 }
 
 // SSHGatewayConnectionLimitsSpec configures per-pod sshgw proxy concurrency caps.

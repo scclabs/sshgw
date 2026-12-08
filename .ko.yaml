@@ -1,0 +1,24 @@
+defaultBaseImage: gcr.io/distroless/static:nonroot
+
+builds:
+  - id: manager
+    dir: .
+    main: ./cmd
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s
+      - -w
+      - -X github.com/scclabs/sshgw/pkg/sshgateway.DefaultGatewayImage={{ or .Env.GATEWAY_IMG "ghcr.io/scclabs/sshgw:0.6.1" }}
+  - id: sshgw-proxy
+    dir: .
+    main: ./cmd/sshgw-proxy
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s
+      - -w

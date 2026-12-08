@@ -24,6 +24,8 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -71,6 +73,7 @@ const (
 	proxyHostKeyDir = "/etc/sshgw/hostkeys"
 	// proxyExtraHostKeyFile is the projected filename of an extra host key.
 	proxyExtraHostKeyFile = "ssh_host_extra_key"
+	sshHostKeyGeneric     = "ssh_host_key"
 	sshHostECDSAKey       = "ssh_host_ecdsa_key"
 	sshHostRSAKey         = "ssh_host_rsa_key"
 	// proxyConfigDir is where sharded route tables ("routes-NN.dat") are mounted.
@@ -82,15 +85,20 @@ const (
 	proxyTmpDir = "/tmp"
 	// proxyRecordingsDir is where optional audit screen recordings are stored.
 	proxyRecordingsDir = "/var/log/sshgw/recordings"
+	// proxySnapshotCacheDir is a writable EmptyDir mount for Hyperscale signed snapshots.
+	proxySnapshotCacheDir = "/var/cache/sshgw/snapshot"
 	// proxyUID runs the sshgw proxy without root. The mounted files are
 	// group-readable through the fsGroup, so this user can read them.
 	proxyUID int64 = 65532
 
-	proxyServerKeyVolume  = "server-key"
-	proxyConfigVolume     = "config"
-	proxyIdentityVolume   = "identity"
-	proxyTmpVolume        = "tmp"
-	proxyRecordingsVolume = "recordings"
+	proxyServerKeyVolume     = "server-key"
+	proxyConfigVolume        = "config"
+	proxyIdentityVolume      = "identity"
+	proxyTmpVolume           = "tmp"
+	proxyRecordingsVolume    = "recordings"
+	proxySnapshotCacheVolume = "snapshot-cache"
+
+	defaultSnapshotCacheEmptyDirSize = "512Mi"
 
 	// proxyIdentityFile is the file of the platform identity key in proxyIdentityDir.
 	proxyIdentityFile = sshgateway.SSHIdentityPrivateKeyKey
@@ -120,6 +128,8 @@ const (
 	maxLoginGraceTime                          = 10 * time.Minute
 	minIdleTimeout                             = 10 * time.Second
 	maxIdleTimeout                             = 24 * time.Hour
+	minUpstreamDialTimeout                     = time.Second
+	maxUpstreamDialTimeout                     = 60 * time.Second
 	maxProxyReadHeaderTimeout                  = 30 * time.Second
 	defaultAuditEmptyDirSize                   = "256Mi"
 	minNodePort                          int32 = 30000
@@ -136,7 +146,7 @@ const (
 )
 
 var (
-	extraHostKeyDataKeys = [...]string{sshHostECDSAKey, sshHostRSAKey, sshgateway.SSHHostKeyKey}
+	extraHostKeyDataKeys = [...]string{sshHostECDSAKey, sshHostRSAKey, sshHostKeyGeneric}
 
 	disallowedPodLabelPrefixes = [...]string{
 		"app.kubernetes.io/",
@@ -151,17 +161,6 @@ var (
 		prefixK8s,
 		"container.apparmor.security.beta.kubernetes.io/",
 		"seccomp.security.alpha.kubernetes.io/",
-		"vault.hashicorp.com/",
-		"sidecar.istio.io/",
-		"proxy.istio.io/",
-		"inject.istio.io/",
-		"traffic.sidecar.istio.io/",
-		"linkerd.io/",
-		"config.linkerd.io/",
-		"k8s.v1.cni.cncf.io/",
-		"cni.projectcalico.org/",
-		"policy.cilium.io/",
-		"io.cilium/",
 	}
 	disallowedServiceAnnotationPrefixes = [...]string{
 		prefixSSHGW,
@@ -209,15 +208,17 @@ func validateDisallowedMetaKeys(field string, m map[string]string, disallow func
 }
 
 type validatedGatewayConfig struct {
-	listener            v1.SSHListener
-	sourceRanges        []string
-	allowedCIDRs        []string
-	deniedCIDRs         []string
-	rateLimit           *sshgateway.RateLimit
-	proxyAllowedAddrs   []string
-	failToBanIgnores    []string
-	extraHostKeyPub     ssh.PublicKey
-	extraHostKeyDataKey string
+	listener             v1.SSHListener
+	sourceRanges         []string
+	allowedCIDRs         []string
+	deniedCIDRs          []string
+	rateLimit            *sshgateway.RateLimit
+	proxyAllowedAddrs    []string
+	failToBanIgnores     []string
+	extraHostKeyPub      ssh.PublicKey
+	extraHostKeyDataKey  string
+	snapshotURL          string
+	snapshotVerifyPubKey string
 }
 
 func (r *SSHGatewayReconciler) validateGatewaySpec(
@@ -374,6 +375,25 @@ func validateGatewayOptions(gw *v1.SSHGateway, listener v1.SSHListener) ([]strin
 		d := gw.Spec.IdleTimeout.Duration
 		if d < minIdleTimeout || d > maxIdleTimeout {
 			return nil, nil, nil, v1.SSHReasonInvalid, "idleTimeout must be between 10s and 24h"
+		}
+	}
+	if gw.Spec.UpstreamDialTimeout != nil {
+		d := gw.Spec.UpstreamDialTimeout.Duration
+		if d < minUpstreamDialTimeout || d > maxUpstreamDialTimeout {
+			return nil, nil, nil, v1.SSHReasonInvalid, "upstreamDialTimeout must be between 1s and 60s"
+		}
+	}
+	if gw.Spec.ScaleProfile != "" &&
+		gw.Spec.ScaleProfile != v1.SSHScaleProfileStandard &&
+		gw.Spec.ScaleProfile != v1.SSHScaleProfileHyperscale {
+		return nil, nil, nil, v1.SSHReasonInvalid, "scaleProfile must be Standard or Hyperscale"
+	}
+	if gw.Spec.Partition != nil {
+		if gw.Spec.Partition.Count < 1 {
+			return nil, nil, nil, v1.SSHReasonInvalid, "partition.count must be at least 1"
+		}
+		if gw.Spec.Partition.Index < 0 || gw.Spec.Partition.Index >= gw.Spec.Partition.Count {
+			return nil, nil, nil, v1.SSHReasonInvalid, "partition.index must be in [0, partition.count)"
 		}
 	}
 	if strings.ContainsRune(gw.Spec.BannerText, '\x00') {
@@ -624,7 +644,7 @@ func (r *SSHGatewayReconciler) validateExtraHostKey(
 	if foundKey == "" {
 		return nil, "", v1.SSHReasonInvalid,
 			fmt.Sprintf("extraHostKeySecretName Secret %q must contain %q, %q, or %q",
-				secretName, sshHostECDSAKey, sshHostRSAKey, sshgateway.SSHHostKeyKey), nil
+				secretName, sshHostECDSAKey, sshHostRSAKey, sshHostKeyGeneric), nil
 	}
 	pub, err := sshgateway.PublicKeyOf(sec.Data[foundKey])
 	if err != nil {
@@ -730,22 +750,6 @@ func stampSpecHash(objMeta *metav1.ObjectMeta, payload any) {
 		objMeta.Annotations = make(map[string]string, 1)
 	}
 	objMeta.Annotations[naming.AnnotationSpecHash] = sha256Hex(data)
-}
-
-func hashConfigMapData(data map[string]string) string {
-	keys := make([]string, 0, len(data))
-	for k := range data {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	h := sha256.New()
-	for _, k := range keys {
-		_, _ = h.Write([]byte(k))
-		_, _ = h.Write([]byte{0})
-		_, _ = h.Write([]byte(data[k]))
-		_, _ = h.Write([]byte{0})
-	}
-	return hex.EncodeToString(h.Sum(nil))
 }
 
 // checkResourceOwnership prevents an SSHGateway from hijacking or overwriting
@@ -879,42 +883,12 @@ func (r *SSHGatewayReconciler) reconcileMetricsService(ctx context.Context, gw *
 	return err
 }
 
-func (r *SSHGatewayReconciler) reconcileConfigShards(
-	ctx context.Context,
-	gw *v1.SSHGateway,
-	shards []sshgateway.ConfigShard,
-) error {
-	planned := make([]plannedShard, len(shards))
-	for i, s := range shards {
-		fileName := s.FileName
-		if fileName == "" {
-			fileName = sshgateway.RouteShardFileName(s.Index)
-		}
-		planned[i] = plannedShard{
-			Index:      s.Index,
-			FileName:   fileName,
-			ConfigHash: hashSingleConfigMapEntry(fileName, s.Data),
-			DataDigest: configMapDataDigestBytes(s.Data),
-			SizeBytes:  len(s.Data),
-			Data:       s.Data,
-			shardCount: len(shards),
-		}
-	}
-	return r.reconcilePlannedConfigShards(ctx, gw, planned)
-}
-
 func (r *SSHGatewayReconciler) reconcilePlannedConfigShards(
 	ctx context.Context,
 	gw *v1.SSHGateway,
 	shards []plannedShard,
 ) error {
 	keep := make(map[string]struct{}, len(shards))
-	changed := false
-	defer func() {
-		if changed {
-			r.nudgeGatewayPods(ctx, gw, shards)
-		}
-	}()
 	// Upsert non-zero shards before shard 0 so scaling up creates new shard
 	// ConfigMaps before shard 0 shrinks, while scaling down updates shard 0
 	// before stale shards are deleted below.
@@ -924,11 +898,9 @@ func (r *SSHGatewayReconciler) reconcilePlannedConfigShards(
 		}
 		cmName := naming.SSHGatewayConfigShardName(gw.Name, shards[i].Index)
 		keep[cmName] = struct{}{}
-		updated, err := r.reconcilePlannedConfigShard(ctx, gw, cmName, &shards[i])
-		if err != nil {
+		if err := r.reconcilePlannedConfigShard(ctx, gw, cmName, &shards[i]); err != nil {
 			return err
 		}
-		changed = changed || updated
 	}
 	for i := range shards {
 		if shards[i].Index != 0 {
@@ -936,11 +908,9 @@ func (r *SSHGatewayReconciler) reconcilePlannedConfigShards(
 		}
 		cmName := naming.SSHGatewayConfigShardName(gw.Name, shards[i].Index)
 		keep[cmName] = struct{}{}
-		updated, err := r.reconcilePlannedConfigShard(ctx, gw, cmName, &shards[i])
-		if err != nil {
+		if err := r.reconcilePlannedConfigShard(ctx, gw, cmName, &shards[i]); err != nil {
 			return err
 		}
-		changed = changed || updated
 	}
 
 	if r.StateCache != nil && r.StateCache.CanSkipOrphanShardList(gw.Name, len(shards)) {
@@ -967,7 +937,6 @@ func (r *SSHGatewayReconciler) reconcilePlannedConfigShards(
 		})); err != nil {
 			return err
 		}
-		changed = true
 	}
 	if r.StateCache != nil {
 		r.StateCache.MarkShardsApplied(gw.Name, len(shards))
@@ -980,29 +949,29 @@ func (r *SSHGatewayReconciler) reconcilePlannedConfigShard(
 	gw *v1.SSHGateway,
 	cmName string,
 	shard *plannedShard,
-) (bool, error) {
+) error {
 	key := types.NamespacedName{Namespace: gw.Namespace, Name: cmName}
 	existing := &corev1.ConfigMap{}
 	err := r.Get(ctx, key, existing)
 	exists := err == nil
 	if exists && plannedConfigMapMatches(gw, existing, shard) {
-		return false, nil
+		return nil
 	}
 	if err != nil && !apierrors.IsNotFound(err) {
-		return false, err
+		return err
 	}
 	if exists {
 		if ownErr := checkResourceOwnership(gw, existing, kindConfigMap); ownErr != nil {
-			return false, ownErr
+			return ownErr
 		}
 	}
 	data, err := shard.Materialize()
 	if err != nil {
-		return false, err
+		return err
 	}
 	desired := proxyPlannedConfigShardMap(gw, cmName, shard, data)
 	if err := controllerutil.SetControllerReference(gw, desired, r.Scheme); err != nil {
-		return false, err
+		return err
 	}
 	var current *corev1.ConfigMap
 	if exists {
@@ -1012,53 +981,7 @@ func (r *SSHGatewayReconciler) reconcilePlannedConfigShard(
 		// cannot skip orphan cleanup on a subsequent reconcile.
 		r.StateCache.MarkShardsDirty(gw.Name)
 	}
-	if err := upsertConfigMap(ctx, r.Client, current, desired); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-// configRevision derives a stable digest of the full planned shard set.
-func configRevision(shards []plannedShard) string {
-	h := sha256.New()
-	for i := range shards {
-		_, _ = fmt.Fprintf(h, "%d:%s:%s\n", shards[i].Index, shards[i].ConfigHash, shards[i].DataDigest)
-	}
-	return hex.EncodeToString(h.Sum(nil))[:16]
-}
-
-// nudgeGatewayPods annotates running gateway proxy Pods with the new config
-// revision so kubelet immediately resyncs their projected shard ConfigMap
-// volumes. Pod template annotations are never touched (no rollout). Failures
-// are logged and ignored: kubelet's periodic sync remains the fallback.
-func (r *SSHGatewayReconciler) nudgeGatewayPods(ctx context.Context, gw *v1.SSHGateway, shards []plannedShard) {
-	log := logf.FromContext(ctx)
-	reader := r.liveReader()
-	pods := &metav1.PartialObjectMetadataList{}
-	pods.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("PodList"))
-	if err := reader.List(ctx, pods,
-		client.InNamespace(gw.Namespace),
-		client.MatchingLabels(proxyLabels(gw)),
-	); err != nil {
-		log.V(1).Info("Skipped gateway pod config nudge", "sshgateway", gw.Name, "error", err.Error())
-		return
-	}
-	rev := configRevision(shards)
-	patch := []byte(fmt.Sprintf(`{"metadata":{"annotations":{%q:%q}}}`, naming.AnnotationConfigRevision, rev))
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		if pod.DeletionTimestamp != nil || pod.Annotations[naming.AnnotationConfigRevision] == rev {
-			continue
-		}
-		target := &metav1.PartialObjectMetadata{}
-		target.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Pod"))
-		target.Namespace = pod.Namespace
-		target.Name = pod.Name
-		if err := r.Patch(ctx, target, client.RawPatch(types.MergePatchType, patch)); err != nil {
-			log.V(1).Info("Failed to nudge gateway pod config sync",
-				"sshgateway", gw.Name, "pod", pod.Name, "error", err.Error())
-		}
-	}
+	return upsertConfigMap(ctx, r.Client, current, desired)
 }
 
 func plannedConfigMapMatches(gw *v1.SSHGateway, existing *corev1.ConfigMap, shard *plannedShard) bool {
@@ -1069,11 +992,21 @@ func plannedConfigMapMatches(gw *v1.SSHGateway, existing *corev1.ConfigMap, shar
 		existing.Labels[naming.LabelSSHGateway] != gw.Name ||
 		existing.Labels[naming.LabelConfigShard] != strconv.Itoa(shard.Index) ||
 		existing.Annotations[naming.AnnotationConfigHash] != shard.ConfigHash ||
-		len(existing.Data) != 1 {
+		len(existing.BinaryData) != 1 ||
+		len(existing.Data) != len(shard.ExtraData) {
 		return false
 	}
-	got, ok := existing.Data[shard.FileName]
-	return ok && configMapDataMatchesDigest(got, shard.DataDigest)
+	got, ok := existing.BinaryData[shard.FileName]
+	if !ok || !configMapBinaryDataMatchesDigest(got, shard.DataDigest) {
+		return false
+	}
+	for k, want := range shard.ExtraData {
+		gotVal, exists := existing.Data[k]
+		if !exists || !configMapDataMatchesDigest(gotVal, configMapDataDigest(want)) {
+			return false
+		}
+	}
+	return true
 }
 
 func proxyPlannedConfigShardMap(
@@ -1084,7 +1017,7 @@ func proxyPlannedConfigShardMap(
 ) *corev1.ConfigMap {
 	lbls := proxyLabels(gw)
 	lbls[naming.LabelConfigShard] = strconv.Itoa(shard.Index)
-	return &corev1.ConfigMap{
+	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: gw.Namespace,
 			Name:      cmName,
@@ -1093,53 +1026,12 @@ func proxyPlannedConfigShardMap(
 				naming.AnnotationConfigHash: shard.ConfigHash,
 			},
 		},
-		Data: map[string]string{shard.FileName: string(data)},
+		BinaryData: map[string][]byte{shard.FileName: data},
 	}
-}
-
-func (r *SSHGatewayReconciler) reconcileConfigMap(
-	ctx context.Context,
-	gw *v1.SSHGateway,
-	desired *corev1.ConfigMap,
-) error {
-	existing := &corev1.ConfigMap{}
-	err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing)
-	if err == nil && configMapMatches(gw, existing, desired) {
-		return nil
+	if len(shard.ExtraData) > 0 {
+		cm.Data = maps.Clone(shard.ExtraData)
 	}
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	if err == nil {
-		if ownErr := checkResourceOwnership(gw, existing, kindConfigMap); ownErr != nil {
-			return ownErr
-		}
-	}
-	desiredCopy := desired.DeepCopy()
-	if err := controllerutil.SetControllerReference(gw, desiredCopy, r.Scheme); err != nil {
-		return err
-	}
-	var current *corev1.ConfigMap
-	if err == nil {
-		current = existing
-	}
-	return upsertConfigMap(ctx, r.Client, current, desiredCopy)
-}
-
-func configMapMatches(gw *v1.SSHGateway, existing, desired *corev1.ConfigMap) bool {
-	if !metav1.IsControlledBy(existing, gw) ||
-		!maps.Equal(existing.Labels, desired.Labels) ||
-		existing.Annotations[naming.AnnotationConfigHash] != desired.Annotations[naming.AnnotationConfigHash] ||
-		len(existing.Data) != len(desired.Data) {
-		return false
-	}
-	for k, want := range desired.Data {
-		got, ok := existing.Data[k]
-		if !ok || !configMapDataMatches(got, want) {
-			return false
-		}
-	}
-	return true
+	return cm
 }
 
 func (r *SSHGatewayReconciler) reconcileDeployment(
@@ -1312,6 +1204,7 @@ func (r *SSHGatewayReconciler) reconcileNetworkPolicy(
 	name string,
 	listener v1.SSHListener,
 	backendNamespaces []string,
+	snapshotURL string,
 ) error {
 	if !networkPolicyEnabled(gw) {
 		return deleteOwnedIfExists(ctx, r.Client, gw, &networkingv1.NetworkPolicy{
@@ -1321,8 +1214,8 @@ func (r *SSHGatewayReconciler) reconcileNetworkPolicy(
 	key := types.NamespacedName{Namespace: gw.Namespace, Name: name}
 	existing := &networkingv1.NetworkPolicy{}
 	err := r.Get(ctx, key, existing)
-	desired := r.StateCache.desiredNetworkPolicy(gw, backendNamespaces, func() *networkingv1.NetworkPolicy {
-		return proxyNetworkPolicy(gw, name, listener, backendNamespaces)
+	desired := r.StateCache.desiredNetworkPolicy(gw, backendNamespaces, snapshotURL, func() *networkingv1.NetworkPolicy {
+		return proxyNetworkPolicyWithSnapshot(gw, name, listener, backendNamespaces, snapshotURL)
 	})
 	if err == nil && networkPolicyMatches(gw, existing, desired) {
 		return nil
@@ -1612,29 +1505,6 @@ func proxyMetricsService(gw *v1.SSHGateway, name string) *corev1.Service {
 	}
 }
 
-// proxyConfigShardMap holds one compact TSV shard ("routes-NN.dat") of the
-// native sshgw proxy routing table.
-func proxyConfigShardMap(gw *v1.SSHGateway, shard sshgateway.ConfigShard) *corev1.ConfigMap {
-	lbls := proxyLabels(gw)
-	lbls[naming.LabelConfigShard] = strconv.Itoa(shard.Index)
-	fileName := shard.FileName
-	if fileName == "" {
-		fileName = sshgateway.RouteShardFileName(shard.Index)
-	}
-	data := map[string]string{fileName: string(shard.Data)}
-	return &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: gw.Namespace,
-			Name:      naming.SSHGatewayConfigShardName(gw.Name, shard.Index),
-			Labels:    lbls,
-			Annotations: map[string]string{
-				naming.AnnotationConfigHash: hashConfigMapData(data),
-			},
-		},
-		Data: data,
-	}
-}
-
 func proxyResources(gw *v1.SSHGateway) corev1.ResourceRequirements {
 	if gw.Spec.Resources != nil {
 		return *gw.Spec.Resources.DeepCopy()
@@ -1784,14 +1654,14 @@ func proxyDeployment(
 						SuccessThreshold:    1,
 						FailureThreshold:    3,
 					},
-					VolumeMounts: proxyVolumeMounts(gw),
+					VolumeMounts: proxyVolumeMounts(gw, cfg),
 					SecurityContext: &corev1.SecurityContext{
 						AllowPrivilegeEscalation: new(false),
 						ReadOnlyRootFilesystem:   new(true),
 						Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
 					},
 				}},
-				Volumes: proxyVolumes(gw, hostKeySecret, cfg.extraHostKeyDataKey),
+				Volumes: proxyVolumes(gw, hostKeySecret, cfg),
 			},
 		},
 	}
@@ -1861,6 +1731,19 @@ func proxyArgs(gw *v1.SSHGateway, cfg validatedGatewayConfig, gracePeriod int64,
 	if gw.Spec.IdleTimeout != nil {
 		args = append(args, "--idle-timeout", gw.Spec.IdleTimeout.Duration.String())
 	}
+	if gw.Spec.UpstreamDialTimeout != nil {
+		args = append(args, "--upstream-dial-timeout", gw.Spec.UpstreamDialTimeout.Duration.String())
+	}
+	if k8sHost := strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_HOST")); k8sHost != "" {
+		args = append(args, "--blocked-upstream-ips", k8sHost)
+	}
+	if cfg.snapshotURL != "" && cfg.snapshotVerifyPubKey != "" {
+		args = append(args,
+			"--snapshot-url", cfg.snapshotURL,
+			"--snapshot-verify-pubkey", cfg.snapshotVerifyPubKey,
+			"--snapshot-cache-dir", proxySnapshotCacheDir,
+		)
+	}
 	if gw.Spec.BannerText != "" {
 		// Escape '$' so Kubernetes container arg expansion never interpolates env vars.
 		args = append(args, "--banner-text", strings.ReplaceAll(gw.Spec.BannerText, "$", "$$"))
@@ -1914,12 +1797,18 @@ func appendFailToBanArgs(args []string, ftb *v1.SSHGatewayFailToBanSpec, ignoreI
 	return args
 }
 
-func proxyVolumeMounts(gw *v1.SSHGateway) []corev1.VolumeMount {
+func proxyVolumeMounts(gw *v1.SSHGateway, cfg validatedGatewayConfig) []corev1.VolumeMount {
 	mounts := []corev1.VolumeMount{
 		{Name: proxyServerKeyVolume, MountPath: proxyHostKeyDir, ReadOnly: true},
 		{Name: proxyConfigVolume, MountPath: proxyConfigDir, ReadOnly: true},
 		{Name: proxyIdentityVolume, MountPath: proxyIdentityDir, ReadOnly: true},
 		{Name: proxyTmpVolume, MountPath: proxyTmpDir},
+	}
+	if cfg.snapshotURL != "" && cfg.snapshotVerifyPubKey != "" {
+		mounts = append(mounts, corev1.VolumeMount{
+			Name:      proxySnapshotCacheVolume,
+			MountPath: proxySnapshotCacheDir,
+		})
 	}
 	if auditEnabled(gw) {
 		mounts = append(mounts, corev1.VolumeMount{
@@ -1930,10 +1819,10 @@ func proxyVolumeMounts(gw *v1.SSHGateway) []corev1.VolumeMount {
 	return mounts
 }
 
-func proxyVolumes(gw *v1.SSHGateway, hostKeySecret, extraHostKeyDataKey string) []corev1.Volume {
+func proxyVolumes(gw *v1.SSHGateway, hostKeySecret string, cfg validatedGatewayConfig) []corev1.Volume {
 	tmpLimit := resource.MustParse("16Mi")
 	vols := []corev1.Volume{
-		proxyHostKeyVolume(gw, hostKeySecret, extraHostKeyDataKey),
+		proxyHostKeyVolume(gw, hostKeySecret, cfg.extraHostKeyDataKey),
 		proxyConfigVolumeSpec(gw),
 		{
 			Name: proxyIdentityVolume,
@@ -1953,6 +1842,15 @@ func proxyVolumes(gw *v1.SSHGateway, hostKeySecret, extraHostKeyDataKey string) 
 				SizeLimit: &tmpLimit,
 			}},
 		},
+	}
+	if cfg.snapshotURL != "" && cfg.snapshotVerifyPubKey != "" {
+		snapshotLimit := resource.MustParse(defaultSnapshotCacheEmptyDirSize)
+		vols = append(vols, corev1.Volume{
+			Name: proxySnapshotCacheVolume,
+			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
+				SizeLimit: &snapshotLimit,
+			}},
+		})
 	}
 	if auditEnabled(gw) {
 		vols = append(vols, proxyRecordingsVolumeSpec(gw))
@@ -1976,7 +1874,7 @@ func proxyHostKeyVolume(gw *v1.SSHGateway, hostKeySecret, extraHostKeyDataKey st
 	}
 	extraKey := extraHostKeyDataKey
 	if extraKey == "" {
-		extraKey = sshgateway.SSHHostKeyKey
+		extraKey = sshHostECDSAKey
 	}
 	return corev1.Volume{
 		Name: proxyServerKeyVolume,
@@ -2095,6 +1993,16 @@ func proxyNetworkPolicy(
 	listener v1.SSHListener,
 	backendNamespaces []string,
 ) *networkingv1.NetworkPolicy {
+	return proxyNetworkPolicyWithSnapshot(gw, name, listener, backendNamespaces, "")
+}
+
+func proxyNetworkPolicyWithSnapshot(
+	gw *v1.SSHGateway,
+	name string,
+	listener v1.SSHListener,
+	backendNamespaces []string,
+	snapshotURL string,
+) *networkingv1.NetworkPolicy {
 	var np v1.SSHGatewayNetworkPolicySpec
 	if gw.Spec.NetworkPolicy != nil {
 		np = *gw.Spec.NetworkPolicy
@@ -2151,8 +2059,13 @@ func proxyNetworkPolicy(
 		egress = append(egress, networkingv1.NetworkPolicyEgressRule{
 			To: cloneNetworkPolicyPeers(np.EgressTo),
 		})
-	} else if backendRule, ok := defaultBackendEgressRule(backendNamespaces); ok {
-		egress = append(egress, backendRule)
+	} else {
+		if backendRule, ok := defaultBackendEgressRule(backendNamespaces); ok {
+			egress = append(egress, backendRule)
+		}
+		if snapRule, ok := snapshotEgressRule(gw.Namespace, snapshotURL); ok {
+			egress = append(egress, snapRule)
+		}
 	}
 
 	objMeta := proxyMeta(gw, name)
@@ -2218,6 +2131,51 @@ func defaultBackendEgressRule(
 	return networkingv1.NetworkPolicyEgressRule{
 		To: peers,
 	}, true
+}
+
+// snapshotEgressRule permits TCP egress from Hyperscale proxy Pods to the
+// controller's signed snapshot endpoint. When snapshotURL targets a Kubernetes
+// Service DNS name (<svc>.<ns>.svc...), egress is scoped to <ns>; otherwise it
+// defaults to the gateway namespace so default NetworkPolicies never wildcard
+// all namespaces.
+func snapshotEgressRule(gwNamespace, snapshotURL string) (networkingv1.NetworkPolicyEgressRule, bool) {
+	if snapshotURL == "" {
+		return networkingv1.NetworkPolicyEgressRule{}, false
+	}
+	u, err := url.Parse(snapshotURL)
+	if err != nil || u.Hostname() == "" {
+		return networkingv1.NetworkPolicyEgressRule{}, false
+	}
+	var port int32
+	if rawPort := u.Port(); rawPort != "" {
+		p, err := strconv.Atoi(rawPort)
+		if err != nil || p < 1 || p > 65535 {
+			return networkingv1.NetworkPolicyEgressRule{}, false
+		}
+		port = int32(p)
+	} else if u.Scheme == "https" {
+		port = 443
+	} else {
+		port = 80
+	}
+	targetNS := gwNamespace
+	if parts := strings.Split(u.Hostname(), "."); len(parts) >= 3 && parts[2] == "svc" && parts[1] != "" {
+		targetNS = parts[1]
+	}
+	rule := networkingv1.NetworkPolicyEgressRule{
+		Ports: []networkingv1.NetworkPolicyPort{{
+			Protocol: new(corev1.ProtocolTCP),
+			Port:     new(intstr.FromInt32(port)),
+		}},
+	}
+	if targetNS != "" {
+		rule.To = []networkingv1.NetworkPolicyPeer{{
+			NamespaceSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{labelNamespaceMetadataName: targetNS},
+			},
+		}}
+	}
+	return rule, true
 }
 
 func cloneTolerations(in []corev1.Toleration) []corev1.Toleration {

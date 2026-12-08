@@ -23,10 +23,6 @@ import (
 	"os"
 	"strings"
 
-	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
-	// to ensure that exec-entrypoint and run can make use of them.
-	_ "k8s.io/client-go/plugin/pkg/client/auth"
-
 	appsv1 "k8s.io/api/apps/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
@@ -41,7 +37,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
-	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/scclabs/sshgw/api/v1alpha1"
@@ -74,12 +69,14 @@ type managerConfig struct {
 	metricsCertName                string
 	metricsCertKey                 string
 	probeAddr                      string
+	snapshotBindAddr               string
 	gatewayNamespace               string
 	gatewayImage                   string
 	watchNamespace                 string
 	enableLeaderElection           bool
 	secureMetrics                  bool
 	enableHTTP2                    bool
+	legacyClusterSecretRead        bool
 	kubeAPIQPS                     float64
 	kubeAPIBurst                   int
 	gatewayMaxConcurrentReconciles int
@@ -135,6 +132,11 @@ func parseManagerFlags() (managerConfig, error) {
 	flag.StringVar(&cfg.watchNamespace, "watch-namespace", "",
 		"If set, restricts watches and reconciles to this namespace (and --gateway-namespace) "+
 			"and disables cluster-scoped SSHGatewayClass and Namespace watches.")
+	flag.BoolVar(&cfg.legacyClusterSecretRead, "legacy-cluster-secret-read", false,
+		"If set, allows reading labeled cross-namespace Secrets for authorized_keys and legacy <service>-hostkey Secrets. "+
+			"Disabled by default so Secrets are strictly watched inside --gateway-namespace.")
+	flag.StringVar(&cfg.snapshotBindAddr, "snapshot-bind-address", "",
+		"The address the Hyperscale snapshot HTTP server binds to (e.g. :9443). Disabled when empty.")
 	flag.Float64Var(&cfg.kubeAPIQPS, "kube-api-qps", 50, "Kubernetes API client QPS limit.")
 	flag.IntVar(&cfg.kubeAPIBurst, "kube-api-burst", 100, "Kubernetes API client burst limit.")
 	flag.IntVar(&cfg.gatewayMaxConcurrentReconciles, "gateway-max-concurrent-reconciles", 4,
@@ -151,6 +153,7 @@ func parseManagerFlags() (managerConfig, error) {
 	cfg.gatewayNamespace = strings.TrimSpace(cfg.gatewayNamespace)
 	cfg.gatewayImage = strings.TrimSpace(cfg.gatewayImage)
 	cfg.watchNamespace = strings.TrimSpace(cfg.watchNamespace)
+	cfg.snapshotBindAddr = strings.TrimSpace(cfg.snapshotBindAddr)
 	if cfg.gatewayNamespace == "" {
 		return cfg, errors.New("flag --gateway-namespace must not be empty")
 	}
@@ -209,7 +212,7 @@ func buildMetricsServerOptions(cfg managerConfig) metricsserver.Options {
 		TLSOpts:       tlsOpts,
 	}
 	if cfg.secureMetrics {
-		opts.FilterProvider = filters.WithAuthenticationAndAuthorization
+		opts.FilterProvider = controller.WithMetricsAuth
 	}
 	if len(cfg.metricsCertPath) > 0 {
 		setupLog.Info("Initializing metrics certificate watcher using provided certificates",
@@ -234,9 +237,14 @@ func runManager(cfg managerConfig) error {
 		restCfg.Burst = cfg.kubeAPIBurst
 	}
 
+	cacheOpts := controller.CacheOptions(
+		cfg.gatewayNamespace,
+		cfg.watchNamespace,
+		cfg.legacyClusterSecretRead,
+	)
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 newManagerScheme(),
-		Cache:                  controller.CacheOptions(cfg.gatewayNamespace, cfg.watchNamespace),
+		Cache:                  cacheOpts,
 		Metrics:                buildMetricsServerOptions(cfg),
 		HealthProbeBindAddress: cfg.probeAddr,
 		LeaderElection:         cfg.enableLeaderElection,
@@ -267,6 +275,19 @@ func runManager(cfg managerConfig) error {
 func registerControllers(mgr ctrl.Manager, cfg managerConfig) error {
 	recorder := mgr.GetEventRecorder("sshgw")
 	stateCache := controller.NewGatewayStateCache()
+	var snapshotServer *controller.SnapshotServer
+	if cfg.snapshotBindAddr != "" {
+		var err error
+		snapshotServer, err = controller.NewSnapshotServer(cfg.snapshotBindAddr, nil)
+		if err != nil {
+			setupLog.Error(err, "Failed to create snapshot server", "bindAddress", cfg.snapshotBindAddr)
+			return err
+		}
+		if err := mgr.Add(snapshotServer); err != nil {
+			setupLog.Error(err, "Failed to register snapshot server", "bindAddress", cfg.snapshotBindAddr)
+			return err
+		}
+	}
 	if cfg.watchNamespace == "" {
 		if err := (&controller.SSHGatewayClassReconciler{
 			Client:   mgr.GetClient(),
@@ -283,6 +304,8 @@ func registerControllers(mgr ctrl.Manager, cfg managerConfig) error {
 		GatewayNamespace:        cfg.gatewayNamespace,
 		WatchNamespace:          cfg.watchNamespace,
 		GatewayImage:            cfg.gatewayImage,
+		LegacyClusterSecretRead: cfg.legacyClusterSecretRead,
+		SnapshotServer:          snapshotServer,
 		MaxConcurrentReconciles: cfg.gatewayMaxConcurrentReconciles,
 		StateCache:              stateCache,
 		Recorder:                recorder,
@@ -295,6 +318,7 @@ func registerControllers(mgr ctrl.Manager, cfg managerConfig) error {
 		Scheme:                  mgr.GetScheme(),
 		GatewayNamespace:        cfg.gatewayNamespace,
 		WatchNamespace:          cfg.watchNamespace,
+		LegacyClusterSecretRead: cfg.legacyClusterSecretRead,
 		MaxConcurrentReconciles: cfg.maxConcurrentReconciles,
 		StateCache:              stateCache,
 		Recorder:                recorder,

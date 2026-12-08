@@ -53,7 +53,7 @@ func newBuilderFixture(t testing.TB) *builderFixture {
 	return f
 }
 
-var builderTestUsernames = []string{testUserAlice, "bob", "carol", "dave", "eve", "frank", "git", "Bad!", ""}
+var builderTestUsernames = []string{testUserAlice, testUserBob, "carol", "dave", "eve", "frank", "git", "Bad!", ""}
 
 func pick[T any](r *rand.Rand, items []T) T { return items[r.IntN(len(items))] }
 
@@ -66,11 +66,11 @@ func (f *builderFixture) randomCIDRs(r *rand.Rand) []string {
 	case 4:
 		return []string{testAllowCIDR, "192.168.0.0/16"}
 	case 5:
-		return []string{"203.0.113.0/24", "198.51.100.7"}
+		return []string{testOfficeCIDR, "198.51.100.7"}
 	case 6:
 		return []string{"bogus/cidr"}
 	default:
-		return []string{"172.16.0.0/12"}
+		return []string{testAllowCIDR2}
 	}
 }
 
@@ -162,8 +162,6 @@ func (f *builderFixture) randomRoute(r *rand.Rand, ns, name string) Route {
 		if r.IntN(2) == 0 {
 			rt.ExpiredAt = time.Unix(1700001000, 0)
 		}
-	case 2:
-		rt.ReserveOnly = true
 	}
 	nRules := 1 + r.IntN(3)
 	if r.IntN(20) == 0 {
@@ -481,7 +479,7 @@ func TestBuilderMatchesBuildWithBucketOverflowFallback(t *testing.T) {
 			Created:   base.Add(time.Duration(i) * time.Second),
 			Rules: []Rule{{
 				Usernames:         []string{u},
-				Backend:           "app.demo.svc:22",
+				Backend:           testBackend,
 				BackendUser:       "dev",
 				HostKey:           hk,
 				AuthorizedKeySets: []AuthorizedKeySet{ks},
@@ -494,7 +492,7 @@ func TestBuilderMatchesBuildWithBucketOverflowFallback(t *testing.T) {
 		Created:   base.Add(time.Hour),
 		Rules: []Rule{{
 			Usernames:   []string{otherUser},
-			Backend:     "app.demo.svc:22",
+			Backend:     testBackend,
 			BackendUser: "dev",
 			HostKey:     hk,
 		}},
