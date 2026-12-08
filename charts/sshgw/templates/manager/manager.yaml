@@ -104,8 +104,13 @@ spec:
         {{- if .Values.rbac.namespaced }}
         - --watch-namespace={{ include "sshgw.gatewayNamespace" . }}
         {{- end }}
+        {{- if not (has "--leader-elect=false" .Values.manager.args) }}
+        - --leader-elect
+        {{- end }}
         {{- range .Values.manager.args }}
+        {{- if ne . "--leader-elect" }}
         - {{ tpl . $ | quote }}
+        {{- end }}
         {{- end }}
         image: {{ include "sshgw.managerImage" . | quote }}
         {{- with .Values.manager.image.pullPolicy }}

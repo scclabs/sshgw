@@ -31,6 +31,34 @@ type AuditConfig struct {
 	Dir              string
 	Format           string
 	UsernameAsSubdir bool
+	// MaxSessionBytes caps the on-disk size of one session recording. A
+	// session whose recording would exceed it is terminated fail-closed, so a
+	// single user streaming bulk output cannot fill the audit volume (and get
+	// the pod evicted or every other session rejected). 0 disables the cap.
+	MaxSessionBytes int64
+}
+
+// DefaultAuditMaxSessionBytes is the default per-session recording cap.
+const DefaultAuditMaxSessionBytes int64 = 64 << 20
+
+// errAuditSessionLimit is returned once a recording reaches MaxSessionBytes.
+var errAuditSessionLimit = errors.New("session recording size limit reached")
+
+// limitedRecordingFile rejects writes that would grow a recording past max.
+// Rejected writes are never partially applied, keeping the recording valid.
+type limitedRecordingFile struct {
+	io.WriteCloser
+	max     int64
+	written int64
+}
+
+func (f *limitedRecordingFile) Write(p []byte) (int, error) {
+	if f.written+int64(len(p)) > f.max {
+		return 0, fmt.Errorf("%w (%d bytes)", errAuditSessionLimit, f.max)
+	}
+	n, err := f.WriteCloser.Write(p)
+	f.written += int64(n)
+	return n, err
 }
 
 // AuditManager manages an os.Root containment boundary for session recordings.
@@ -163,7 +191,11 @@ func (m *AuditManager) OpenSessionWithCallback(username string, onWriteErr func(
 	if err != nil {
 		return nil, fmt.Errorf("create session recording file: %w", err)
 	}
-	return newSessionRecorder(m.cfg.Format, f, now, onWriteErr)
+	var w io.WriteCloser = f
+	if m.cfg.MaxSessionBytes > 0 {
+		w = &limitedRecordingFile{WriteCloser: f, max: m.cfg.MaxSessionBytes}
+	}
+	return newSessionRecorder(m.cfg.Format, w, now, onWriteErr)
 }
 
 func clampTermDim(v int) int {
