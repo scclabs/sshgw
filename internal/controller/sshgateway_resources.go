@@ -898,7 +898,7 @@ func (r *SSHGatewayReconciler) reconcilePlannedConfigShards(
 		}
 		cmName := naming.SSHGatewayConfigShardName(gw.Name, shards[i].Index)
 		keep[cmName] = struct{}{}
-		if _, err := r.reconcilePlannedConfigShard(ctx, gw, cmName, &shards[i]); err != nil {
+		if err := r.reconcilePlannedConfigShard(ctx, gw, cmName, &shards[i]); err != nil {
 			return err
 		}
 	}
@@ -908,7 +908,7 @@ func (r *SSHGatewayReconciler) reconcilePlannedConfigShards(
 		}
 		cmName := naming.SSHGatewayConfigShardName(gw.Name, shards[i].Index)
 		keep[cmName] = struct{}{}
-		if _, err := r.reconcilePlannedConfigShard(ctx, gw, cmName, &shards[i]); err != nil {
+		if err := r.reconcilePlannedConfigShard(ctx, gw, cmName, &shards[i]); err != nil {
 			return err
 		}
 	}
@@ -949,29 +949,29 @@ func (r *SSHGatewayReconciler) reconcilePlannedConfigShard(
 	gw *v1.SSHGateway,
 	cmName string,
 	shard *plannedShard,
-) (bool, error) {
+) error {
 	key := types.NamespacedName{Namespace: gw.Namespace, Name: cmName}
 	existing := &corev1.ConfigMap{}
 	err := r.Get(ctx, key, existing)
 	exists := err == nil
 	if exists && plannedConfigMapMatches(gw, existing, shard) {
-		return false, nil
+		return nil
 	}
 	if err != nil && !apierrors.IsNotFound(err) {
-		return false, err
+		return err
 	}
 	if exists {
 		if ownErr := checkResourceOwnership(gw, existing, kindConfigMap); ownErr != nil {
-			return false, ownErr
+			return ownErr
 		}
 	}
 	data, err := shard.Materialize()
 	if err != nil {
-		return false, err
+		return err
 	}
 	desired := proxyPlannedConfigShardMap(gw, cmName, shard, data)
 	if err := controllerutil.SetControllerReference(gw, desired, r.Scheme); err != nil {
-		return false, err
+		return err
 	}
 	var current *corev1.ConfigMap
 	if exists {
@@ -981,10 +981,7 @@ func (r *SSHGatewayReconciler) reconcilePlannedConfigShard(
 		// cannot skip orphan cleanup on a subsequent reconcile.
 		r.StateCache.MarkShardsDirty(gw.Name)
 	}
-	if err := upsertConfigMap(ctx, r.Client, current, desired); err != nil {
-		return false, err
-	}
-	return true, nil
+	return upsertConfigMap(ctx, r.Client, current, desired)
 }
 
 func plannedConfigMapMatches(gw *v1.SSHGateway, existing *corev1.ConfigMap, shard *plannedShard) bool {

@@ -325,7 +325,7 @@ func TestCacheTransformStripsSensitivePayloads(t *testing.T) {
 	}
 
 	hostKeySec := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "sshd-hostkey", Namespace: testTenantNS},
+		ObjectMeta: metav1.ObjectMeta{Name: testSSHDHostKeyName, Namespace: testTenantNS},
 		Type:       corev1.SecretTypeOpaque,
 		Data: map[string][]byte{
 			sshgateway.SSHHostKeyKey: []byte("key-bytes"),
@@ -659,8 +659,8 @@ func TestResolveBackendRejectsProtectedServicesAndExtractsClusterIP(t *testing.T
 		&corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{Name: "kubernetes", Namespace: "default"},
 			Spec: corev1.ServiceSpec{
-				ClusterIP: "10.96.0.1",
-				Selector:  map[string]string{"app": "apiserver"},
+				ClusterIP: testK8sClusterIP,
+				Selector:  map[string]string{testLabelApp: "apiserver"},
 			},
 		},
 		&corev1.Service{
@@ -675,14 +675,14 @@ func TestResolveBackendRejectsProtectedServicesAndExtractsClusterIP(t *testing.T
 			},
 		},
 		&corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{Name: "good-sshd", Namespace: testTenantNS},
+			ObjectMeta: metav1.ObjectMeta{Name: testGoodSSHDSvc, Namespace: testTenantNS},
 			Spec: corev1.ServiceSpec{
 				ClusterIP: "10.96.1.42",
-				Selector:  map[string]string{"app": "good-sshd"},
+				Selector:  map[string]string{testLabelApp: testGoodSSHDSvc},
 			},
 		},
 		&corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret("good-sshd"), Namespace: testTenantNS},
+			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testGoodSSHDSvc), Namespace: testTenantNS},
 			Data:       map[string]string{naming.HostPublicKeysDataKey: pub},
 		},
 	)
@@ -695,7 +695,7 @@ func TestResolveBackendRejectsProtectedServicesAndExtractsClusterIP(t *testing.T
 	if err != nil || !rb.forbiddenTarget {
 		t.Fatalf("gateway svc rb = %+v err=%v, want forbiddenTarget", rb, err)
 	}
-	rb, err = resolveBackend(t.Context(), cl, testTenantNS, v1.SSHBackendRef{Name: "good-sshd", Port: 22}, false, nil, nil)
+	rb, err = resolveBackend(t.Context(), cl, testTenantNS, v1.SSHBackendRef{Name: testGoodSSHDSvc, Port: 22}, false, nil, nil)
 	if err != nil || rb.addr != "10.96.1.42:22" || !rb.resolvedClusterIP || rb.hostKey == nil {
 		t.Fatalf("good-sshd rb = %+v err=%v, want ClusterIP 10.96.1.42:22 + hostKey", rb, err)
 	}
@@ -724,7 +724,7 @@ func TestEmitRouteEventsLosslessCoalescing(t *testing.T) {
 }
 
 func TestProxyArgsUpstreamDialTimeoutAndBlockedIPs(t *testing.T) {
-	t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+	t.Setenv("KUBERNETES_SERVICE_HOST", testK8sClusterIP)
 	gw := &v1.SSHGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: sshGatewayName, Namespace: configNamespace},
 		Spec: v1.SSHGatewaySpec{
@@ -738,7 +738,7 @@ func TestProxyArgsUpstreamDialTimeoutAndBlockedIPs(t *testing.T) {
 	}, 300, 18081)
 	if !containsAllStrings(args,
 		"--upstream-dial-timeout", "15s",
-		"--blocked-upstream-ips", "10.96.0.1",
+		"--blocked-upstream-ips", testK8sClusterIP,
 		"--snapshot-url", "http://snap/v1/gateways/main/manifest",
 		"--snapshot-verify-pubkey", "pub-b64",
 	) {

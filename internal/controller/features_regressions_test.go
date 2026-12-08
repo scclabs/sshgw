@@ -1056,7 +1056,7 @@ func TestReg_ReconcileConfigMapRefusesForeignOwnership(t *testing.T) {
 		SizeBytes:  len(shard0Data),
 		Data:       shard0Data,
 	}
-	if _, err := r.reconcilePlannedConfigShard(t.Context(), gw, naming.SSHGatewayConfigShardName(gw.Name, 0), &desired0); err == nil {
+	if err := r.reconcilePlannedConfigShard(t.Context(), gw, naming.SSHGatewayConfigShardName(gw.Name, 0), &desired0); err == nil {
 		t.Fatal("reconcilePlannedConfigShard() overwrote pre-existing unmanaged ConfigMap")
 	}
 	got0 := &corev1.ConfigMap{}
@@ -1080,7 +1080,7 @@ func TestReg_ReconcileConfigMapRefusesForeignOwnership(t *testing.T) {
 		SizeBytes:  len(shard1Data),
 		Data:       shard1Data,
 	}
-	if _, err := r.reconcilePlannedConfigShard(t.Context(), gw, naming.SSHGatewayConfigShardName(gw.Name, 1), &desired1); err == nil {
+	if err := r.reconcilePlannedConfigShard(t.Context(), gw, naming.SSHGatewayConfigShardName(gw.Name, 1), &desired1); err == nil {
 		t.Fatal("reconcilePlannedConfigShard() overwrote ConfigMap owned by another SSHGateway")
 	}
 	got1 := &corev1.ConfigMap{}

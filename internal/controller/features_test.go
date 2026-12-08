@@ -108,369 +108,395 @@ func updateGatewaySpec(t *testing.T, gwName string, mutate func(*v1.SSHGatewaySp
 	}
 }
 
+const (
+	featureBugfixGWName  = "feat-bugfix"
+	featureBugfixNS      = "feat-ns-bugfix"
+	featureBugfixSvcName = "bf-svc"
+)
+
 func TestSSHGatewayFeatures(t *testing.T) {
 	ensureSSHGateway(t)
 
-	t.Run("enforces CRD CEL admission validation on SSHGateway and SSHRoute", func(t *testing.T) {
-		_, pub, err := sshgateway.GenerateEd25519()
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		gwCases := []struct {
-			name   string
-			mutate func(*v1.SSHGatewaySpec)
-		}{
-			{
-				name: "RouteNamespaces Selector without selector",
-				mutate: func(s *v1.SSHGatewaySpec) {
-					s.Listeners[0].AllowedRoutes = &v1.AllowedRoutes{
-						Namespaces: &v1.RouteNamespaces{From: v1.RouteNamespacesSelector},
-					}
-				},
-			},
-			{
-				name: "PDB with both minAvailable and maxUnavailable",
-				mutate: func(s *v1.SSHGatewaySpec) {
-					s.PodDisruptionBudget = &v1.SSHGatewayPDBSpec{
-						Enabled:        true,
-						MinAvailable:   new(intstr.FromInt32(1)),
-						MaxUnavailable: new(intstr.FromInt32(1)),
-					}
-				},
-			},
-			{
-				name: "ProxyProtocol enabled without allowedAddresses",
-				mutate: func(s *v1.SSHGatewaySpec) {
-					s.ProxyProtocol = &v1.SSHGatewayProxyProtocolSpec{Enabled: true}
-				},
-			},
-			{
-				name: "Audit enabled with neither PVC nor emptyDir",
-				mutate: func(s *v1.SSHGatewaySpec) {
-					s.Audit = &v1.SSHGatewayAuditSpec{Enabled: true}
-				},
-			},
-			{
-				name: "loadBalancerSourceRanges on ClusterIP",
-				mutate: func(s *v1.SSHGatewaySpec) {
-					s.ServiceType = corev1.ServiceTypeClusterIP
-					s.LoadBalancerSourceRanges = []string{testCIDR10}
-				},
-			},
-			{
-				name: "metrics port equals listener port",
-				mutate: func(s *v1.SSHGatewaySpec) {
-					s.Listeners[0].Port = 9000
-					s.Metrics = &v1.SSHGatewayMetricsSpec{Enabled: true}
-				},
-			},
-			{
-				name:   "externalHost with space",
-				mutate: func(s *v1.SSHGatewaySpec) { s.ExternalHost = "ssh example.com" },
-			},
-		}
-
-		for i, tc := range gwCases {
-			cand := sshGatewayObject(fmt.Sprintf("cel-gw-%d", i))
-			tc.mutate(&cand.Spec)
-			createErr := k8sClient.Create(ctx, cand)
-			if createErr == nil {
-				_ = k8sClient.Delete(ctx, cand)
-			}
-			if !apierrors.IsInvalid(createErr) {
-				t.Fatalf("expected CEL Invalid for %s, got: %v", tc.name, createErr)
-			}
-		}
-
-		const celNS = "feat-ns-cel"
-		ensureTestNamespace(t, celNS)
-		routeCases := []struct {
-			name string
-			rule v1.SSHRouteRule
-		}{
-			{
-				name: "missing both authorizedKeys and authorizedKeysFrom",
-				rule: v1.SSHRouteRule{
-					Matches:     []v1.SSHRouteMatch{{Username: "cel-u1"}},
-					BackendRefs: []v1.SSHBackendRef{{Name: testBackendSvc, Username: testBackendUser}},
-				},
-			},
-			{
-				name: "duplicate usernames in single rule",
-				rule: v1.SSHRouteRule{
-					Matches:        []v1.SSHRouteMatch{{Username: "dup-u"}, {Username: "dup-u"}},
-					AuthorizedKeys: []string{pub},
-					BackendRefs:    []v1.SSHBackendRef{{Name: testBackendSvc, Username: testBackendUser}},
-				},
-			},
-		}
-
-		for i, tc := range routeCases {
-			cand := &v1.SSHRoute{
-				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cel-route-%d", i), Namespace: celNS},
-				Spec: v1.SSHRouteSpec{
-					ParentRefs: []v1.ParentReference{{Name: sshGatewayName}},
-					Rules:      []v1.SSHRouteRule{tc.rule},
-				},
-			}
-			createErr := k8sClient.Create(ctx, cand)
-			if createErr == nil {
-				_ = k8sClient.Delete(ctx, cand)
-			}
-			if !apierrors.IsInvalid(createErr) {
-				t.Fatalf("expected CEL Invalid for %s, got: %v", tc.name, createErr)
-			}
-		}
-	})
-
-	t.Run("tracks attachedRoutes, preserves foreign Service annotations, and creates PDB and NetworkPolicy", func(t *testing.T) {
-		const (
-			gwName  = "feat-bugfix"
-			ns      = "feat-ns-bugfix"
-			svcName = "bf-svc"
-			annKeep = "custom.io/keep"
-		)
-		ensureTestNamespace(t, ns)
-		createBackendInNS(t, ns, svcName)
-		_, pub, err := sshgateway.GenerateEd25519()
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		gw := sshGatewayObject(gwName)
-		gw.Spec.Replicas = new(int32(2))
-		gw.Spec.ServiceType = corev1.ServiceTypeNodePort
-		gw.Spec.ServiceAnnotations = map[string]string{annKeep: "v1"}
-		gw.Spec.ExternalHost = testExtHost
-		gw.Spec.NetworkPolicy = &v1.SSHGatewayNetworkPolicySpec{Enabled: true}
-		if err := k8sClient.Create(ctx, gw); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, gw)) })
-
-		mkRoute := func(name, user, backend string, disabled bool) {
-			r := &v1.SSHRoute{
-				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
-				Spec: v1.SSHRouteSpec{
-					ParentRefs: []v1.ParentReference{{Name: gwName}},
-					Disabled:   disabled,
-					Rules: []v1.SSHRouteRule{{
-						Matches:        []v1.SSHRouteMatch{{Username: user}},
-						AuthorizedKeys: []string{pub},
-						BackendRefs:    []v1.SSHBackendRef{{Name: backend, Username: testBackendUser}},
-					}},
-				},
-			}
-			if err := k8sClient.Create(ctx, r); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, r)) })
-		}
-
-		mkRoute("bf-a-ok", "bf-u1", svcName, false)
-		eventually(t, func() error {
-			c := findRouteParentCondition(ns, "bf-a-ok", v1.SSHConditionAccepted)
-			if c == nil || c.Reason != v1.SSHReasonAccepted {
-				return fmt.Errorf("bf-a-ok Accepted=%+v", c)
-			}
-			return nil
-		})
-		mkRoute("bf-z-conflict", "bf-u1", svcName, false)
-		mkRoute("bf-missing", "bf-u-miss", "missing-svc", false)
-		mkRoute("bf-disabled", "bf-u-dis", svcName, true)
-
-		gwResKey := client.ObjectKey{Namespace: configNamespace, Name: naming.SSHGatewayName(gwName)}
-		eventually(t, func() error {
-			gotGW := &v1.SSHGateway{}
-			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), gotGW); err != nil {
-				return err
-			}
-			if len(gotGW.Status.Listeners) != 1 || gotGW.Status.Listeners[0].AttachedRoutes != 1 {
-				return fmt.Errorf("listeners=%+v", gotGW.Status.Listeners)
-			}
-			if !slices.Contains(gotGW.Status.Addresses, testExtHostAddr) {
-				return fmt.Errorf("addresses=%v", gotGW.Status.Addresses)
-			}
-			pdb := &policyv1.PodDisruptionBudget{}
-			if err := k8sClient.Get(ctx, gwResKey, pdb); err != nil {
-				return err
-			}
-			np := &networkingv1.NetworkPolicy{}
-			if err := k8sClient.Get(ctx, gwResKey, np); err != nil {
-				return err
-			}
-			return nil
-		})
-
-		svc := &corev1.Service{}
-		if err := k8sClient.Get(ctx, gwResKey, svc); err != nil {
-			t.Fatal(err)
-		}
-		origSvc := svc.DeepCopy()
-		svc.Annotations[testForeignLBAnn] = testForeignLBPool
-		if err := k8sClient.Patch(ctx, svc, client.MergeFrom(origSvc)); err != nil {
-			t.Fatal(err)
-		}
-		if err := k8sClient.Get(ctx, gwResKey, svc); err != nil {
-			t.Fatal(err)
-		}
-		stableRV := svc.ResourceVersion
-
-		deploy := &appsv1.Deployment{}
-		if err := k8sClient.Get(ctx, gwResKey, deploy); err != nil {
-			t.Fatal(err)
-		}
-		stableDeployRV := deploy.ResourceVersion
-
-		mkRoute("bf-ok-2", "bf-u2", svcName, false)
-		eventually(t, func() error {
-			gotGW := &v1.SSHGateway{}
-			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), gotGW); err != nil {
-				return err
-			}
-			if len(gotGW.Status.Listeners) != 1 || gotGW.Status.Listeners[0].AttachedRoutes != 2 {
-				return fmt.Errorf("attachedRoutes=%+v", gotGW.Status.Listeners)
-			}
-			return nil
-		})
-
-		if err := k8sClient.Get(ctx, gwResKey, svc); err != nil {
-			t.Fatal(err)
-		}
-		if svc.ResourceVersion != stableRV || svc.Annotations[testForeignLBAnn] != testForeignLBPool {
-			t.Fatalf("Service was unexpectedly rewritten or lost foreign annotation")
-		}
-		if err := k8sClient.Get(ctx, gwResKey, deploy); err != nil {
-			t.Fatal(err)
-		}
-		if deploy.ResourceVersion != stableDeployRV {
-			t.Fatalf("Deployment was unexpectedly rewritten on route-only change")
-		}
-	})
-
-	t.Run("enforces cross-namespace SSHReferenceGrant and authorizedKeysFrom ConfigMap", func(t *testing.T) {
-		const (
-			routeNS = "feat-grant-from"
-			svcNS   = "feat-grant-to"
-		)
-		ensureTestNamespace(t, routeNS)
-		ensureTestNamespace(t, svcNS)
-		createBackendInNS(t, svcNS, "shared-sshd")
-		_, pub, err := sshgateway.GenerateEd25519()
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		cm := &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: routeNS,
-				Name:      "team-keys",
-				Labels:    map[string]string{naming.LabelAuthorizedKeys: boolTrueString},
-			},
-			Data: map[string]string{sshgateway.DefaultAuthorizedKeysDataKey: pub + "\n"},
-		}
-		if err := k8sClient.Create(ctx, cm); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, cm)) })
-
-		route := &v1.SSHRoute{
-			ObjectMeta: metav1.ObjectMeta{Namespace: routeNS, Name: "cross-route"},
-			Spec: v1.SSHRouteSpec{
-				ParentRefs: []v1.ParentReference{{Name: sshGatewayName}},
-				Rules: []v1.SSHRouteRule{{
-					Matches: []v1.SSHRouteMatch{{Username: "cross-alice"}},
-					AuthorizedKeysFrom: []v1.SSHAuthorizedKeysSource{{
-						ConfigMapRef: &v1.SSHObjectKeySelector{Name: cm.Name},
-					}},
-					BackendRefs: []v1.SSHBackendRef{{
-						Name:      "shared-sshd",
-						Namespace: new(svcNS),
-						Username:  testBackendUser,
-					}},
-				}},
-			},
-		}
-		if err := k8sClient.Create(ctx, route); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, route)) })
-
-		eventually(t, func() error {
-			c := findRouteParentCondition(routeNS, route.Name, v1.SSHConditionResolvedRefs)
-			if c == nil || c.Reason != v1.SSHReasonRefNotPermitted {
-				return fmt.Errorf("ResolvedRefs=%+v, want RefNotPermitted", c)
-			}
-			return nil
-		})
-
-		grant := &v1.SSHReferenceGrant{
-			ObjectMeta: metav1.ObjectMeta{Namespace: svcNS, Name: "allow-from"},
-			Spec: v1.SSHReferenceGrantSpec{
-				From: []v1.SSHReferenceGrantFrom{{
-					Group: v1.GroupVersion.Group, Kind: kindSSHRoute, Namespace: routeNS,
-				}},
-				To: []v1.SSHReferenceGrantTo{{
-					Group: "", Kind: kindService, Name: new("shared-sshd"),
-				}},
-			},
-		}
-		if err := k8sClient.Create(ctx, grant); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, grant)) })
-
-		eventually(t, func() error {
-			c := findRouteParentCondition(routeNS, route.Name, v1.SSHConditionResolvedRefs)
-			if c == nil || c.Reason != v1.SSHReasonResolvedRefs {
-				return fmt.Errorf("ResolvedRefs=%+v, want ResolvedRefs", c)
-			}
-			_, _, found, err := lookupGatewayUser(sshGatewayName, "cross-alice")
-			if err != nil {
-				return err
-			}
-			if !found {
-				return fmt.Errorf("cross-alice not yet in binary shard")
-			}
-			return nil
-		})
-	})
-
-	t.Run("expires routes automatically and updates ExpiresAtUnix", func(t *testing.T) {
-		const expNS = "feat-expiry"
-		ensureTestNamespace(t, expNS)
-		createBackendInNS(t, expNS, "exp-svc")
-		_, pub, err := sshgateway.GenerateEd25519()
-		if err != nil {
-			t.Fatal(err)
-		}
-		expAt := time.Now().Add(3 * time.Second).UTC().Truncate(time.Second)
-		route := &v1.SSHRoute{
-			ObjectMeta: metav1.ObjectMeta{Namespace: expNS, Name: "exp-route"},
-			Spec: v1.SSHRouteSpec{
-				ParentRefs: []v1.ParentReference{{Name: sshGatewayName}},
-				ExpiresAt:  &metav1.Time{Time: expAt},
-				Rules: []v1.SSHRouteRule{{
-					Matches:        []v1.SSHRouteMatch{{Username: "exp-alice"}},
-					AuthorizedKeys: []string{pub},
-					BackendRefs:    []v1.SSHBackendRef{{Name: "exp-svc", Username: testBackendUser}},
-				}},
-			},
-		}
-		if err := k8sClient.Create(ctx, route); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, route)) })
-
-		eventually(t, func() error {
-			c := findRouteParentCondition(expNS, route.Name, v1.SSHConditionAccepted)
-			if c == nil || c.Reason != v1.SSHReasonExpired {
-				return fmt.Errorf("Accepted=%+v, want Expired", c)
-			}
-			return nil
-		})
-	})
+	t.Run("enforces CRD CEL admission validation on SSHGateway and SSHRoute", testFeatureCELAdmission)
+	t.Run("tracks attachedRoutes, preserves foreign Service annotations, and creates PDB and NetworkPolicy",
+		testFeatureAttachedRoutesAndDrift)
+	t.Run("enforces cross-namespace SSHReferenceGrant and authorizedKeysFrom ConfigMap",
+		testFeatureReferenceGrantAndAuthKeysFrom)
+	t.Run("expires routes automatically and updates ExpiresAtUnix", testFeatureRouteExpiry)
 
 	_ = updateGatewaySpec
+}
+
+func testFeatureCELAdmission(t *testing.T) {
+	_, pub, err := sshgateway.GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	testFeatureCELGatewayCases(t)
+	testFeatureCELRouteCases(t, pub)
+}
+
+func testFeatureCELGatewayCases(t *testing.T) {
+	t.Helper()
+	gwCases := []struct {
+		name   string
+		mutate func(*v1.SSHGatewaySpec)
+	}{
+		{
+			name: "RouteNamespaces Selector without selector",
+			mutate: func(s *v1.SSHGatewaySpec) {
+				s.Listeners[0].AllowedRoutes = &v1.AllowedRoutes{
+					Namespaces: &v1.RouteNamespaces{From: v1.RouteNamespacesSelector},
+				}
+			},
+		},
+		{
+			name: "PDB with both minAvailable and maxUnavailable",
+			mutate: func(s *v1.SSHGatewaySpec) {
+				s.PodDisruptionBudget = &v1.SSHGatewayPDBSpec{
+					Enabled:        true,
+					MinAvailable:   new(intstr.FromInt32(1)),
+					MaxUnavailable: new(intstr.FromInt32(1)),
+				}
+			},
+		},
+		{
+			name: "ProxyProtocol enabled without allowedAddresses",
+			mutate: func(s *v1.SSHGatewaySpec) {
+				s.ProxyProtocol = &v1.SSHGatewayProxyProtocolSpec{Enabled: true}
+			},
+		},
+		{
+			name: "Audit enabled with neither PVC nor emptyDir",
+			mutate: func(s *v1.SSHGatewaySpec) {
+				s.Audit = &v1.SSHGatewayAuditSpec{Enabled: true}
+			},
+		},
+		{
+			name: "loadBalancerSourceRanges on ClusterIP",
+			mutate: func(s *v1.SSHGatewaySpec) {
+				s.ServiceType = corev1.ServiceTypeClusterIP
+				s.LoadBalancerSourceRanges = []string{testCIDR10}
+			},
+		},
+		{
+			name: "metrics port equals listener port",
+			mutate: func(s *v1.SSHGatewaySpec) {
+				s.Listeners[0].Port = 9000
+				s.Metrics = &v1.SSHGatewayMetricsSpec{Enabled: true}
+			},
+		},
+		{
+			name:   "externalHost with space",
+			mutate: func(s *v1.SSHGatewaySpec) { s.ExternalHost = "ssh example.com" },
+		},
+	}
+
+	for i, tc := range gwCases {
+		cand := sshGatewayObject(fmt.Sprintf("cel-gw-%d", i))
+		tc.mutate(&cand.Spec)
+		createErr := k8sClient.Create(ctx, cand)
+		if createErr == nil {
+			_ = k8sClient.Delete(ctx, cand)
+		}
+		if !apierrors.IsInvalid(createErr) {
+			t.Fatalf("expected CEL Invalid for %s, got: %v", tc.name, createErr)
+		}
+	}
+}
+
+func testFeatureCELRouteCases(t *testing.T, pub string) {
+	t.Helper()
+	const celNS = "feat-ns-cel"
+	ensureTestNamespace(t, celNS)
+	routeCases := []struct {
+		name string
+		rule v1.SSHRouteRule
+	}{
+		{
+			name: "missing both authorizedKeys and authorizedKeysFrom",
+			rule: v1.SSHRouteRule{
+				Matches:     []v1.SSHRouteMatch{{Username: "cel-u1"}},
+				BackendRefs: []v1.SSHBackendRef{{Name: testBackendSvc, Username: testBackendUser}},
+			},
+		},
+		{
+			name: "duplicate usernames in single rule",
+			rule: v1.SSHRouteRule{
+				Matches:        []v1.SSHRouteMatch{{Username: "dup-u"}, {Username: "dup-u"}},
+				AuthorizedKeys: []string{pub},
+				BackendRefs:    []v1.SSHBackendRef{{Name: testBackendSvc, Username: testBackendUser}},
+			},
+		},
+	}
+
+	for i, tc := range routeCases {
+		cand := &v1.SSHRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cel-route-%d", i), Namespace: celNS},
+			Spec: v1.SSHRouteSpec{
+				ParentRefs: []v1.ParentReference{{Name: sshGatewayName}},
+				Rules:      []v1.SSHRouteRule{tc.rule},
+			},
+		}
+		createErr := k8sClient.Create(ctx, cand)
+		if createErr == nil {
+			_ = k8sClient.Delete(ctx, cand)
+		}
+		if !apierrors.IsInvalid(createErr) {
+			t.Fatalf("expected CEL Invalid for %s, got: %v", tc.name, createErr)
+		}
+	}
+}
+
+func createFeatureBugfixRoute(t *testing.T, name, user, backend, pub string, disabled bool) {
+	t.Helper()
+	r := &v1.SSHRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: featureBugfixNS},
+		Spec: v1.SSHRouteSpec{
+			ParentRefs: []v1.ParentReference{{Name: featureBugfixGWName}},
+			Disabled:   disabled,
+			Rules: []v1.SSHRouteRule{{
+				Matches:        []v1.SSHRouteMatch{{Username: user}},
+				AuthorizedKeys: []string{pub},
+				BackendRefs:    []v1.SSHBackendRef{{Name: backend, Username: testBackendUser}},
+			}},
+		},
+	}
+	if err := k8sClient.Create(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, r)) })
+}
+
+func testFeatureAttachedRoutesAndDrift(t *testing.T) {
+	const annKeep = "custom.io/keep"
+	ensureTestNamespace(t, featureBugfixNS)
+	createBackendInNS(t, featureBugfixNS, featureBugfixSvcName)
+	_, pub, err := sshgateway.GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gw := sshGatewayObject(featureBugfixGWName)
+	gw.Spec.Replicas = new(int32(2))
+	gw.Spec.ServiceType = corev1.ServiceTypeNodePort
+	gw.Spec.ServiceAnnotations = map[string]string{annKeep: "v1"}
+	gw.Spec.ExternalHost = testExtHost
+	gw.Spec.NetworkPolicy = &v1.SSHGatewayNetworkPolicySpec{Enabled: true}
+	if err := k8sClient.Create(ctx, gw); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, gw)) })
+
+	createFeatureBugfixRoute(t, "bf-a-ok", "bf-u1", featureBugfixSvcName, pub, false)
+	eventually(t, func() error {
+		c := findRouteParentCondition(featureBugfixNS, "bf-a-ok", v1.SSHConditionAccepted)
+		if c == nil || c.Reason != v1.SSHReasonAccepted {
+			return fmt.Errorf("bf-a-ok Accepted=%+v", c)
+		}
+		return nil
+	})
+	createFeatureBugfixRoute(t, "bf-z-conflict", "bf-u1", featureBugfixSvcName, pub, false)
+	createFeatureBugfixRoute(t, "bf-missing", "bf-u-miss", "missing-svc", pub, false)
+	createFeatureBugfixRoute(t, "bf-disabled", "bf-u-dis", featureBugfixSvcName, pub, true)
+
+	gwResKey := client.ObjectKey{Namespace: configNamespace, Name: naming.SSHGatewayName(featureBugfixGWName)}
+	assertFeatureGatewayPDBAndNetPol(t, gw, gwResKey)
+	assertFeatureServiceAndDeploymentStable(t, gw, gwResKey, pub)
+}
+
+func assertFeatureGatewayPDBAndNetPol(t *testing.T, gw *v1.SSHGateway, gwResKey client.ObjectKey) {
+	t.Helper()
+	eventually(t, func() error {
+		gotGW := &v1.SSHGateway{}
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), gotGW); err != nil {
+			return err
+		}
+		if len(gotGW.Status.Listeners) != 1 || gotGW.Status.Listeners[0].AttachedRoutes != 1 {
+			return fmt.Errorf("listeners=%+v", gotGW.Status.Listeners)
+		}
+		if !slices.Contains(gotGW.Status.Addresses, testExtHostAddr) {
+			return fmt.Errorf("addresses=%v", gotGW.Status.Addresses)
+		}
+		pdb := &policyv1.PodDisruptionBudget{}
+		if err := k8sClient.Get(ctx, gwResKey, pdb); err != nil {
+			return err
+		}
+		np := &networkingv1.NetworkPolicy{}
+		if err := k8sClient.Get(ctx, gwResKey, np); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+func assertFeatureServiceAndDeploymentStable(t *testing.T, gw *v1.SSHGateway, gwResKey client.ObjectKey, pub string) {
+	t.Helper()
+	svc := &corev1.Service{}
+	if err := k8sClient.Get(ctx, gwResKey, svc); err != nil {
+		t.Fatal(err)
+	}
+	origSvc := svc.DeepCopy()
+	svc.Annotations[testForeignLBAnn] = testForeignLBPool
+	if err := k8sClient.Patch(ctx, svc, client.MergeFrom(origSvc)); err != nil {
+		t.Fatal(err)
+	}
+	if err := k8sClient.Get(ctx, gwResKey, svc); err != nil {
+		t.Fatal(err)
+	}
+	stableRV := svc.ResourceVersion
+
+	deploy := &appsv1.Deployment{}
+	if err := k8sClient.Get(ctx, gwResKey, deploy); err != nil {
+		t.Fatal(err)
+	}
+	stableDeployRV := deploy.ResourceVersion
+
+	createFeatureBugfixRoute(t, "bf-ok-2", "bf-u2", featureBugfixSvcName, pub, false)
+	eventually(t, func() error {
+		gotGW := &v1.SSHGateway{}
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), gotGW); err != nil {
+			return err
+		}
+		if len(gotGW.Status.Listeners) != 1 || gotGW.Status.Listeners[0].AttachedRoutes != 2 {
+			return fmt.Errorf("attachedRoutes=%+v", gotGW.Status.Listeners)
+		}
+		return nil
+	})
+
+	if err := k8sClient.Get(ctx, gwResKey, svc); err != nil {
+		t.Fatal(err)
+	}
+	if svc.ResourceVersion != stableRV || svc.Annotations[testForeignLBAnn] != testForeignLBPool {
+		t.Fatalf("Service was unexpectedly rewritten or lost foreign annotation")
+	}
+	if err := k8sClient.Get(ctx, gwResKey, deploy); err != nil {
+		t.Fatal(err)
+	}
+	if deploy.ResourceVersion != stableDeployRV {
+		t.Fatalf("Deployment was unexpectedly rewritten on route-only change")
+	}
+}
+
+func testFeatureReferenceGrantAndAuthKeysFrom(t *testing.T) {
+	const (
+		routeNS = "feat-grant-from"
+		svcNS   = "feat-grant-to"
+	)
+	ensureTestNamespace(t, routeNS)
+	ensureTestNamespace(t, svcNS)
+	createBackendInNS(t, svcNS, "shared-sshd")
+	_, pub, err := sshgateway.GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: routeNS,
+			Name:      "team-keys",
+			Labels:    map[string]string{naming.LabelAuthorizedKeys: boolTrueString},
+		},
+		Data: map[string]string{sshgateway.DefaultAuthorizedKeysDataKey: pub + "\n"},
+	}
+	if err := k8sClient.Create(ctx, cm); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, cm)) })
+
+	route := &v1.SSHRoute{
+		ObjectMeta: metav1.ObjectMeta{Namespace: routeNS, Name: "cross-route"},
+		Spec: v1.SSHRouteSpec{
+			ParentRefs: []v1.ParentReference{{Name: sshGatewayName}},
+			Rules: []v1.SSHRouteRule{{
+				Matches: []v1.SSHRouteMatch{{Username: "cross-alice"}},
+				AuthorizedKeysFrom: []v1.SSHAuthorizedKeysSource{{
+					ConfigMapRef: &v1.SSHObjectKeySelector{Name: cm.Name},
+				}},
+				BackendRefs: []v1.SSHBackendRef{{
+					Name:      "shared-sshd",
+					Namespace: new(svcNS),
+					Username:  testBackendUser,
+				}},
+			}},
+		},
+	}
+	if err := k8sClient.Create(ctx, route); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, route)) })
+
+	eventually(t, func() error {
+		c := findRouteParentCondition(routeNS, route.Name, v1.SSHConditionResolvedRefs)
+		if c == nil || c.Reason != v1.SSHReasonRefNotPermitted {
+			return fmt.Errorf("ResolvedRefs=%+v, want RefNotPermitted", c)
+		}
+		return nil
+	})
+
+	grant := &v1.SSHReferenceGrant{
+		ObjectMeta: metav1.ObjectMeta{Namespace: svcNS, Name: "allow-from"},
+		Spec: v1.SSHReferenceGrantSpec{
+			From: []v1.SSHReferenceGrantFrom{{
+				Group: v1.GroupVersion.Group, Kind: kindSSHRoute, Namespace: routeNS,
+			}},
+			To: []v1.SSHReferenceGrantTo{{
+				Group: "", Kind: kindService, Name: new("shared-sshd"),
+			}},
+		},
+	}
+	if err := k8sClient.Create(ctx, grant); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, grant)) })
+
+	eventually(t, func() error {
+		c := findRouteParentCondition(routeNS, route.Name, v1.SSHConditionResolvedRefs)
+		if c == nil || c.Reason != v1.SSHReasonResolvedRefs {
+			return fmt.Errorf("ResolvedRefs=%+v, want ResolvedRefs", c)
+		}
+		_, _, found, err := lookupGatewayUser("cross-alice")
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("cross-alice not yet in binary shard")
+		}
+		return nil
+	})
+}
+
+func testFeatureRouteExpiry(t *testing.T) {
+	const expNS = "feat-expiry"
+	ensureTestNamespace(t, expNS)
+	createBackendInNS(t, expNS, "exp-svc")
+	_, pub, err := sshgateway.GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expAt := time.Now().Add(3 * time.Second).UTC().Truncate(time.Second)
+	route := &v1.SSHRoute{
+		ObjectMeta: metav1.ObjectMeta{Namespace: expNS, Name: "exp-route"},
+		Spec: v1.SSHRouteSpec{
+			ParentRefs: []v1.ParentReference{{Name: sshGatewayName}},
+			ExpiresAt:  &metav1.Time{Time: expAt},
+			Rules: []v1.SSHRouteRule{{
+				Matches:        []v1.SSHRouteMatch{{Username: "exp-alice"}},
+				AuthorizedKeys: []string{pub},
+				BackendRefs:    []v1.SSHBackendRef{{Name: "exp-svc", Username: testBackendUser}},
+			}},
+		},
+	}
+	if err := k8sClient.Create(ctx, route); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, route)) })
+
+	eventually(t, func() error {
+		c := findRouteParentCondition(expNS, route.Name, v1.SSHConditionAccepted)
+		if c == nil || c.Reason != v1.SSHReasonExpired {
+			return fmt.Errorf("Accepted=%+v, want Expired", c)
+		}
+		return nil
+	})
 }

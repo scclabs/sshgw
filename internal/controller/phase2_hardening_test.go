@@ -117,7 +117,7 @@ func TestPhase2_CrossGatewayOwnershipRejection(t *testing.T) {
 		SizeBytes:  3,
 		Data:       []byte("xyz"),
 	}
-	if _, err := r.reconcilePlannedConfigShard(testCtx, gwA, gwBName, &attemptShard); err == nil {
+	if err := r.reconcilePlannedConfigShard(testCtx, gwA, gwBName, &attemptShard); err == nil {
 		t.Fatal("reconcilePlannedConfigShard() hijacked foreign-owned ConfigMap")
 	}
 
@@ -257,7 +257,7 @@ func TestPhase2_CacheTransformHostKeyBoundAndConfigMapLabelCheck(t *testing.T) {
 	// Private key PEM in *-hostkey is strictly rejected (replaced with invalid sentinel).
 	outPrivObj, err := secTransform(&corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            "sshd-hostkey",
+			Name:            testSSHDHostKeyName,
 			Namespace:       testTenantNS,
 			Labels:          map[string]string{"unrelated": testDropValue, naming.LabelAuthorizedKeys: testAuthorizedKeysVal},
 			OwnerReferences: []metav1.OwnerReference{{Name: "parent-owner"}},
@@ -279,7 +279,7 @@ func TestPhase2_CacheTransformHostKeyBoundAndConfigMapLabelCheck(t *testing.T) {
 	// Public key in *-hostkey ConfigMap is preserved cleanly.
 	outPubObj, err := cmTransform(&corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "sshd-hostkey",
+			Name:      testSSHDHostKeyName,
 			Namespace: testTenantNS,
 			Labels:    map[string]string{naming.LabelHostKeys: boolTrueString},
 		},
@@ -942,7 +942,7 @@ func assertOrphanShardScaleCleanup(
 		SizeBytes:  len(partialBytes),
 		Data:       partialBytes,
 	}
-	if _, err := r.reconcilePlannedConfigShard(t.Context(), gw, shard1Key.Name, &partialShard); err != nil {
+	if err := r.reconcilePlannedConfigShard(t.Context(), gw, shard1Key.Name, &partialShard); err != nil {
 		t.Fatalf("reconcilePlannedConfigShard(partial) err = %v", err)
 	}
 	if stateCache.CanSkipOrphanShardList(gw.Name, 1) {
