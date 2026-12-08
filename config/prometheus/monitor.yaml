@@ -15,10 +15,13 @@ spec:
       scheme: https
       bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
       tlsConfig:
-        # For production, avoid insecureSkipVerify: true and enable config/prometheus/monitor_tls_patch.yaml
-        # together with config/default/cert_metrics_manager_patch.yaml so Prometheus verifies the server CA
-        # from the 'metrics-server-cert' Secret.
-        insecureSkipVerify: true
+        # Verify the server CA from 'metrics-server-cert' (aligned with Helm Chart TLS verification).
+        serverName: sshgw-controller-manager-metrics-service.sshgw-system.svc
+        insecureSkipVerify: false
+        ca:
+          secret:
+            name: metrics-server-cert
+            key: ca.crt
   selector:
     matchLabels:
       control-plane: controller-manager

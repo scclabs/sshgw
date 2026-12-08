@@ -60,6 +60,12 @@ jobs:
       - name: Lint Helm chart
         run: make helm-lint
 
+      - name: Verify standalone proxy dependency isolation
+        run: make verify-proxy-deps
+
+      - name: Verify docs, API GoDoc, and metrics consistency
+        run: make verify-doc-consistency
+
   image:
     name: Publish the operator image
     needs: verify
@@ -128,6 +134,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           KO_DOCKER_REPO: ghcr.io/scclabs/sshgw
+          GATEWAY_IMG: ghcr.io/scclabs/sshgw:${{ steps.version.outputs.version }}
         run: ko build --bare --sbom=none --platform=linux/amd64,linux/arm64 --tags "$VERSION" --image-label "org.opencontainers.image.source=https://github.com/scclabs/sshgw" ./cmd
 
   chart:
