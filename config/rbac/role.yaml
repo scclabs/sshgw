@@ -81,6 +81,13 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - pods
+  verbs:
+  - list
+  - patch
+- apiGroups:
+  - ""
+  resources:
   - secrets
   verbs:
   - create

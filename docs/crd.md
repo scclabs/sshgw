@@ -76,7 +76,7 @@ spec:
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `spec.replicas` | `1` | `sshgw-proxy` 副本数（1–32）。`replicas > 1` 时自动采用 `maxUnavailable: 0, maxSurge: 1` 零中断滚动更新。 |
+| `spec.replicas` | `1` | `sshgw-proxy` 副本数（1–128）。`replicas > 1` 时自动采用 `maxUnavailable: 0, maxSurge: 1` 零中断滚动更新。 |
 | `spec.resources` | `10m/32Mi` → `500m/128Mi` | `sshgw-proxy` 容器资源请求与限制。 |
 | `spec.podDisruptionBudget.enabled` | 见说明 | 显式设置 `enabled: true` 时创建 `PodDisruptionBudget`（`sshgw-<gateway>`）；当 `podDisruptionBudget` 整体省略且 `replicas > 1` 时，控制器也会自动创建默认 `minAvailable: 1` 的 PDB（`replicas <= 1` 时不自动创建，避免阻塞 `kubectl drain`）。 |
 | `spec.podDisruptionBudget.minAvailable` | 启用且两者未设时为 `1` | 整数或百分比；与 `maxUnavailable` 互斥（CEL 校验）。 |
@@ -141,6 +141,18 @@ spec:
 | `spec.audit.persistentVolumeClaimName` | 空 | 持久化录屏的 PVC 名（DNS 子域名，≤253）；多副本需 `ReadWriteMany` PVC。**CEL 校验**：启用时与 `emptyDir` 必须二选一。 |
 | `spec.audit.emptyDir` | `false` | 使用节点磁盘 `emptyDir` 暂存录屏（适合配合日志采集或测试）。**CEL 校验**：启用时与 `persistentVolumeClaimName` 必须二选一。 |
 | `spec.audit.emptyDirSizeLimit` | `256Mi` | `emptyDir: true` 时的容量上限（`Quantity`，CRD 默认 `256Mi`）。 |
+
+### 容量与上游连接复用
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `spec.connectionLimits.maxConnections` | `4096` | 单 Pod 并发下游 TCP 连接上限（1–262144），渲染为 `--max-connections`。调高时需同步调高 `spec.resources.limits.memory`：每个空闲代理连接约 `128Ki`，大流量传输会话最高约 `512Ki`。 |
+| `spec.connectionLimits.maxUnauthConnections` | `512` | 单 Pod 并发未认证握手上限（1–65536，不得超过 `maxConnections`）。 |
+| `spec.connectionLimits.maxUnauthPerIP` | `32` | 单来源 IP（IPv4 `/32`、IPv6 `/64`）并发未认证握手上限（1–4096，不得超过 `maxUnauthConnections`）。 |
+| `spec.connectionLimits.maxSessionsPerConnection` | `16` | 单条下游 SSH 连接上的并发 `session` 通道上限（1–256）。 |
+| `spec.upstreamMultiplexing.enabled` | `false` | 开启后，解析到相同后端地址、后端用户、固定主机公钥与网关身份密钥的会话共享已认证的上游 SSH 连接（只开 `session` 通道，上游主动通道一律拒绝，`hostkeys-00@openssh.com` 照常丢弃），适合 Git over SSH / Ansible 等高频短连接场景，可省去每次的上游 TCP + SSH 握手并避开后端 `sshd` 的 `MaxStartups` 限制。默认关闭以保持“每个客户端独占一条后端连接”的隔离语义（开启后后端日志中多个客户端会话共享同一条连接，`no-more-sessions@openssh.com` 仅在网关本地生效）。 |
+| `spec.upstreamMultiplexing.maxSessionsPerConnection` | `8` | 单条共享上游连接承载的并发会话上限（1–64），需小于后端 `sshd` 的 `MaxSessions`（OpenSSH 默认 `10`）。 |
+| `spec.upstreamMultiplexing.idleTimeout` | `60s` | 共享上游连接无会话持续该时长后关闭（`1s`–`1h`）。 |
 
 ## SSHRoute
 

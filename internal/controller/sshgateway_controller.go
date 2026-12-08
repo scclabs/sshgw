@@ -129,9 +129,13 @@ func (r *SSHGatewayReconciler) invalidateGatewayCache(gwName string) {
 	}
 }
 
-func (r *SSHGatewayReconciler) planShards(gwName string, plan sshgateway.Plan) ([]plannedShard, error) {
+func (r *SSHGatewayReconciler) planShards(
+	gwName string,
+	plan sshgateway.Plan,
+	hint shardPlanHint,
+) ([]plannedShard, error) {
 	if r.StateCache != nil {
-		return r.StateCache.PlanShardsCached(gwName, plan, sshgateway.DefaultMaxShardBytes)
+		return r.StateCache.planShardsHinted(gwName, plan, hint, sshgateway.DefaultMaxShardBytes)
 	}
 	return planShardsUncached(plan, sshgateway.DefaultMaxShardBytes)
 }
@@ -152,6 +156,7 @@ func (r *SSHGatewayReconciler) planShards(gwName string, plan sshgateway.Plan) (
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete,namespace=system
 // +kubebuilder:rbac:groups="",resources=services;configmaps,verbs=get;list;watch;create;update;patch;delete,namespace=system
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch,namespace=system
+// +kubebuilder:rbac:groups="",resources=pods,verbs=list;patch,namespace=system
 
 // Reconcile serves the SSHGateway in the gateway namespace and reconciles its
 // data-plane resources (Deployment, Services, sharded ConfigMaps, host key
@@ -368,7 +373,7 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1.SSHGateway) (
 	plan.GatewayDeniedCIDRs = cfg.deniedCIDRs
 	plan.GatewayRateLimit = cfg.rateLimit
 
-	shards, err := r.planShards(gw.Name, plan)
+	shards, err := r.planShards(gw.Name, plan, planRes.shardHint)
 	if err != nil {
 		if errors.Is(err, sshgateway.ErrConfigTooLarge) {
 			// Preserve Accepted=True and current serving state (Ready, Addresses,

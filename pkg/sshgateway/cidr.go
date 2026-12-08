@@ -3,7 +3,6 @@ package sshgateway
 import (
 	"cmp"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/binary"
 	"math"
 	"net/netip"
@@ -313,9 +312,21 @@ func (k KeySet) ContainsDigest(digest [32]byte) bool {
 		_, ok := k.index[digest]
 		return ok
 	}
-	matched := 0
+	d0 := binary.LittleEndian.Uint64(digest[0:8])
+	d1 := binary.LittleEndian.Uint64(digest[8:16])
+	d2 := binary.LittleEndian.Uint64(digest[16:24])
+	d3 := binary.LittleEndian.Uint64(digest[24:32])
+	var matched uint64
 	for i := range k.inline {
-		matched |= subtle.ConstantTimeCompare(k.inline[i][:], digest[:])
+		e := &k.inline[i]
+		diff := (binary.LittleEndian.Uint64(e[0:8]) ^ d0) |
+			(binary.LittleEndian.Uint64(e[8:16]) ^ d1) |
+			(binary.LittleEndian.Uint64(e[16:24]) ^ d2) |
+			(binary.LittleEndian.Uint64(e[24:32]) ^ d3)
+		// isZero is 1 when diff == 0 and 0 otherwise, without branching on
+		// secret-dependent data.
+		isZero := ((diff | -diff) >> 63) ^ 1
+		matched |= isZero
 	}
 	return matched == 1
 }

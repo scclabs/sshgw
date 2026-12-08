@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -47,7 +46,6 @@ const (
 	sshReqHostkeysProve  = "hostkeys-prove-00@openssh.com"
 	sshChannelSession    = "session"
 
-	permExtBackend   = "sshgw-backend"
 	permExtKeySHA256 = "sshgw-key-sha256"
 
 	connTrackerShards   = 64
@@ -101,6 +99,8 @@ type ServerConfig struct {
 	MaxConnections       int
 	MaxUnauthConnections int
 	MaxUnauthPerIP       int
+	MaxSessionsPerConn   int
+	UpstreamMux          UpstreamMuxConfig
 	BannerText           string
 	ProxyProtocol        ProxyProtocolConfig
 	FailToBan            FailToBanConfig
@@ -176,6 +176,7 @@ type Server struct {
 	unauthPerIP *UnauthLimiter
 	audit       *AuditManager
 	store       *Store
+	upstreams   *upstreamPool
 	proxyProto  compiledProxyProtocol
 	banner      string
 	dialer      net.Dialer
@@ -226,6 +227,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.MaxUnauthPerIP <= 0 {
 		cfg.MaxUnauthPerIP = min(defaultMaxUnauthPerIP, cfg.MaxUnauthConnections)
 	}
+	if cfg.MaxSessionsPerConn <= 0 {
+		cfg.MaxSessionsPerConn = defaultMaxSessionsPerConn
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -257,7 +261,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	})
 	hardCtx, hardCancel := context.WithCancel(context.Background())
 
-	return &Server{
+	s := &Server{
 		cfg:         cfg,
 		logger:      cfg.Logger,
 		metrics:     metrics,
@@ -277,7 +281,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		conns:      newConnTracker(),
 		hardCtx:    hardCtx,
 		hardCancel: hardCancel,
-	}, nil
+	}
+	if cfg.UpstreamMux.Enabled {
+		s.upstreams = newUpstreamPool(s, cfg.UpstreamMux)
+	}
+	return s, nil
 }
 
 // Store returns the underlying hot-reloading Store.
@@ -490,6 +498,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			<-drained
 		}
 
+		if s.upstreams != nil {
+			s.upstreams.closeAll()
+		}
 		if storeDone != nil {
 			<-storeDone
 		}
@@ -663,6 +674,21 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 		return
 	}
 
+	if s.upstreams != nil {
+		// Multiplexed mode: upstream session channels are opened lazily on
+		// shared pooled connections; downstream teardown never closes them.
+		s.metrics.ActiveSessions.Inc()
+		defer s.metrics.ActiveSessions.Dec()
+		s.logger.Info("Established proxied SSH session",
+			"user", downConn.User(),
+			"clientIP", clientIP.String(),
+			"backend", route.Backend,
+			"backendUser", route.BackendUser,
+			"upstreamMux", true)
+		s.bridgeConnections(downConn, downChans, downReqs, routeOpener{pool: s.upstreams, route: route}, nil)
+		return
+	}
+
 	upConn, rawUpConn, upChans, upReqs, err := s.dialUpstream(route, shardIdx)
 	if err != nil {
 		s.logger.Warn("Failed to connect to upstream SSH backend",
@@ -683,7 +709,17 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 		"backend", route.Backend,
 		"backendUser", route.BackendUser)
 
-	s.bridgeConnections(downConn, downChans, downReqs, upConn, upChans, upReqs)
+	// One goroutine serves upstream control traffic (channel rejects + global
+	// requests); when the upstream transport closes, tear down the downstream.
+	upCtrlDone := make(chan struct{})
+	go func() {
+		defer close(upCtrlDone)
+		serveUpstreamControl(upChans, upReqs)
+		_ = downConn.Close()
+	}()
+	s.bridgeConnections(downConn, downChans, downReqs, dedicatedUpstream{conn: upConn}, upConn)
+	_ = upConn.Close()
+	<-upCtrlDone
 }
 
 // authorizeAuthAttempt enforces fail-closed 3-layer CIDR access control
@@ -734,17 +770,17 @@ func (s *Server) authenticateDownstream(
 			return nil, errors.New("ssh certificates are not permitted")
 		}
 		keyDigest := sha256.Sum256(key.Marshal())
-		route, reason, evalErr := s.authorizeAuthAttempt(meta.User(), clientIP, keyDigest)
+		_, reason, evalErr := s.authorizeAuthAttempt(meta.User(), clientIP, keyDigest)
 		if evalErr != nil {
 			lastReason = reason
 			return nil, evalErr
 		}
 		lastReason = authResultSuccess
+		// Bind the raw digest to x/crypto's per-key cached Permissions so
+		// post-auth re-verification uses the key that actually signed, never
+		// the last probed key.
 		return &ssh.Permissions{
-			Extensions: map[string]string{
-				permExtBackend:   route.Backend,
-				permExtKeySHA256: hex.EncodeToString(keyDigest[:]),
-			},
+			Extensions: map[string]string{permExtKeySHA256: string(keyDigest[:])},
 		}, nil
 	}
 	if s.banner != "" {
@@ -788,14 +824,11 @@ func parsePermissionsKeyDigest(perms *ssh.Permissions) ([32]byte, bool) {
 	if perms == nil || perms.Extensions == nil {
 		return dig, false
 	}
-	rawHex := perms.Extensions[permExtKeySHA256]
-	if len(rawHex) != 64 {
+	raw, ok := perms.Extensions[permExtKeySHA256]
+	if !ok || len(raw) != len(dig) {
 		return dig, false
 	}
-	n, err := hex.Decode(dig[:], []byte(rawHex))
-	if err != nil || n != 32 {
-		return dig, false
-	}
+	copy(dig[:], raw)
 	return dig, true
 }
 
@@ -876,52 +909,25 @@ func (s *Server) dialUpstream(
 	return upConn, rawUpConn, upChans, upReqs, nil
 }
 
+// bridgeConnections serves one authenticated downstream connection: it answers
+// downstream global requests on a single goroutine and bridges each permitted
+// "session" channel through up. upConn is the dedicated upstream connection in
+// 1:1 mode and nil in multiplexed mode (where shared upstream connections must
+// never be closed or receive no-more-sessions on behalf of one client).
 func (s *Server) bridgeConnections(
 	downConn *ssh.ServerConn,
 	downChans <-chan ssh.NewChannel,
 	downReqs <-chan *ssh.Request,
+	up upstreamSessionOpener,
 	upConn ssh.Conn,
-	upChans <-chan ssh.NewChannel,
-	upReqs <-chan *ssh.Request,
 ) {
-	var wg sync.WaitGroup
 	var noMoreSessions atomic.Bool
 
-	// Reject all server-initiated channels from upstream (disables remote forwarding,
-	// x11, agent). Closing downConn when upChans closes tears down the opposite side
-	// without dedicating a separate upConn.Wait goroutine.
-	wg.Go(func() {
-		for newCh := range upChans {
-			_ = newCh.Reject(ssh.Prohibited, "upstream-initiated channels are disabled")
-		}
-		_ = downConn.Close()
-	})
-
-	// Handle upstream global requests: drop hostkeys-00@openssh.com and
-	// hostkeys-prove-00@openssh.com so backend host keys never leak to clients,
-	// answer keepalives, reject everything else.
-	wg.Go(func() {
-		for req := range upReqs {
-			switch req.Type {
-			case sshReqHostkeys, sshReqHostkeysProve:
-				if req.WantReply {
-					_ = req.Reply(false, nil)
-				}
-			case sshReqKeepalive:
-				if req.WantReply {
-					_ = req.Reply(true, nil)
-				}
-			default:
-				if req.WantReply {
-					_ = req.Reply(false, nil)
-				}
-			}
-		}
-	})
-
-	// Handle downstream global requests: allow keepalive and local+upstream
-	// no-more-sessions (empty payload only); reject tcpip-forward and everything else.
-	wg.Go(func() {
+	// Handle downstream global requests: allow keepalive and no-more-sessions
+	// (empty payload only); reject tcpip-forward and everything else.
+	downReqsDone := make(chan struct{})
+	go func() {
+		defer close(downReqsDone)
 		for req := range downReqs {
 			switch req.Type {
 			case sshReqKeepalive:
@@ -935,7 +941,7 @@ func (s *Server) bridgeConnections(
 					}
 					continue
 				}
-				if !noMoreSessions.Swap(true) {
+				if !noMoreSessions.Swap(true) && upConn != nil {
 					_, _, _ = upConn.SendRequest(req.Type, false, nil)
 				}
 				if req.WantReply {
@@ -947,9 +953,9 @@ func (s *Server) bridgeConnections(
 				}
 			}
 		}
-	})
+	}()
 
-	sessionSem := make(chan struct{}, defaultMaxSessionsPerConn)
+	sessionSem := make(chan struct{}, s.cfg.MaxSessionsPerConn)
 	var sessWG sync.WaitGroup
 	for newCh := range downChans {
 		if noMoreSessions.Load() {
@@ -972,18 +978,22 @@ func (s *Server) bridgeConnections(
 		}
 		sessWG.Go(func() {
 			defer func() { <-sessionSem }()
-			s.handleSessionChannel(downConn.User(), newCh, upConn)
+			s.handleSessionChannel(downConn.User(), newCh, up)
 		})
 	}
 
-	// Downstream transport closed: close upstream immediately to unblock active sessions.
-	_ = upConn.Close()
+	// Downstream transport closed: close a dedicated upstream immediately to
+	// unblock active sessions. Shared upstream channels are closed per session
+	// as their downstream halves fail.
+	if upConn != nil {
+		_ = upConn.Close()
+	}
 	sessWG.Wait()
 	_ = downConn.Close()
-	wg.Wait()
+	<-downReqsDone
 }
 
-func (s *Server) handleSessionChannel(username string, newCh ssh.NewChannel, upConn ssh.Conn) {
+func (s *Server) handleSessionChannel(username string, newCh ssh.NewChannel, up upstreamSessionOpener) {
 	var abortFn atomic.Pointer[func()]
 	var rec *SessionRecorder
 	if s.audit != nil {
@@ -1005,7 +1015,7 @@ func (s *Server) handleSessionChannel(username string, newCh ssh.NewChannel, upC
 		defer func() { _ = rec.Close() }()
 	}
 
-	upCh, upChReqs, err := upConn.OpenChannel(sshChannelSession, nil)
+	upCh, upChReqs, release, err := up.openSession()
 	if err != nil {
 		if openErr, ok := errors.AsType[*ssh.OpenChannelError](err); ok {
 			_ = newCh.Reject(openErr.Reason, openErr.Message)
@@ -1014,6 +1024,7 @@ func (s *Server) handleSessionChannel(username string, newCh ssh.NewChannel, upC
 		}
 		return
 	}
+	defer release()
 
 	downCh, downChReqs, err := newCh.Accept()
 	if err != nil {
@@ -1109,17 +1120,8 @@ func bridgeSession(
 		_ = upCh.CloseWrite()
 	})
 
-	// 2. Upstream -> Downstream stdout & stderr (both captured by audit recorder when enabled).
+	// 2. Upstream -> Downstream stderr (captured by audit recorder when enabled).
 	var outWG sync.WaitGroup
-	outWG.Go(func() {
-		var dst io.Writer = downCh
-		if rec != nil {
-			dst = auditFirstWriter{rec: rec, dst: downCh}
-		}
-		if err := copyAdaptive(dst, upCh, mediumIOBufSize); err != nil && rec != nil && rec.WriteError() != nil {
-			abort()
-		}
-	})
 	outWG.Go(func() {
 		var dst io.Writer = downCh.Stderr()
 		if rec != nil {
@@ -1181,6 +1183,19 @@ func bridgeSession(
 			}
 		}
 	}()
+
+	// 5. Upstream -> Downstream stdout on the calling goroutine. When auditing,
+	// output is coalesced under backpressure into bounded batches that are
+	// recorded before being forwarded (fail-closed).
+	var stdoutErr error
+	if rec != nil {
+		stdoutErr = copyAuditedCoalesced(downCh, upCh, rec)
+	} else {
+		stdoutErr = copyAdaptive(downCh, upCh, mediumIOBufSize)
+	}
+	if stdoutErr != nil && rec != nil && rec.WriteError() != nil {
+		abort()
+	}
 
 	// Wait for all upstream stdout/stderr, flush CloseWrite after any in-flight
 	// exec/shell/subsystem reply lands, then wait for exit-status/exit-signal.

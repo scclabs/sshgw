@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 )
@@ -196,6 +197,51 @@ func benchKeySetContains(b *testing.B, count int) {
 	for b.Loop() {
 		if !ks.ContainsDigest(target) || ks.ContainsDigest(miss) {
 			b.Fatal("unexpected KeySet result")
+		}
+	}
+}
+
+// BenchmarkBuilderCommitSingleRouteChange_10000Routes measures an incremental
+// Builder sync pass over 10,000 routes where exactly one route changes content,
+// the counterpart of re-running BenchmarkBuild_10000Routes on every update.
+func BenchmarkBuilderCommitSingleRouteChange_10000Routes(b *testing.B) {
+	routes := benchRoutes(b, 10000, false)
+	builder := NewBuilder(BuilderOptions{OmitClaimedUsernames: true})
+	builder.Begin()
+	for i := range routes {
+		builder.Set(routes[i], uint64(i+1))
+	}
+	if plan := builder.Commit(); plan.AcceptedRoutes != len(routes) {
+		b.Fatalf("warmup accepted=%d", plan.AcceptedRoutes)
+	}
+	target := len(routes) / 2
+	variants := [2]Route{routes[target], routes[target]}
+	for v := range variants {
+		rules := slices.Clone(variants[v].Rules)
+		rules[0].Backend = fmt.Sprintf("sshd-variant-%d.ns-0.svc:22", v)
+		variants[v].Rules = rules
+	}
+	version := uint64(len(routes) + 1)
+	opts := ShardOptions{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		version++
+		routes[target] = variants[version%2]
+		builder.Begin()
+		for i := range routes {
+			v := uint64(i + 1)
+			if i == target {
+				v = version
+			}
+			builder.Set(routes[i], v)
+		}
+		plan := builder.Commit()
+		if plan.AcceptedRoutes != len(routes) || builder.ChangedShardMaskSince(builder.Rev()-1) == 0 {
+			b.Fatalf("accepted=%d", plan.AcceptedRoutes)
+		}
+		if builder.EstimateRouteEntriesBytes(opts) <= 0 {
+			b.Fatal("empty estimate")
 		}
 	}
 }

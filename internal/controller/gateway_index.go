@@ -84,6 +84,9 @@ type cachedRouteEntry struct {
 	gwRoute          sshgateway.Route
 	deps             []routeDep
 	scanGen          uint64
+	// buildVersion uniquely identifies gwRoute's content for the incremental
+	// sshgateway.Builder (never reused within a gatewayCachedState).
+	buildVersion uint64
 }
 
 // cachedShard retains only compact metadata (~170 bytes per shard) and NEVER
@@ -109,11 +112,19 @@ type plannedShard struct {
 	shardCount int
 	opts       sshgateway.ShardOptions
 	entries    []sshgateway.RouteEntry
+	// allEntries, when non-nil, holds the complete immutable plan route table
+	// from which entries is lazily filtered for clean shards whose bucket was
+	// never built.
+	allEntries []sshgateway.RouteEntry
 }
 
 func (p *plannedShard) Materialize() ([]byte, error) {
 	if p.Data != nil {
 		return p.Data, nil
+	}
+	if p.allEntries != nil {
+		p.entries = shardBucket(p.allEntries, p.Index, p.shardCount)
+		p.allEntries = nil
 	}
 	data, err := sshgateway.MarshalShard(p.Index, p.shardCount, p.opts, p.entries)
 	if err != nil {
@@ -146,7 +157,7 @@ type desiredNetPolCacheKey struct {
 type gatewayCachedState struct {
 	mu            sync.Mutex
 	listenerSig   string
-	routes        map[types.NamespacedName]cachedRouteEntry
+	routes        map[types.NamespacedName]*cachedRouteEntry
 	scanGen       uint64
 	lastPlan      gatewayPlanResult
 	hasLastPlan   bool
@@ -157,6 +168,23 @@ type gatewayCachedState struct {
 	shards            []cachedShard
 	shardsClean       bool
 	appliedShardCount int
+	// shardsBuilder/shardsRev record the incremental Builder revision that
+	// shards describe (zero when unknown) and shardsOptsDigest the shard-0
+	// gateway options they were hashed with, so only shards touched since can
+	// be re-hashed.
+	shardsBuilder    *sshgateway.Builder
+	shardsRev        uint64
+	shardsOptsDigest [sha256.Size]byte
+
+	// builder incrementally maintains the gateway plan across reconciles;
+	// nextBuildVersion allocates cachedRouteEntry.buildVersion values.
+	builder          *sshgateway.Builder
+	nextBuildVersion uint64
+	// backendNSCounts reference-counts the backend namespaces of routes
+	// accepted by builder's last incremental Commit (nil when invalid) and
+	// backendNS lists its keys in sorted order.
+	backendNSCounts map[string]int
+	backendNS       []string
 
 	configTooLarge map[types.NamespacedName]sshgateway.Problem
 
@@ -238,7 +266,7 @@ func (c *GatewayStateCache) getOrCreateGateway(gwName string) *gatewayCachedStat
 	st, ok := c.gateways[gwName]
 	if !ok {
 		st = &gatewayCachedState{
-			routes: make(map[types.NamespacedName]cachedRouteEntry),
+			routes: make(map[types.NamespacedName]*cachedRouteEntry),
 		}
 		c.gateways[gwName] = st
 	}
@@ -543,6 +571,21 @@ func (c *GatewayStateCache) PlanShardsCached(
 	plan sshgateway.Plan,
 	maxShardBytes int,
 ) ([]plannedShard, error) {
+	return c.planShardsHinted(gwName, plan, shardPlanHint{}, maxShardBytes)
+}
+
+// planShardsHinted is PlanShardsCached for a plan produced by
+// planSSHGatewayWithCache. When hint proves plan.Routes is the unmodified
+// output of gwState's incremental Builder, the size estimate is read from the
+// Builder's counters and only shards whose entries changed since the cached
+// shard metadata was computed are re-bucketed, re-hashed, and re-marshaled.
+// Any mismatch falls back to the full path.
+func (c *GatewayStateCache) planShardsHinted(
+	gwName string,
+	plan sshgateway.Plan,
+	hint shardPlanHint,
+	maxShardBytes int,
+) ([]plannedShard, error) {
 	if maxShardBytes <= 0 {
 		maxShardBytes = sshgateway.DefaultMaxShardBytes
 	}
@@ -561,16 +604,34 @@ func (c *GatewayStateCache) PlanShardsCached(
 		GatewayRateLimit:    plan.GatewayRateLimit,
 	}
 	entries := plan.Routes
+	// Until proven otherwise, the cached shards describe no Builder revision.
+	prevBuilder, prevRev, prevOptsDigest := gwState.shardsBuilder, gwState.shardsRev, gwState.shardsOptsDigest
+	gwState.shardsBuilder, gwState.shardsRev = nil, 0
 	if len(entries) == 0 {
 		return planEmptyShardCached(gwState, opts, maxShardBytes, hasher)
 	}
 
-	totalEst := sshgateway.EstimateRouteEntriesBytes(entries, opts)
+	incremental := hint.valid(gwState, entries)
+	dirty := sshgateway.AllShardsChanged
+	var totalEst int
+	var optsDigest [sha256.Size]byte
+	if incremental {
+		totalEst = hint.builder.EstimateRouteEntriesBytes(opts)
+		optsDigest = hashShardOptions(hasher, opts)
+		if prevBuilder == hint.builder {
+			dirty = hint.builder.ChangedShardMaskSince(prevRev)
+		}
+		if optsDigest != prevOptsDigest {
+			dirty |= 1 // Gateway options are only serialized into shard 0.
+		}
+	} else {
+		totalEst = sshgateway.EstimateRouteEntriesBytes(entries, opts)
+	}
 	shardCount := chooseInitialShardCount(gwState.shardCount, totalEst, maxShardBytes)
 
 	for {
 		nextCached, out, overflow, err := planPartitionedShards(
-			entries, opts, shardCount, maxShardBytes, gwState.shardCount, gwState.shards, hasher,
+			entries, opts, shardCount, maxShardBytes, gwState.shardCount, gwState.shards, hasher, dirty,
 		)
 		if err != nil {
 			return nil, err
@@ -578,6 +639,11 @@ func (c *GatewayStateCache) PlanShardsCached(
 		if !overflow {
 			gwState.shardCount = shardCount
 			gwState.shards = nextCached
+			if incremental {
+				gwState.shardsBuilder = hint.builder
+				gwState.shardsRev = hint.rev
+				gwState.shardsOptsDigest = optsDigest
+			}
 			return out, nil
 		}
 		if shardCount >= sshgateway.MaxConfigShards {
@@ -707,24 +773,78 @@ func chooseInitialShardCount(prevCount, totalEst, maxShardBytes int) int {
 	return shardCount
 }
 
+// valid reports whether h proves entries is the unmodified Routes of the
+// latest Commit of gwState's current Builder. Callers must hold gwState.mu.
+func (h shardPlanHint) valid(gwState *gatewayCachedState, entries []sshgateway.RouteEntry) bool {
+	if h.builder == nil || h.rev == 0 || h.builder != gwState.builder || h.builder.Rev() != h.rev {
+		return false
+	}
+	cur := h.builder.Routes()
+	return len(cur) == len(entries) && len(cur) > 0 && &cur[0] == &entries[0]
+}
+
+// shardDirtyMask folds a ShardIndexForKey(key, MaxConfigShards) bitmask onto
+// shardCount shards (shardCount divides MaxConfigShards).
+func shardDirtyMask(changed uint32, shardCount int) uint32 {
+	if changed == sshgateway.AllShardsChanged {
+		return changed
+	}
+	var out uint32
+	for j := range sshgateway.MaxConfigShards {
+		if changed&(1<<j) != 0 {
+			out |= 1 << (j % shardCount)
+		}
+	}
+	return out
+}
+
+func shardBucket(entries []sshgateway.RouteEntry, index, shardCount int) []sshgateway.RouteEntry {
+	var out []sshgateway.RouteEntry
+	for i := range entries {
+		if sshgateway.ShardIndexForKey(sshgateway.ShardKey(entries[i]), shardCount) == index {
+			out = append(out, entries[i])
+		}
+	}
+	return out
+}
+
+// planPartitionedShards plans shardCount shards. Shards outside changed (a
+// MaxConfigShards-wide dirty mask) whose previous metadata is reusable are
+// returned without bucketing or hashing; all others are hashed and, when
+// their input hash changed, re-marshaled.
 func planPartitionedShards(
 	entries []sshgateway.RouteEntry,
 	opts sshgateway.ShardOptions,
 	shardCount, maxShardBytes, prevCount int,
 	prevShards []cachedShard,
 	hasher hash.Hash,
+	changed uint32,
 ) ([]cachedShard, []plannedShard, bool, error) {
+	reusePrev := prevCount == shardCount && len(prevShards) == shardCount
+	need := sshgateway.AllShardsChanged
+	if reusePrev {
+		need = shardDirtyMask(changed, shardCount)
+		for i := range shardCount {
+			if prevShards[i].sizeBytes > maxShardBytes {
+				need |= 1 << i
+			}
+		}
+	}
+
 	buckets := make([][]sshgateway.RouteEntry, shardCount)
 	perBucketCap := max(len(entries)/shardCount+4, 4)
 	for i := range buckets {
-		buckets[i] = make([]sshgateway.RouteEntry, 0, perBucketCap)
+		if need&(1<<i) != 0 {
+			buckets[i] = make([]sshgateway.RouteEntry, 0, perBucketCap)
+		}
 	}
 	for i := range entries {
 		idx := sshgateway.ShardIndexForKey(sshgateway.ShardKey(entries[i]), shardCount)
-		buckets[idx] = append(buckets[idx], entries[i])
+		if need&(1<<idx) != 0 {
+			buckets[idx] = append(buckets[idx], entries[i])
+		}
 	}
 
-	reusePrev := prevCount == shardCount && len(prevShards) == shardCount
 	nextCached := make([]cachedShard, shardCount)
 	out := make([]plannedShard, shardCount)
 
@@ -734,6 +854,21 @@ func planPartitionedShards(
 			shardOpts = opts
 		}
 		fileName := sshgateway.RouteShardFileName(i)
+		if need&(1<<i) == 0 {
+			prev := prevShards[i]
+			nextCached[i] = prev
+			out[i] = plannedShard{
+				Index:      i,
+				FileName:   fileName,
+				ConfigHash: prev.configHash,
+				DataDigest: prev.dataDigest,
+				SizeBytes:  prev.sizeBytes,
+				shardCount: shardCount,
+				opts:       shardOpts,
+				allEntries: entries,
+			}
+			continue
+		}
 		dig := hashShard(hasher, i, shardCount, shardOpts, buckets[i])
 		if reusePrev && prevShards[i].inputHash == dig && prevShards[i].sizeBytes <= maxShardBytes {
 			prev := prevShards[i]
@@ -806,17 +941,7 @@ func hashShard(
 	hasher.Reset()
 	writeHashUint64(hasher, &numBuf, uint64(shardIndex))
 	writeHashUint64(hasher, &numBuf, uint64(shardCount))
-	writeHashStringSlice(hasher, &numBuf, opts.GatewayAllowedCIDRs)
-	writeHashStringSlice(hasher, &numBuf, opts.GatewayDeniedCIDRs)
-	if opts.GatewayRateLimit != nil && opts.GatewayRateLimit.MaxConnections > 0 {
-		writeHashUint64(hasher, &numBuf, 1)
-		writeHashUint64(hasher, &numBuf, uint64(opts.GatewayRateLimit.MaxConnections))
-		writeHashUint64(hasher, &numBuf, uint64(opts.GatewayRateLimit.WindowSeconds))
-		writeHashUint64(hasher, &numBuf, uint64(opts.GatewayRateLimit.MaxTrackedIPs))
-		writeHashStringSlice(hasher, &numBuf, opts.GatewayRateLimit.IgnoreCIDRs)
-	} else {
-		writeHashUint64(hasher, &numBuf, 0)
-	}
+	writeHashShardOptions(hasher, &numBuf, opts)
 	writeHashUint64(hasher, &numBuf, uint64(len(entries)))
 	for i := range entries {
 		e := &entries[i]
@@ -844,6 +969,30 @@ func hashShard(
 	return out
 }
 
+// hashShardOptions digests the gateway options serialized into shard 0.
+func hashShardOptions(hasher hash.Hash, opts sshgateway.ShardOptions) [sha256.Size]byte {
+	var numBuf [8]byte
+	hasher.Reset()
+	writeHashShardOptions(hasher, &numBuf, opts)
+	var out [sha256.Size]byte
+	hasher.Sum(out[:0])
+	return out
+}
+
+func writeHashShardOptions(hasher hash.Hash, numBuf *[8]byte, opts sshgateway.ShardOptions) {
+	writeHashStringSlice(hasher, numBuf, opts.GatewayAllowedCIDRs)
+	writeHashStringSlice(hasher, numBuf, opts.GatewayDeniedCIDRs)
+	if opts.GatewayRateLimit != nil && opts.GatewayRateLimit.MaxConnections > 0 {
+		writeHashUint64(hasher, numBuf, 1)
+		writeHashUint64(hasher, numBuf, uint64(opts.GatewayRateLimit.MaxConnections))
+		writeHashUint64(hasher, numBuf, uint64(opts.GatewayRateLimit.WindowSeconds))
+		writeHashUint64(hasher, numBuf, uint64(opts.GatewayRateLimit.MaxTrackedIPs))
+		writeHashStringSlice(hasher, numBuf, opts.GatewayRateLimit.IgnoreCIDRs)
+	} else {
+		writeHashUint64(hasher, numBuf, 0)
+	}
+}
+
 func writeHashUint64(hasher hash.Hash, buf *[8]byte, v uint64) {
 	binary.LittleEndian.PutUint64(buf[:], v)
 	_, _ = hasher.Write(buf[:])
@@ -867,7 +1016,7 @@ func routeCacheable(route *v1.SSHRoute) bool {
 	return route.Generation > 0 || route.ResourceVersion != ""
 }
 
-func routeCacheEntryMatches(entry cachedRouteEntry, route *v1.SSHRoute) bool {
+func routeCacheEntryMatches(entry *cachedRouteEntry, route *v1.SSHRoute) bool {
 	if entry.routeUID != route.UID {
 		return false
 	}

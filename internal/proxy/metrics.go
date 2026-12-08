@@ -53,6 +53,16 @@ type Metrics struct {
 	AuditWriteErrors   prometheus.Counter
 	HandshakeDuration  prometheus.Histogram
 
+	// UpstreamPoolConnections tracks shared upstream SSH connections held by the
+	// optional upstream multiplexing pool.
+	UpstreamPoolConnections prometheus.Gauge
+	// UpstreamSessionOpens counts upstream session channel opens partitioned by
+	// whether they reused a pooled upstream connection or dialed a new one.
+	UpstreamSessionOpens *prometheus.CounterVec
+
+	upstreamOpenReused prometheus.Counter
+	upstreamOpenDialed prometheus.Counter
+
 	// Pre-bound Counter handles avoid CounterVec map/mutex lookups on the hot path.
 	connDraining           prometheus.Counter
 	connMaxConnections     prometheus.Counter
@@ -134,6 +144,14 @@ func NewMetrics() *Metrics {
 			Help:    "Duration in seconds of downstream SSH handshake and public-key authentication.",
 			Buckets: prometheus.DefBuckets,
 		}),
+		UpstreamPoolConnections: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "sshgw_proxy_upstream_pool_connections",
+			Help: "Number of shared upstream SSH connections held by the upstream multiplexing pool.",
+		}),
+		UpstreamSessionOpens: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "sshgw_proxy_upstream_session_opens_total",
+			Help: "Total upstream session channel opens partitioned by upstream connection mode (dialed, reused).",
+		}, []string{"mode"}),
 	}
 	reg.MustRegister(
 		m.ActiveConnections,
@@ -147,7 +165,11 @@ func NewMetrics() *Metrics {
 		m.ConfigReloadErrors,
 		m.AuditWriteErrors,
 		m.HandshakeDuration,
+		m.UpstreamPoolConnections,
+		m.UpstreamSessionOpens,
 	)
+	m.upstreamOpenReused = m.UpstreamSessionOpens.WithLabelValues("reused")
+	m.upstreamOpenDialed = m.UpstreamSessionOpens.WithLabelValues("dialed")
 
 	m.connDraining = m.ConnectionsTotal.WithLabelValues(connResultDraining)
 	m.connMaxConnections = m.ConnectionsTotal.WithLabelValues(connResultMaxConnections)

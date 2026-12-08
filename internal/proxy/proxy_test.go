@@ -114,6 +114,7 @@ type mockSSHBackend struct {
 	acceptedPubs map[string]struct{}
 	slowStarted  chan struct{}
 	slowRelease  chan struct{}
+	handshakes   atomic.Int32
 	wg           sync.WaitGroup
 }
 
@@ -184,6 +185,7 @@ func (b *mockSSHBackend) handleConn(raw net.Conn, hostKeys []ssh.Signer) {
 	if err != nil {
 		return
 	}
+	b.handshakes.Add(1)
 	defer func() { _ = sconn.Close() }()
 
 	// Simulate OpenSSH sending hostkeys-00@openssh.com and keepalive right after auth.
@@ -1555,6 +1557,16 @@ func TestProxyEndToEnd_FailToBanAndHostKeyReload(t *testing.T) {
 			_ = cli.Close()
 			t.Fatal("expected wrong key to fail")
 		}
+	}
+	// Under -race load, the client can see EOF before the server's post-handshake
+	// RecordFailure finishes on the 2nd connection; wait briefly for the ban.
+	attackerIP := netip.MustParseAddr("198.51.100.10")
+	banDeadline := time.Now().Add(2 * time.Second)
+	for srv.failToBan.Allow(attackerIP) {
+		if time.Now().After(banDeadline) {
+			t.Fatal("timed out waiting for fail-to-ban to record 2nd failure")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	// 3rd attempt even with the RIGHT key from the banned IP must be rejected pre-handshake!
 	if cli, err := dialWithProxyHeader(srv.Addr(), testUserAlice, env.gwHostKey.pub, aliceKey.signer, attackerHdr); err == nil {
