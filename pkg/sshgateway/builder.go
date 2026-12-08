@@ -27,18 +27,28 @@ const AllShardsChanged uint32 = 1<<MaxConfigShards - 1
 // exercise the fallback path).
 var builderIncrementalBudget = MaxTotalConfigBytes
 
+// builderBucketBudget is the per-bucket conservative size bound matching
+// fitShardBuckets (tests may lower it to exercise bucket-overflow fallback).
+var builderBucketBudget = DefaultMaxShardBytes - ShardZeroHeadroomBytes
+
 type builderKey struct {
 	namespace, name string
 }
 
+type bucketUpperDelta struct {
+	bucket uint8
+	bytes  int
+}
+
 type builderOutcome struct {
-	bad       bool
-	problem   Problem
-	accepted  bool
-	entries   []RouteEntry
-	contrib   []string
-	upper     int
-	shardBits uint32
+	bad          bool
+	problem      Problem
+	accepted     bool
+	entries      []RouteEntry
+	contrib      []string
+	upper        int
+	bucketUppers []bucketUpperDelta
+	shardBits    uint32
 }
 
 type builderEntry struct {
@@ -110,6 +120,7 @@ type Builder struct {
 	acceptedCount int
 	entryCount    int
 	upperTotal    int
+	bucketUpper   [MaxConfigShards]int
 	est           entriesEstimator
 
 	routesChanged   bool
@@ -476,15 +487,18 @@ func evaluateRoute(e *builderEntry, seen []bool, claimed map[string]bool, bc *bu
 			prs = []preparedRule{single}
 		}
 		out.entries = make([]RouteEntry, 0, len(prs))
+		out.bucketUppers = make([]bucketUpperDelta, 0, len(prs))
 		for j := range prs {
 			pr := &prs[j]
-			out.upper += estimateRouteDeltaBytes(*pr, nil, nil, nil)
+			entryUpper := estimateRouteDeltaBytes(*pr, nil, nil, nil)
+			out.upper += entryUpper
 			for _, u := range pr.rule.Usernames {
 				claimed[u] = true
 			}
 			usernames := make([]string, len(pr.rule.Usernames))
 			copy(usernames, pr.rule.Usernames)
 			entry := RouteEntry{
+				RouteKey:       e.problemKey,
 				Usernames:      usernames,
 				Backend:        pr.rule.Backend,
 				BackendUser:    pr.rule.BackendUser,
@@ -494,7 +508,14 @@ func evaluateRoute(e *builderEntry, seen []bool, claimed map[string]bool, bc *bu
 				DeniedCIDRs:    pr.deniedCIDRs,
 				AccessPolicies: pr.accessPolicies,
 			}
-			out.shardBits |= 1 << ShardIndexForKey(ShardKey(entry), MaxConfigShards)
+			bucket := ShardIndexForKey(ShardKey(entry), MaxConfigShards)
+			out.shardBits |= 1 << bucket
+			// +32+4*policies bounds MarshalShard per-entry overhead above
+			// estimateRouteDeltaBytes so bucketUpper[i]+96 >= len(MarshalShard).
+			out.bucketUppers = append(out.bucketUppers, bucketUpperDelta{
+				bucket: uint8(bucket),
+				bytes:  entryUpper + 32 + 4*len(pr.policyKeys),
+			})
 			out.entries = append(out.entries, entry)
 		}
 		if !route.Expired {
@@ -524,7 +545,6 @@ func (b *Builder) applyOutcome(e *builderEntry, next builderOutcome) {
 			b.est.add(&next.entries[i])
 		}
 		b.entryCount += len(next.entries) - len(prev.entries)
-		b.upperTotal += next.upper - prev.upper
 		if prev.accepted {
 			b.acceptedCount--
 		}
@@ -533,8 +553,14 @@ func (b *Builder) applyOutcome(e *builderEntry, next builderOutcome) {
 		}
 	} else {
 		// Equal entries keep the previous slices so unchanged plans stay shared.
-		b.upperTotal += next.upper - prev.upper
 		next.entries = prev.entries
+	}
+	b.upperTotal += next.upper - prev.upper
+	for _, d := range prev.bucketUppers {
+		b.bucketUpper[d.bucket] -= d.bytes
+	}
+	for _, d := range next.bucketUppers {
+		b.bucketUpper[d.bucket] += d.bytes
 	}
 	if prev.bad != next.bad || prev.problem != next.problem {
 		b.problemsChanged = true
@@ -573,9 +599,18 @@ func (b *Builder) propagate(e *builderEntry, u string) {
 }
 
 func (b *Builder) assemble() Plan {
-	if 96+b.upperTotal > builderIncrementalBudget {
-		// The cap-free evaluation cannot prove that the MaxTotalConfigBytes
-		// budget is never reached: defer to the reference implementation.
+	fallback := 96+b.upperTotal > builderIncrementalBudget
+	if !fallback {
+		for i := range b.bucketUpper {
+			if 96+b.bucketUpper[i] > builderBucketBudget {
+				fallback = true
+				break
+			}
+		}
+	}
+	if fallback {
+		// The cap-free evaluation cannot prove that MaxTotalConfigBytes and
+		// every per-bucket shard budget stay within limits: defer to Build.
 		routes := make([]Route, len(b.order))
 		for i, e := range b.order {
 			routes[i] = e.route
@@ -668,7 +703,7 @@ func routeEntriesEqual(a, b []RouteEntry) bool {
 }
 
 func routeEntryEqual(a, b *RouteEntry) bool {
-	if a.Backend != b.Backend || a.BackendUser != b.BackendUser || a.HostKeyLine != b.HostKeyLine ||
+	if a.RouteKey != b.RouteKey || a.Backend != b.Backend || a.BackendUser != b.BackendUser || a.HostKeyLine != b.HostKeyLine ||
 		!slices.Equal(a.Usernames, b.Usernames) || !slices.Equal(a.WireKeysB64, b.WireKeysB64) ||
 		!slices.Equal(a.AllowedCIDRs, b.AllowedCIDRs) || !slices.Equal(a.DeniedCIDRs, b.DeniedCIDRs) ||
 		len(a.AccessPolicies) != len(b.AccessPolicies) {

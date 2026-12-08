@@ -429,3 +429,108 @@ func TestEntriesEstimatorMatchesBatch(t *testing.T) {
 		t.Fatalf("estimator after removals = %d, want %d", got, want)
 	}
 }
+
+func TestBuilderMatchesBuildWithBucketOverflowFallback(t *testing.T) {
+	_, hostLine, err := GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hk, err := ParsePublicKey(hostLine)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var keysText string
+	for range MaxAuthorizedKeysPerRule {
+		_, line, err := GenerateEd25519()
+		if err != nil {
+			t.Fatal(err)
+		}
+		keysText += line + "\n"
+	}
+	ks, err := ParseAuthorizedKeySet(keysText, MaxAuthorizedKeysPerRule)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const targetBucket = 7
+	var bucketUsers []string
+	var otherUser string
+	for i := 0; len(bucketUsers) < 60 || otherUser == ""; i++ {
+		u := fmt.Sprintf("bucketuser-%d", i)
+		b := ShardIndexForKey(u, MaxConfigShards)
+		if b == targetBucket && len(bucketUsers) < 60 {
+			bucketUsers = append(bucketUsers, u)
+		} else if b != targetBucket && otherUser == "" {
+			otherUser = u
+		}
+	}
+
+	base := time.Unix(1700000000, 0)
+	routes := make([]Route, 0, len(bucketUsers)+1)
+	for i, u := range bucketUsers {
+		routes = append(routes, Route{
+			Namespace: "ns-overflow",
+			Name:      fmt.Sprintf("r-%03d", i),
+			Created:   base.Add(time.Duration(i) * time.Second),
+			Rules: []Rule{{
+				Usernames:         []string{u},
+				Backend:           "app.demo.svc:22",
+				BackendUser:       "dev",
+				HostKey:           hk,
+				AuthorizedKeySets: []AuthorizedKeySet{ks},
+			}},
+		})
+	}
+	otherRoute := Route{
+		Namespace: "ns-overflow",
+		Name:      "r-other",
+		Created:   base.Add(time.Hour),
+		Rules: []Rule{{
+			Usernames:   []string{otherUser},
+			Backend:     "app.demo.svc:22",
+			BackendUser: "dev",
+			HostKey:     hk,
+		}},
+	}
+	routes = append(routes, otherRoute)
+
+	b := NewBuilder(BuilderOptions{})
+	b.Begin()
+	for _, rt := range routes {
+		b.Set(rt, 1)
+	}
+	got := b.Commit()
+	want := Build(routes)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Builder plan differs from Build on bucket overflow\n got problems=%d routes=%d\nwant problems=%d routes=%d",
+			len(got.Problems), len(got.Routes), len(want.Problems), len(want.Routes))
+	}
+	if b.Rev() != 0 {
+		t.Fatalf("expected fallback Rev()==0 on single-bucket overflow, got %d", b.Rev())
+	}
+	if len(got.Problems) == 0 {
+		t.Fatalf("expected ConfigTooLarge problem(s) when single bucket overflows, got none")
+	}
+	if !got.ClaimedUsernames[bucketUsers[len(bucketUsers)-1]] {
+		t.Fatalf("expected newest rejected bucket route username %q to remain in ClaimedUsernames", bucketUsers[len(bucketUsers)-1])
+	}
+	if _, err := MarshalSharded(got, DefaultMaxShardBytes); err != nil {
+		t.Fatalf("MarshalSharded after bucket overflow failed: %v", err)
+	}
+
+	// Removing overflowing routes must restore incremental planning.
+	remaining := append(append([]Route(nil), routes[:2]...), otherRoute)
+	b.Begin()
+	for _, rt := range remaining {
+		b.Set(rt, 1)
+	}
+	got2 := b.Commit()
+	want2 := Build(remaining)
+	if !reflect.DeepEqual(got2, want2) {
+		t.Fatalf("Builder plan differs from Build after overflow recovery")
+	}
+	if b.Rev() == 0 {
+		t.Fatalf("expected incremental Rev()>0 after removing overflowing routes, got 0")
+	}
+}
