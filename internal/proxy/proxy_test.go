@@ -33,14 +33,21 @@ import (
 )
 
 const (
-	testListenAddr   = "127.0.0.1:0"
-	testLoopbackIP   = "127.0.0.1"
-	testLoopbackCIDR = "127.0.0.0/8"
-	testUserAlice    = "alice"
-	testBackendUser  = "root"
-	testCmdEchoIO    = "echo-io"
-	testCmdSlowDrain = "slow-drain"
-	testOutDrainedOK = "drained-ok\n"
+	testListenAddr      = "127.0.0.1:0"
+	testLoopbackIP      = "127.0.0.1"
+	testLoopbackCIDR    = "127.0.0.0/8"
+	testUserAlice       = "alice"
+	testBackendUser     = "root"
+	testBackendUserApp  = "app"
+	testMetadataAddr    = "169.254.169.254:80"
+	testGWAllowCIDR     = "10.0.0.0/8"
+	testGWAllowCIDRv6   = "2001:db8::/32"
+	testGWDenyCIDR      = "10.99.0.0/16"
+	testPolicyAllowCIDR = "10.1.0.0/16"
+	testRouteAllowCIDR  = "10.1.2.0/24"
+	testCmdEchoIO       = "echo-io"
+	testCmdSlowDrain    = "slow-drain"
+	testOutDrainedOK    = "drained-ok\n"
 )
 
 // --- Key generation helpers ---
@@ -637,7 +644,7 @@ func TestProxySecurity_PurePublicKeyOnly(t *testing.T) {
 		{"none_rejected", testUserAlice, nil},
 		{"certificate_rejected", testUserAlice, []ssh.AuthMethod{ssh.PublicKeys(certSigner)}},
 		{"wrong_key_rejected", testUserAlice, []ssh.AuthMethod{ssh.PublicKeys(wrongKey.signer)}},
-		{"unknown_user_rejected", "bob", []ssh.AuthMethod{ssh.PublicKeys(aliceKey.signer)}},
+		{"unknown_user_rejected", hardeningUserBob, []ssh.AuthMethod{ssh.PublicKeys(aliceKey.signer)}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -845,8 +852,8 @@ func TestProxyAccessControl_ThreeLayerCIDRAndProxyProtocol(t *testing.T) {
 	aliceKey := genEd25519Key(t)
 
 	env.writeSingleShard(t, sshgateway.Plan{
-		GatewayAllowedCIDRs: []string{"10.0.0.0/8", "2001:db8::/32"},
-		GatewayDeniedCIDRs:  []string{"10.99.0.0/16"},
+		GatewayAllowedCIDRs: []string{testGWAllowCIDR, testGWAllowCIDRv6},
+		GatewayDeniedCIDRs:  []string{testGWDenyCIDR},
 		Routes: []sshgateway.RouteEntry{
 			{
 				Usernames:    []string{testUserAlice},
@@ -854,10 +861,10 @@ func TestProxyAccessControl_ThreeLayerCIDRAndProxyProtocol(t *testing.T) {
 				BackendUser:  testBackendUser,
 				WireKeysB64:  []string{aliceKey.wireB64},
 				HostKeyLine:  backendHost.pubLine,
-				AllowedCIDRs: []string{"10.1.0.0/16", "2001:db8:1::/48"},
+				AllowedCIDRs: []string{testPolicyAllowCIDR, "2001:db8:1::/48"},
 				DeniedCIDRs:  []string{"10.1.9.9/32"},
 				AccessPolicies: []sshgateway.AccessPolicy{
-					{AllowedCIDRs: []string{"10.1.2.0/24", "2001:db8:1::/48"}, DeniedCIDRs: []string{"10.1.2.99/32"}},
+					{AllowedCIDRs: []string{testRouteAllowCIDR, "2001:db8:1::/48"}, DeniedCIDRs: []string{"10.1.2.99/32"}},
 				},
 			},
 			{
@@ -1173,7 +1180,7 @@ func TestStoreHotReload_MultiShardGraceWindowAndKeyRotation(t *testing.T) {
 	// Now write routes-01.dat -> completes 2-shard transition cleanly!
 	shard1For2, err := sshgateway.MarshalShard(1, 2, sshgateway.ShardOptions{}, []sshgateway.RouteEntry{
 		{
-			Usernames:   []string{"bob"},
+			Usernames:   []string{hardeningUserBob},
 			Backend:     backend.Addr(),
 			BackendUser: testBackendUser,
 			WireKeysB64: []string{aliceKey.wireB64},
@@ -1189,12 +1196,12 @@ func TestStoreHotReload_MultiShardGraceWindowAndKeyRotation(t *testing.T) {
 	srv.Store().ReloadConfig()
 	if snap := srv.Store().Snapshot(); snap == nil || snap.ShardCount != 2 {
 		t.Fatalf("expected 2-shard snapshot, got %+v", snap)
-	} else if r, ok := snap.LookupUser("bob"); !ok || r == nil {
+	} else if r, ok := snap.LookupUser(hardeningUserBob); !ok || r == nil {
 		t.Fatalf("expected bob in 2-shard snapshot, got %+v", snap)
 	}
 
 	// Verify bob works end-to-end.
-	cli, err := dialProxyClient(t, srv.Addr(), "bob", env.gwHostKey.pub, ssh.PublicKeys(aliceKey.signer))
+	cli, err := dialProxyClient(t, srv.Addr(), hardeningUserBob, env.gwHostKey.pub, ssh.PublicKeys(aliceKey.signer))
 	if err != nil {
 		t.Fatalf("dial bob after 2-shard reload: %v", err)
 	}
@@ -1207,7 +1214,7 @@ func TestStoreHotReload_MultiShardGraceWindowAndKeyRotation(t *testing.T) {
 	}
 	backend.SetAcceptedIdentity(newID.pub)
 	srv.Store().ReloadIdentity()
-	cli, err = dialProxyClient(t, srv.Addr(), "bob", env.gwHostKey.pub, ssh.PublicKeys(aliceKey.signer))
+	cli, err = dialProxyClient(t, srv.Addr(), hardeningUserBob, env.gwHostKey.pub, ssh.PublicKeys(aliceKey.signer))
 	if err != nil {
 		t.Fatalf("dial bob after identity key rotation: %v", err)
 	}

@@ -28,9 +28,9 @@ func statFileStamp(fullPath, name string) (fileStatStamp, bool) {
 	return fileStatStamp{
 		name:        name,
 		size:        st.Size,
-		modTimeNano: int64(st.Mtim.Sec)*1e9 + int64(st.Mtim.Nsec),
+		modTimeNano: st.Mtim.Sec*1e9 + st.Mtim.Nsec,
 		dev:         uint64(st.Dev),
-		ino:         uint64(st.Ino),
+		ino:         st.Ino,
 	}, true
 }
 

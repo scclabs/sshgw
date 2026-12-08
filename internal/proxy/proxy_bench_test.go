@@ -28,17 +28,17 @@ func buildBenchSnapshot(routeCount int) (*RouteSnapshot, string, [32]byte) {
 	keyDigest := sha256.Sum256([]byte("bench-ed25519-wire-key"))
 	ks := sshgateway.NewKeySetFromDigests([][32]byte{keyDigest})
 	gwAllow := sshgateway.NewCIDRSet([]netip.Prefix{
-		netip.MustParsePrefix("10.0.0.0/8"),
-		netip.MustParsePrefix("2001:db8::/32"),
+		netip.MustParsePrefix(testGWAllowCIDR),
+		netip.MustParsePrefix(testGWAllowCIDRv6),
 	})
 	gwDeny := sshgateway.NewCIDRSet([]netip.Prefix{
-		netip.MustParsePrefix("10.99.0.0/16"),
+		netip.MustParsePrefix(testGWDenyCIDR),
 	})
 	pol := &sshgateway.CompiledAccessPolicy{
-		Allow: sshgateway.NewCIDRSet([]netip.Prefix{netip.MustParsePrefix("10.1.0.0/16")}),
+		Allow: sshgateway.NewCIDRSet([]netip.Prefix{netip.MustParsePrefix(testPolicyAllowCIDR)}),
 		Deny:  sshgateway.NewCIDRSet([]netip.Prefix{netip.MustParsePrefix("10.1.99.0/24")}),
 	}
-	routeAllow := sshgateway.NewCIDRSet([]netip.Prefix{netip.MustParsePrefix("10.1.2.0/24")})
+	routeAllow := sshgateway.NewCIDRSet([]netip.Prefix{netip.MustParsePrefix(testRouteAllowCIDR)})
 	routeDeny := sshgateway.NewCIDRSet([]netip.Prefix{netip.MustParsePrefix("10.1.2.250/32")})
 	policies := []*sshgateway.CompiledAccessPolicy{pol}
 
@@ -50,8 +50,8 @@ func buildBenchSnapshot(routeCount int) (*RouteSnapshot, string, [32]byte) {
 			targetUser = u
 		}
 		routes[i] = sshgateway.CompiledRoute{
-			Backend:        "sshd.demo.svc:22",
-			BackendUser:    "app",
+			Backend:        nextgenTargetBackend,
+			BackendUser:    testBackendUserApp,
 			Keys:           ks,
 			AllowCIDRs:     routeAllow,
 			DenyCIDRs:      routeDeny,
@@ -269,8 +269,8 @@ func BenchmarkStoreReloadConfig_Idle32Shards(b *testing.B) {
 	for i := range 32 {
 		data, mErr := sshgateway.MarshalShard(i, 32, sshgateway.ShardOptions{}, []sshgateway.RouteEntry{{
 			Usernames:   []string{fmt.Sprintf("user_%02d", i)},
-			Backend:     "sshd.demo.svc:22",
-			BackendUser: "app",
+			Backend:     nextgenTargetBackend,
+			BackendUser: testBackendUserApp,
 			WireKeysB64: []string{b64},
 			HostKeyLine: pubLine,
 		}})
