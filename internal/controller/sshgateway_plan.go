@@ -1001,8 +1001,7 @@ func evaluateRouteProblems(
 			AllowEmptyKeys:    skippedAuthFrom || rule.AuthKeysSourceError != "",
 		})
 		if err != nil {
-			var ve sshgateway.RouteValidationError
-			if errors.As(err, &ve) {
+			if ve, ok := errors.AsType[sshgateway.RouteValidationError](err); ok {
 				acceptProb = ve.Problem()
 			} else {
 				acceptProb = sshgateway.Problem{Reason: sshgateway.ReasonInvalid, Message: err.Error()}
@@ -2173,17 +2172,6 @@ func routesForAuthorizedKeysSource(ctx context.Context, c client.Reader, obj cli
 		return nil
 	}
 	return list.Items
-}
-
-// authorizedKeysSourceRequests requests reconciles for SSHRoutes referencing
-// obj via authorizedKeysFrom and any username-conflicting siblings.
-func authorizedKeysSourceRequests(
-	ctx context.Context,
-	c client.Reader,
-	gatewayNamespace string,
-	obj client.Object,
-) []reconcile.Request {
-	return requestsWithConflictingRoutesScoped(ctx, c, gatewayNamespace, routesForAuthorizedKeysSource(ctx, c, obj))
 }
 
 // routesForSecret returns all SSHRoutes referencing obj as either a backend

@@ -23,6 +23,7 @@ import (
 	"slices"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -31,6 +32,8 @@ import (
 	"github.com/scclabs/sshgw/internal/naming"
 	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
+
+const testHyperscaleSnapURL = "http://sshgw-controller-manager-snapshot.sshgw-system.svc.cluster.local:9443/v1/gateways/hyper-gw/manifest"
 
 func TestSnapshotServerPublishVerifyAndServe(t *testing.T) {
 	srv, err := NewSnapshotServer(":9443", nil)
@@ -122,19 +125,25 @@ func TestHyperscaleDeploymentSnapshotCacheAndNetworkPolicy(t *testing.T) {
 	gw.Spec.ScaleProfile = v1.SSHScaleProfileHyperscale
 	gw.Spec.NetworkPolicy = &v1.SSHGatewayNetworkPolicySpec{Enabled: true}
 
-	const snapURL = "http://sshgw-controller-manager-snapshot.sshgw-system.svc.cluster.local:9443/v1/gateways/hyper-gw/manifest"
 	cfg := validatedGatewayConfig{
 		listener:             gw.Spec.Listeners[0],
-		snapshotURL:          snapURL,
+		snapshotURL:          testHyperscaleSnapURL,
 		snapshotVerifyPubKey: "dGVzdC1wdWJrZXk=",
 	}
 
 	dep := proxyDeployment(gw, naming.SSHGatewayName(gw.Name), testGatewayImage, cfg, "sshgw-hyper-gw-hostkey", testHostKeyHash)
+	assertHyperscaleProxyDeploymentHardening(t, dep)
+	assertHyperscaleSnapshotCacheVolume(t, dep)
+	assertHyperscaleSnapshotNetworkPolicy(t, gw)
+}
+
+func assertHyperscaleProxyDeploymentHardening(t *testing.T, dep *appsv1.Deployment) {
+	t.Helper()
 	c := dep.Spec.Template.Spec.Containers[0]
 	if !slices.Contains(c.Args, "--snapshot-cache-dir") || !slices.Contains(c.Args, proxySnapshotCacheDir) {
 		t.Fatalf("Hyperscale proxy args missing --snapshot-cache-dir %s: %v", proxySnapshotCacheDir, c.Args)
 	}
-	if !slices.Contains(c.Args, "--snapshot-url") || !slices.Contains(c.Args, snapURL) {
+	if !slices.Contains(c.Args, "--snapshot-url") || !slices.Contains(c.Args, testHyperscaleSnapURL) {
 		t.Fatalf("Hyperscale proxy args missing --snapshot-url: %v", c.Args)
 	}
 	if c.SecurityContext == nil || c.SecurityContext.ReadOnlyRootFilesystem == nil || !*c.SecurityContext.ReadOnlyRootFilesystem {
@@ -143,7 +152,11 @@ func TestHyperscaleDeploymentSnapshotCacheAndNetworkPolicy(t *testing.T) {
 	if dep.Spec.Template.Spec.AutomountServiceAccountToken == nil || *dep.Spec.Template.Spec.AutomountServiceAccountToken {
 		t.Fatalf("expected AutomountServiceAccountToken=false")
 	}
+}
 
+func assertHyperscaleSnapshotCacheVolume(t *testing.T, dep *appsv1.Deployment) {
+	t.Helper()
+	c := dep.Spec.Template.Spec.Containers[0]
 	var hasMount, hasVol bool
 	for _, m := range c.VolumeMounts {
 		if m.Name == proxySnapshotCacheVolume && m.MountPath == proxySnapshotCacheDir && !m.ReadOnly {
@@ -159,8 +172,13 @@ func TestHyperscaleDeploymentSnapshotCacheAndNetworkPolicy(t *testing.T) {
 	if !hasMount || !hasVol {
 		t.Fatalf("Hyperscale snapshot cache mount/volume missing: hasMount=%v hasVol=%v", hasMount, hasVol)
 	}
+}
 
-	np := proxyNetworkPolicyWithSnapshot(gw, naming.SSHGatewayName(gw.Name), cfg.listener, []string{testTenantNS}, snapURL)
+func assertHyperscaleSnapshotNetworkPolicy(t *testing.T, gw *v1.SSHGateway) {
+	t.Helper()
+	np := proxyNetworkPolicyWithSnapshot(
+		gw, naming.SSHGatewayName(gw.Name), gw.Spec.Listeners[0], []string{testTenantNS}, testHyperscaleSnapURL,
+	)
 	var hasSnapEgress bool
 	for _, rule := range np.Spec.Egress {
 		for _, p := range rule.Ports {

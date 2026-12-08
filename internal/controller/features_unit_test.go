@@ -92,6 +92,9 @@ const (
 	testOtherKey          = "other"
 	testEvilValue         = "evil"
 	testDropValue         = "drop"
+	testK8sClusterIP      = "10.96.0.1"
+	testSSHDHostKeyName   = "sshd-hostkey"
+	testGoodSSHDSvc       = "good-sshd"
 )
 
 func mustGenEd25519(t *testing.T) ([]byte, string) {
@@ -1842,7 +1845,7 @@ func assertServiceCacheTransform(t *testing.T) {
 		},
 		Spec: corev1.ServiceSpec{
 			Type:      corev1.ServiceTypeClusterIP,
-			ClusterIP: "10.96.0.1",
+			ClusterIP: testK8sClusterIP,
 			Selector:  map[string]string{testLabelApp: testBackendSvc},
 			Ports:     []corev1.ServicePort{{Name: sshPortName, Port: 22}},
 		},
@@ -1852,7 +1855,7 @@ func assertServiceCacheTransform(t *testing.T) {
 	}
 	extSvc := extSvcObj.(*corev1.Service)
 	if extSvc.Spec.Type != corev1.ServiceTypeClusterIP ||
-		extSvc.Spec.ClusterIP != "10.96.0.1" ||
+		extSvc.Spec.ClusterIP != testK8sClusterIP ||
 		extSvc.Spec.Ports != nil ||
 		extSvc.Spec.Selector[testLabelApp] != testBackendSvc ||
 		extSvc.Labels != nil ||

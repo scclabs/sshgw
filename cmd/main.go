@@ -237,9 +237,14 @@ func runManager(cfg managerConfig) error {
 		restCfg.Burst = cfg.kubeAPIBurst
 	}
 
+	cacheOpts := controller.CacheOptions(
+		cfg.gatewayNamespace,
+		cfg.watchNamespace,
+		cfg.legacyClusterSecretRead,
+	)
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 newManagerScheme(),
-		Cache:                  controller.CacheOptions(cfg.gatewayNamespace, cfg.watchNamespace, cfg.legacyClusterSecretRead),
+		Cache:                  cacheOpts,
 		Metrics:                buildMetricsServerOptions(cfg),
 		HealthProbeBindAddress: cfg.probeAddr,
 		LeaderElection:         cfg.enableLeaderElection,

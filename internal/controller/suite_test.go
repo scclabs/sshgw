@@ -207,8 +207,8 @@ func consistently(t *testing.T, d time.Duration, fn func() error) {
 	}
 }
 
-func openBinaryShardFromConfigMap(cm *corev1.ConfigMap, shardIdx int) (*sshgateway.BinaryShard, error) {
-	fileName := sshgateway.RouteShardFileName(shardIdx)
+func openBinaryShardFromConfigMap(cm *corev1.ConfigMap) (*sshgateway.BinaryShard, error) {
+	fileName := sshgateway.RouteShardFileName(0)
 	raw, ok := cm.BinaryData[fileName]
 	if !ok {
 		return nil, fmt.Errorf("ConfigMap %q missing BinaryData[%q]", cm.Name, fileName)

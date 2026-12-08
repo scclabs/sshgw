@@ -41,6 +41,9 @@ const (
 	testPolicySvcOther   = "svc-other"
 	testPolicyInvalid    = "invalid-policy"
 	testPolicyIgnoreIP   = "10.9.0.5"
+	apEnvtestGWName      = "ap-gw"
+	apEnvtestNS          = "ap-tenant"
+	apEnvtestPolName     = "ns-lock"
 )
 
 func TestSSHAccessPolicySameCrossAndServiceScoping(t *testing.T) {
@@ -471,16 +474,12 @@ func TestSSHGatewayAllowedDeniedCIDRsAndRateLimitValidation(t *testing.T) {
 
 func TestSSHAccessPolicyAndGatewayCIDRRateLimitEnvtest(t *testing.T) {
 	ensureEnvTest(t)
-	const (
-		gwName = "ap-gw"
-		nsName = "ap-tenant"
-	)
-	if err := k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}}); err != nil {
+	if err := k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: apEnvtestNS}}); err != nil {
 		t.Fatalf("create ns: %v", err)
 	}
 
 	badPol := &v1.SSHAccessPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "cel-bad", Namespace: nsName},
+		ObjectMeta: metav1.ObjectMeta{Name: "cel-bad", Namespace: apEnvtestNS},
 		Spec: v1.SSHAccessPolicySpec{
 			Mode:         v1.SSHAccessPolicyModeDenyOnly,
 			AllowedCIDRs: []v1.SSHAccessPolicyCIDR{{CIDR: "10.0.0.0/8"}},
@@ -495,8 +494,18 @@ func TestSSHAccessPolicyAndGatewayCIDRRateLimitEnvtest(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	pol := setupAccessPolicyEnvtestResources(t, pub)
+	waitAccessPolicyReady(t, types.NamespacedName{Namespace: pol.Namespace, Name: pol.Name})
+
+	gwCMKey := types.NamespacedName{Namespace: configNamespace, Name: naming.SSHGatewayName(apEnvtestGWName)}
+	verifyAccessPolicyShardAndDeployment(t, gwCMKey)
+	verifyAccessPolicyDeletedRestoresACL(t, pol, gwCMKey)
+}
+
+func setupAccessPolicyEnvtestResources(t *testing.T, pub string) *v1.SSHAccessPolicy {
+	t.Helper()
 	gw := &v1.SSHGateway{
-		ObjectMeta: metav1.ObjectMeta{Name: gwName, Namespace: configNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: apEnvtestGWName, Namespace: configNamespace},
 		Spec: v1.SSHGatewaySpec{
 			Listeners: []v1.SSHListener{{
 				Name:          sshPortName,
@@ -521,7 +530,7 @@ func TestSSHAccessPolicyAndGatewayCIDRRateLimitEnvtest(t *testing.T) {
 	t.Cleanup(func() { _ = k8sClient.Delete(ctx, gw) })
 
 	if err := k8sClient.Create(ctx, &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: testLabelApp, Namespace: nsName},
+		ObjectMeta: metav1.ObjectMeta{Name: testLabelApp, Namespace: apEnvtestNS},
 		Spec: corev1.ServiceSpec{
 			Selector: map[string]string{testLabelApp: testLabelApp},
 			Ports:    []corev1.ServicePort{{Port: 22}},
@@ -532,7 +541,7 @@ func TestSSHAccessPolicyAndGatewayCIDRRateLimitEnvtest(t *testing.T) {
 	if err := k8sClient.Create(ctx, &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      naming.SSHHostKeySecret(testLabelApp),
-			Namespace: nsName,
+			Namespace: apEnvtestNS,
 			Labels:    map[string]string{naming.LabelHostKeys: boolTrueString},
 		},
 		Data: map[string]string{naming.HostPublicKeysDataKey: pub},
@@ -541,9 +550,9 @@ func TestSSHAccessPolicyAndGatewayCIDRRateLimitEnvtest(t *testing.T) {
 	}
 
 	route := &v1.SSHRoute{
-		ObjectMeta: metav1.ObjectMeta{Name: "app-route", Namespace: nsName},
+		ObjectMeta: metav1.ObjectMeta{Name: "app-route", Namespace: apEnvtestNS},
 		Spec: v1.SSHRouteSpec{
-			ParentRefs: []v1.ParentReference{{Name: gwName}},
+			ParentRefs: []v1.ParentReference{{Name: apEnvtestGWName}},
 			Rules: []v1.SSHRouteRule{{
 				Matches:        []v1.SSHRouteMatch{{Username: "apuser"}},
 				AuthorizedKeys: []string{pub},
@@ -556,7 +565,7 @@ func TestSSHAccessPolicyAndGatewayCIDRRateLimitEnvtest(t *testing.T) {
 	}
 
 	pol := &v1.SSHAccessPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "ns-lock", Namespace: nsName},
+		ObjectMeta: metav1.ObjectMeta{Name: apEnvtestPolName, Namespace: apEnvtestNS},
 		Spec: v1.SSHAccessPolicySpec{
 			Mode: v1.SSHAccessPolicyModeAllowList,
 			AllowedCIDRs: []v1.SSHAccessPolicyCIDR{
@@ -570,10 +579,14 @@ func TestSSHAccessPolicyAndGatewayCIDRRateLimitEnvtest(t *testing.T) {
 	if err := k8sClient.Create(ctx, pol); err != nil {
 		t.Fatal(err)
 	}
+	return pol
+}
 
+func waitAccessPolicyReady(t *testing.T, polKey types.NamespacedName) {
+	t.Helper()
 	eventually(t, func() error {
 		gotPol := &v1.SSHAccessPolicy{}
-		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: nsName, Name: "ns-lock"}, gotPol); err != nil {
+		if err := k8sClient.Get(ctx, polKey, gotPol); err != nil {
 			return err
 		}
 		cond := meta.FindStatusCondition(gotPol.Status.Conditions, v1.SSHConditionAccepted)
@@ -582,39 +595,20 @@ func TestSSHAccessPolicyAndGatewayCIDRRateLimitEnvtest(t *testing.T) {
 		}
 		return nil
 	})
+}
 
-	gwCMKey := types.NamespacedName{Namespace: configNamespace, Name: naming.SSHGatewayName(gwName)}
+func verifyAccessPolicyShardAndDeployment(t *testing.T, gwCMKey types.NamespacedName) {
+	t.Helper()
 	eventually(t, func() error {
 		cm := &corev1.ConfigMap{}
 		if err := k8sClient.Get(ctx, gwCMKey, cm); err != nil {
 			return err
 		}
-		bs, err := openBinaryShardFromConfigMap(cm, 0)
+		bs, err := openBinaryShardFromConfigMap(cm)
 		if err != nil {
 			return err
 		}
-		slot, ok := bs.LookupUser("apuser")
-		if !ok {
-			return fmt.Errorf("apuser not in shard yet")
-		}
-		nowUnix := time.Now().Unix()
-		if allowed, _ := bs.CheckACL(slot, netip.MustParseAddr("203.0.113.10"), nowUnix); !allowed {
-			return fmt.Errorf("expected 203.0.113.10 allowed")
-		}
-		if allowed, _ := bs.CheckACL(slot, netip.MustParseAddr("203.0.113.99"), nowUnix); allowed {
-			return fmt.Errorf("expected 203.0.113.99 denied by policy")
-		}
-		if allowed, _ := bs.CheckACL(slot, netip.MustParseAddr("203.0.113.20"), nowUnix); allowed {
-			return fmt.Errorf("expected 203.0.113.20 denied by AllowList policy")
-		}
-		rl := bs.RateLimitConfig()
-		if rl == nil || rl.MaxConnections != 12 || rl.WindowSeconds != 45 || rl.MaxTrackedIPs != 2048 {
-			return fmt.Errorf("unexpected rateLimit=%+v", rl)
-		}
-		if !bs.IsRateLimitIgnored(netip.MustParseAddr(testPolicyIgnoreIP)) {
-			return fmt.Errorf("expected %s ignored by rateLimit", testPolicyIgnoreIP)
-		}
-		return nil
+		return checkAccessPolicyShardACLAndRateLimit(bs)
 	})
 
 	deploy := &appsv1.Deployment{}
@@ -624,7 +618,35 @@ func TestSSHAccessPolicyAndGatewayCIDRRateLimitEnvtest(t *testing.T) {
 	if len(deploy.Spec.Template.Spec.Containers[0].Env) != 0 || deploy.Spec.Template.Spec.Containers[0].ReadinessProbe.HTTPGet == nil {
 		t.Fatalf("unexpected deployment container config")
 	}
+}
 
+func checkAccessPolicyShardACLAndRateLimit(bs *sshgateway.BinaryShard) error {
+	slot, ok := bs.LookupUser("apuser")
+	if !ok {
+		return fmt.Errorf("apuser not in shard yet")
+	}
+	nowUnix := time.Now().Unix()
+	if allowed, _ := bs.CheckACL(slot, netip.MustParseAddr("203.0.113.10"), nowUnix); !allowed {
+		return fmt.Errorf("expected 203.0.113.10 allowed")
+	}
+	if allowed, _ := bs.CheckACL(slot, netip.MustParseAddr("203.0.113.99"), nowUnix); allowed {
+		return fmt.Errorf("expected 203.0.113.99 denied by policy")
+	}
+	if allowed, _ := bs.CheckACL(slot, netip.MustParseAddr("203.0.113.20"), nowUnix); allowed {
+		return fmt.Errorf("expected 203.0.113.20 denied by AllowList policy")
+	}
+	rl := bs.RateLimitConfig()
+	if rl == nil || rl.MaxConnections != 12 || rl.WindowSeconds != 45 || rl.MaxTrackedIPs != 2048 {
+		return fmt.Errorf("unexpected rateLimit=%+v", rl)
+	}
+	if !bs.IsRateLimitIgnored(netip.MustParseAddr(testPolicyIgnoreIP)) {
+		return fmt.Errorf("expected %s ignored by rateLimit", testPolicyIgnoreIP)
+	}
+	return nil
+}
+
+func verifyAccessPolicyDeletedRestoresACL(t *testing.T, pol *v1.SSHAccessPolicy, gwCMKey types.NamespacedName) {
+	t.Helper()
 	if err := k8sClient.Delete(ctx, pol); err != nil {
 		t.Fatal(err)
 	}
@@ -633,7 +655,7 @@ func TestSSHAccessPolicyAndGatewayCIDRRateLimitEnvtest(t *testing.T) {
 		if err := k8sClient.Get(ctx, gwCMKey, cm); err != nil {
 			return err
 		}
-		bs, err := openBinaryShardFromConfigMap(cm, 0)
+		bs, err := openBinaryShardFromConfigMap(cm)
 		if err != nil {
 			return err
 		}

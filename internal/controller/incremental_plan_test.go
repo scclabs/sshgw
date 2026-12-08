@@ -126,7 +126,7 @@ func (h *incrementalHarness) randomRouteSpec() v1.SSHRouteSpec {
 			BackendRefs: []v1.SSHBackendRef{{
 				Name:     incrementalTestBackend(r),
 				Port:     22,
-				Username: "app",
+				Username: testLabelApp,
 			}},
 		}
 		switch r.IntN(12) {
