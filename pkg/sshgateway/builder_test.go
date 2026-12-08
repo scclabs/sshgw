@@ -162,8 +162,6 @@ func (f *builderFixture) randomRoute(r *rand.Rand, ns, name string) Route {
 		if r.IntN(2) == 0 {
 			rt.ExpiredAt = time.Unix(1700001000, 0)
 		}
-	case 2:
-		rt.ReserveOnly = true
 	}
 	nRules := 1 + r.IntN(3)
 	if r.IntN(20) == 0 {
