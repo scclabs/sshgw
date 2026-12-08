@@ -24,7 +24,7 @@ const (
 )
 
 var (
-	hostKeyAlgosRSA       = []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSA}
+	hostKeyAlgosRSA       = []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256}
 	hostKeyAlgosED25519   = []string{ssh.KeyAlgoED25519}
 	hostKeyAlgosECDSA256  = []string{ssh.KeyAlgoECDSA256}
 	hostKeyAlgosECDSA384  = []string{ssh.KeyAlgoECDSA384}

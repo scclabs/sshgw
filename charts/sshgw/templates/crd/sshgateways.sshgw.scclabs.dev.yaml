@@ -1029,6 +1029,17 @@ spec:
                     - asciicast
                     - typescript
                     type: string
+                  maxSessionSize:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    default: 64Mi
+                    description: |-
+                      maxSessionSize caps the on-disk size of a single session recording.
+                      Sessions exceeding this limit are terminated fail-closed to prevent a
+                      single session from exhausting the audit volume. Defaults to 64Mi.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
                   persistentVolumeClaimName:
                     description: |-
                       persistentVolumeClaimName names an existing PersistentVolumeClaim in the
@@ -1183,6 +1194,12 @@ spec:
                   gatewayClassName names the SSHGatewayClass that selects the controller.
                   When omitted, this controller serves the gateway directly.
                 maxLength: 253
+                type: string
+              idleTimeout:
+                description: |-
+                  idleTimeout closes authenticated SSH connections after the specified
+                  duration without session activity (10s..24h). When omitted, idle
+                  connections are not timed out.
                 type: string
               imagePullSecrets:
                 description: imagePullSecrets lists Secrets used to pull the sshgw

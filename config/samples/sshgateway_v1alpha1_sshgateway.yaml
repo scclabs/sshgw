@@ -44,6 +44,7 @@ spec:
   # --- Optional SSH tuning, observability & security ---
   # logLevel: info
   # loginGraceTime: 10s
+  # idleTimeout: 15m
   # bannerText: "Authorized access only.\n"
   # allowedCIDRs:
   #   - 203.0.113.0/24
@@ -76,6 +77,7 @@ spec:
   #   enabled: true
   #   format: asciicast
   #   usernameAsSubdir: true
+  #   maxSessionSize: 64Mi
   #   emptyDir: true
   #   emptyDirSizeLimit: 256Mi
   # --- Optional capacity & upstream connection reuse ---

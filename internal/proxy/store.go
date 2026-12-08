@@ -572,6 +572,8 @@ func (s *Store) ReloadHostKeys() {
 		MaxAuthTries:  defaultMaxAuthTries,
 	}
 	baseCfg.SetDefaults()
+	// Apply hardened crypto algorithms after SetDefaults so weak defaults are never restored.
+	applyHardenedServerCrypto(&baseCfg)
 
 	for i, raw := range rawKeys {
 		signer, parseErr := sshgateway.ParsePrivateKey(raw)
@@ -585,6 +587,7 @@ func (s *Store) ReloadHostKeys() {
 			return
 		}
 		seenAlgo[algo] = struct{}{}
+		signer = restrictHostKeySigner(signer)
 		signers = append(signers, signer)
 		baseCfg.AddHostKey(signer)
 	}

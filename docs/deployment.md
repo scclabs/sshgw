@@ -108,10 +108,13 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | `sshgw_proxy_config_routes` | Gauge | — | 当前生效快照中的已编译路由总数。 |
 | `sshgw_proxy_config_shards` | Gauge | — | 当前生效快照中的配置分片数。 |
 | `sshgw_proxy_config_reload_errors_total` | Counter | — | 路由分片重载错误或瞬时多分片同步漂移次数。 |
-| `sshgw_proxy_audit_write_errors_total` | Counter | — | 审计会话录屏文件创建、写入失败或单会话录屏超过 `--audit-max-session-bytes`（触发 fail-closed 拒绝/中止会话）的累计次数。 |
+| `sshgw_proxy_audit_write_errors_total` | Counter | — | 审计会话录屏文件创建、写入失败或单会话录屏超过 `spec.audit.maxSessionSize`（默认 `64Mi`，`--audit-max-session-bytes`）触发 fail-closed 拒绝/中止会话的累计次数。 |
+| `sshgw_proxy_idle_timeouts_total` | Counter | — | 因超过 `spec.idleTimeout`（`--idle-timeout`）被主动关闭的空闲已认证 SSH 连接总数。 |
 | `sshgw_proxy_handshake_duration_seconds` | Histogram | — | 下游 SSH 握手与公钥认证耗时分布（秒）。 |
 | `sshgw_proxy_upstream_pool_connections` | Gauge | — | 上游连接复用池（`spec.upstreamMultiplexing.enabled=true`）当前持有的共享上游 SSH 连接数。 |
 | `sshgw_proxy_upstream_session_opens_total` | Counter | `mode` | 复用模式下打开的上游会话通道数，按 `dialed`（新建上游连接）/`reused`（复用已有连接）区分。 |
+
+> **安全配置提示**：`sshgw-proxy` 默认强制执行加固 SSH 密码学套件（KEX 仅允许 `mlkem768x25519-sha256`、`curve25519-sha256`、`curve25519-sha256@libssh.org`；加密仅允许 `chacha20-poly1305@openssh.com`、`aes256-gcm@openssh.com`、`aes128-gcm@openssh.com`；MAC 仅允许 `hmac-sha2-256-etm@openssh.com`、`hmac-sha2-512-etm@openssh.com`；入站公钥认证仅允许 Ed25519、SHA-2 RSA `rsa-sha2-512`/`rsa-sha2-256`、ECDSA 与 SK 算法；后端 RSA `HostKeyAlgorithms` 锁定为 `rsa-sha2-512,rsa-sha2-256`，不再接受 `group14-sha1`、`ecdh-sha2-nistp*`、`hmac-sha1*`、非 EtM MAC、`ssh-rsa` SHA-1 与 `ssh-dss`）。生产环境建议保持中性 `spec.bannerText`（避免暴露集群或网关名称），按需设置 `spec.idleTimeout`（`10s`–`24h`），开启审计录屏时使用 PVC（`persistentVolumeClaimName`）并配置 `spec.audit.maxSessionSize`。
 
 ## 控制器参数
 

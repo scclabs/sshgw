@@ -118,6 +118,8 @@ const (
 	minUpstreamMuxIdleTimeout                  = time.Second
 	maxUpstreamMuxIdleTimeout                  = time.Hour
 	maxLoginGraceTime                          = 10 * time.Minute
+	minIdleTimeout                             = 10 * time.Second
+	maxIdleTimeout                             = 24 * time.Hour
 	maxProxyReadHeaderTimeout                  = 30 * time.Second
 	defaultAuditEmptyDirSize                   = "256Mi"
 	minNodePort                          int32 = 30000
@@ -278,6 +280,12 @@ func validateGatewayOptions(gw *v1.SSHGateway, listener v1.SSHListener) ([]strin
 		d := gw.Spec.LoginGraceTime.Duration
 		if d < minLoginGraceTime || d > maxLoginGraceTime {
 			return nil, nil, nil, v1.SSHReasonInvalid, "loginGraceTime must be between 1s and 10m"
+		}
+	}
+	if gw.Spec.IdleTimeout != nil {
+		d := gw.Spec.IdleTimeout.Duration
+		if d < minIdleTimeout || d > maxIdleTimeout {
+			return nil, nil, nil, v1.SSHReasonInvalid, "idleTimeout must be between 10s and 24h"
 		}
 	}
 	if strings.ContainsRune(gw.Spec.BannerText, '\x00') {
@@ -453,6 +461,14 @@ func validateAuditAndPDB(gw *v1.SSHGateway) (string, string) {
 		}
 		if gw.Spec.Audit.EmptyDirSizeLimit != nil && gw.Spec.Audit.EmptyDirSizeLimit.Sign() <= 0 {
 			return v1.SSHReasonInvalid, "audit.emptyDirSizeLimit must be positive"
+		}
+		if gw.Spec.Audit.MaxSessionSize != nil {
+			if gw.Spec.Audit.MaxSessionSize.Sign() <= 0 {
+				return v1.SSHReasonInvalid, "audit.maxSessionSize must be positive"
+			}
+			if maxBytes, ok := gw.Spec.Audit.MaxSessionSize.AsInt64(); !ok || maxBytes <= 0 {
+				return v1.SSHReasonInvalid, "audit.maxSessionSize exceeds maximum supported int64 byte size"
+			}
 		}
 	}
 	if gw.Spec.PodDisruptionBudget != nil &&
@@ -1721,6 +1737,9 @@ func proxyArgs(gw *v1.SSHGateway, cfg validatedGatewayConfig, gracePeriod int64,
 	if gw.Spec.LoginGraceTime != nil {
 		args = append(args, "--login-grace-time", gw.Spec.LoginGraceTime.Duration.String())
 	}
+	if gw.Spec.IdleTimeout != nil {
+		args = append(args, "--idle-timeout", gw.Spec.IdleTimeout.Duration.String())
+	}
 	if gw.Spec.BannerText != "" {
 		// Escape '$' so Kubernetes container arg expansion never interpolates env vars.
 		args = append(args, "--banner-text", strings.ReplaceAll(gw.Spec.BannerText, "$", "$$"))
@@ -1742,6 +1761,9 @@ func proxyArgs(gw *v1.SSHGateway, cfg validatedGatewayConfig, gracePeriod int64,
 		)
 		if auditUsernameAsSubdir(gw) {
 			args = append(args, "--audit-username-subdir")
+		}
+		if gw.Spec.Audit.MaxSessionSize != nil {
+			args = append(args, "--audit-max-session-bytes", strconv.FormatInt(gw.Spec.Audit.MaxSessionSize.Value(), 10))
 		}
 	}
 	return args

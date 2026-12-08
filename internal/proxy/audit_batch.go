@@ -89,6 +89,10 @@ func (p *coalescingPipe) stop() {
 // before any unrecorded output reaches the client. A helper goroutine reads
 // from src; it exits once src is closed, which bridgeSession always guarantees.
 func copyAuditedCoalesced(dst io.Writer, src io.Reader, rec *SessionRecorder) error {
+	return copyAuditedCoalescedWithTouch(dst, src, rec, nil)
+}
+
+func copyAuditedCoalescedWithTouch(dst io.Writer, src io.Reader, rec *SessionRecorder, onData func()) error {
 	p := newCoalescingPipe()
 	go func() {
 		bufPtr, pool := acquireIOBuf(bulkIOBufSize)
@@ -118,6 +122,9 @@ func copyAuditedCoalesced(dst io.Writer, src io.Reader, rec *SessionRecorder) er
 		}
 		if werr := writeAll(dst, batch); werr != nil {
 			return werr
+		}
+		if onData != nil {
+			onData()
 		}
 		// Bound retained memory: drop oversized buffers after bulk bursts.
 		if cap(batch) > auditBatchMaxBytes*2 {

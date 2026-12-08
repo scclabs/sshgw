@@ -75,6 +75,7 @@ func parseProxyArgs(args []string, errOut io.Writer) (proxy.ServerConfig, *slog.
 		loginGraceTime         time.Duration
 		upstreamDialTimeout    time.Duration
 		shutdownDrainTimeout   time.Duration
+		idleTimeout            time.Duration
 		maxConnections         int
 		maxUnauthConnections   int
 		maxUnauthPerIP         int
@@ -112,6 +113,8 @@ func parseProxyArgs(args []string, errOut io.Writer) (proxy.ServerConfig, *slog.
 		"Maximum duration allowed for dialing and handshaking with an upstream SSH backend.")
 	fs.DurationVar(&shutdownDrainTimeout, "shutdown-drain-timeout", 290*time.Second,
 		"Maximum duration to drain active SSH sessions after SIGTERM/SIGINT.")
+	fs.DurationVar(&idleTimeout, "idle-timeout", 0,
+		"Maximum idle duration for an authenticated SSH connection with no session activity (0 disables).")
 	fs.IntVar(&maxConnections, "max-connections", 4096, "Maximum concurrent TCP connections.")
 	fs.IntVar(&maxUnauthConnections, "max-unauth-connections", 512,
 		"Maximum concurrent unauthenticated SSH handshakes.")
@@ -175,6 +178,9 @@ func parseProxyArgs(args []string, errOut io.Writer) (proxy.ServerConfig, *slog.
 		return proxy.ServerConfig{}, logger, err
 	}
 
+	if idleTimeout < 0 {
+		return proxy.ServerConfig{}, logger, errors.New("invalid --idle-timeout: must be >= 0")
+	}
 	if auditMaxSessionBytes < 0 {
 		return proxy.ServerConfig{}, logger, errors.New("invalid --audit-max-session-bytes: must be >= 0")
 	}
@@ -208,6 +214,7 @@ func parseProxyArgs(args []string, errOut io.Writer) (proxy.ServerConfig, *slog.
 		LoginGraceTime:       loginGraceTime,
 		UpstreamDialTimeout:  upstreamDialTimeout,
 		ShutdownDrainTimeout: shutdownDrainTimeout,
+		IdleTimeout:          idleTimeout,
 		MaxConnections:       maxConnections,
 		MaxUnauthConnections: maxUnauthConnections,
 		MaxUnauthPerIP:       maxUnauthPerIP,

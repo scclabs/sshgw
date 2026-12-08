@@ -96,6 +96,7 @@ type ServerConfig struct {
 	LoginGraceTime       time.Duration
 	UpstreamDialTimeout  time.Duration
 	ShutdownDrainTimeout time.Duration
+	IdleTimeout          time.Duration
 	MaxConnections       int
 	MaxUnauthConnections int
 	MaxUnauthPerIP       int
@@ -685,7 +686,7 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 			"backend", route.Backend,
 			"backendUser", route.BackendUser,
 			"upstreamMux", true)
-		s.bridgeConnections(downConn, downChans, downReqs, routeOpener{pool: s.upstreams, route: route}, nil)
+		s.bridgeConnections(downConn, downChans, downReqs, routeOpener{pool: s.upstreams, route: route}, nil, clientIP.String())
 		return
 	}
 
@@ -717,7 +718,7 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 		serveUpstreamControl(upChans, upReqs)
 		_ = downConn.Close()
 	}()
-	s.bridgeConnections(downConn, downChans, downReqs, dedicatedUpstream{conn: upConn}, upConn)
+	s.bridgeConnections(downConn, downChans, downReqs, dedicatedUpstream{conn: upConn}, upConn, clientIP.String())
 	_ = upConn.Close()
 	<-upCtrlDone
 }
@@ -885,6 +886,7 @@ func (s *Server) dialUpstream(
 			return nil
 		},
 	}
+	applyHardenedClientCrypto(clientCfg)
 
 	upConn, upChans, upReqs, err := ssh.NewClientConn(rawUpConn, route.Backend, clientCfg)
 	if err != nil {
@@ -909,6 +911,58 @@ func (s *Server) dialUpstream(
 	return upConn, rawUpConn, upChans, upReqs, nil
 }
 
+func (s *Server) startIdleWatchdog(
+	user, clientIP string,
+	downConn *ssh.ServerConn,
+	upConn ssh.Conn,
+) (touch, stop func()) {
+	idleTimeout := s.cfg.IdleTimeout
+	if idleTimeout <= 0 {
+		return nil, func() {}
+	}
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	var stopOnce sync.Once
+
+	checkInterval := max(min(idleTimeout/4, 5*time.Second), 20*time.Millisecond)
+	wg.Go(func() {
+		ticker := time.NewTicker(checkInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if time.Now().UnixNano()-lastActivity.Load() >= idleTimeout.Nanoseconds() {
+					s.logger.Info("Closing idle SSH connection",
+						"user", user,
+						"clientIP", clientIP,
+						"idleTimeout", idleTimeout)
+					s.metrics.IdleTimeouts.Inc()
+					_ = downConn.Close()
+					if upConn != nil {
+						_ = upConn.Close()
+					}
+					return
+				}
+			}
+		}
+	})
+
+	touch = func() {
+		lastActivity.Store(time.Now().UnixNano())
+	}
+	stop = func() {
+		stopOnce.Do(func() {
+			close(done)
+			wg.Wait()
+		})
+	}
+	return touch, stop
+}
+
 // bridgeConnections serves one authenticated downstream connection: it answers
 // downstream global requests on a single goroutine and bridges each permitted
 // "session" channel through up. upConn is the dedicated upstream connection in
@@ -920,8 +974,12 @@ func (s *Server) bridgeConnections(
 	downReqs <-chan *ssh.Request,
 	up upstreamSessionOpener,
 	upConn ssh.Conn,
+	clientIP string,
 ) {
 	var noMoreSessions atomic.Bool
+
+	touch, stopIdleWatchdog := s.startIdleWatchdog(downConn.User(), clientIP, downConn, upConn)
+	defer stopIdleWatchdog()
 
 	// Handle downstream global requests: allow keepalive and no-more-sessions
 	// (empty payload only); reject tcpip-forward and everything else.
@@ -978,10 +1036,11 @@ func (s *Server) bridgeConnections(
 		}
 		sessWG.Go(func() {
 			defer func() { <-sessionSem }()
-			s.handleSessionChannel(downConn.User(), newCh, up)
+			s.handleSessionChannel(downConn.User(), newCh, up, touch)
 		})
 	}
 
+	stopIdleWatchdog()
 	// Downstream transport closed: close a dedicated upstream immediately to
 	// unblock active sessions. Shared upstream channels are closed per session
 	// as their downstream halves fail.
@@ -993,7 +1052,12 @@ func (s *Server) bridgeConnections(
 	<-downReqsDone
 }
 
-func (s *Server) handleSessionChannel(username string, newCh ssh.NewChannel, up upstreamSessionOpener) {
+func (s *Server) handleSessionChannel(
+	username string,
+	newCh ssh.NewChannel,
+	up upstreamSessionOpener,
+	touch func(),
+) {
 	var abortFn atomic.Pointer[func()]
 	var rec *SessionRecorder
 	if s.audit != nil {
@@ -1031,8 +1095,11 @@ func (s *Server) handleSessionChannel(username string, newCh ssh.NewChannel, up 
 		_ = upCh.Close()
 		return
 	}
+	if touch != nil {
+		touch()
+	}
 
-	bridgeSession(downCh, downChReqs, upCh, upChReqs, rec, &abortFn)
+	bridgeSession(downCh, downChReqs, upCh, upChReqs, rec, &abortFn, touch)
 }
 
 // sessionStartGate orders downstream exec/shell/subsystem SSH_MSG_CHANNEL_SUCCESS
@@ -1098,6 +1165,7 @@ func bridgeSession(
 	upChReqs <-chan *ssh.Request,
 	rec *SessionRecorder,
 	abortFn *atomic.Pointer[func()],
+	touch func(),
 ) {
 	var closeDownOnce, closeUpOnce sync.Once
 	closeDown := func() { closeDownOnce.Do(func() { _ = downCh.Close() }) }
@@ -1116,7 +1184,7 @@ func bridgeSession(
 	// 1. Downstream -> Upstream stdin (adaptive pooled buffer + CloseWrite propagation).
 	var stdinWG sync.WaitGroup
 	stdinWG.Go(func() {
-		_ = copyAdaptive(upCh, downCh, smallIOBufSize)
+		_ = copyAdaptiveWithTouch(upCh, downCh, smallIOBufSize, touch)
 		_ = upCh.CloseWrite()
 	})
 
@@ -1127,7 +1195,7 @@ func bridgeSession(
 		if rec != nil {
 			dst = auditFirstWriter{rec: rec, dst: downCh.Stderr(), stderr: true}
 		}
-		if err := copyAdaptive(dst, upCh.Stderr(), smallIOBufSize); err != nil && rec != nil && rec.WriteError() != nil {
+		if err := copyAdaptiveWithTouch(dst, upCh.Stderr(), smallIOBufSize, touch); err != nil && rec != nil && rec.WriteError() != nil {
 			abort()
 		}
 	})
@@ -1137,28 +1205,7 @@ func bridgeSession(
 	go func() {
 		defer close(downReqsDone)
 		defer startGate.end()
-		for req := range downChReqs {
-			if !isAllowedDownstreamSessionReq(req.Type) {
-				if req.WantReply {
-					_ = req.Reply(false, nil)
-				}
-				continue
-			}
-			isStartReq := req.WantReply && isSessionStartReq(req.Type)
-			if isStartReq {
-				startGate.begin()
-			}
-			ok, err := upCh.SendRequest(req.Type, req.WantReply, req.Payload)
-			if req.WantReply {
-				_ = req.Reply(err == nil && ok, nil)
-			}
-			if isStartReq {
-				startGate.end()
-			}
-			if rec != nil && err == nil && (!req.WantReply || ok) {
-				recordWindowSizeFromReq(rec, req)
-			}
-		}
+		forwardDownstreamSessionReqs(downChReqs, upCh, rec, &startGate, touch)
 		// Client closed downstream channel; close upstream to unblock any stuck reads.
 		closeUp()
 	}()
@@ -1167,33 +1214,13 @@ func bridgeSession(
 	upReqsDone := make(chan struct{})
 	go func() {
 		defer close(upReqsDone)
-		for req := range upChReqs {
-			if !isAllowedUpstreamSessionReq(req.Type) {
-				if req.WantReply {
-					_ = req.Reply(false, nil)
-				}
-				continue
-			}
-			if req.Type == "exit-status" || req.Type == "exit-signal" {
-				startGate.wait()
-			}
-			ok, err := downCh.SendRequest(req.Type, req.WantReply, req.Payload)
-			if req.WantReply {
-				_ = req.Reply(err == nil && ok, nil)
-			}
-		}
+		forwardUpstreamSessionReqs(upChReqs, downCh, &startGate)
 	}()
 
 	// 5. Upstream -> Downstream stdout on the calling goroutine. When auditing,
 	// output is coalesced under backpressure into bounded batches that are
 	// recorded before being forwarded (fail-closed).
-	var stdoutErr error
-	if rec != nil {
-		stdoutErr = copyAuditedCoalesced(downCh, upCh, rec)
-	} else {
-		stdoutErr = copyAdaptive(downCh, upCh, mediumIOBufSize)
-	}
-	if stdoutErr != nil && rec != nil && rec.WriteError() != nil {
+	if err := copySessionStdout(downCh, upCh, rec, touch); err != nil && rec != nil && rec.WriteError() != nil {
 		abort()
 	}
 
@@ -1211,6 +1238,69 @@ func bridgeSession(
 	closeUp()
 	<-downReqsDone
 	stdinWG.Wait()
+}
+
+func forwardDownstreamSessionReqs(
+	downChReqs <-chan *ssh.Request,
+	upCh ssh.Channel,
+	rec *SessionRecorder,
+	startGate *sessionStartGate,
+	touch func(),
+) {
+	for req := range downChReqs {
+		if !isAllowedDownstreamSessionReq(req.Type) {
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+			continue
+		}
+		if touch != nil {
+			touch()
+		}
+		isStartReq := req.WantReply && isSessionStartReq(req.Type)
+		if isStartReq {
+			startGate.begin()
+		}
+		ok, err := upCh.SendRequest(req.Type, req.WantReply, req.Payload)
+		if req.WantReply {
+			_ = req.Reply(err == nil && ok, nil)
+		}
+		if isStartReq {
+			startGate.end()
+		}
+		if rec != nil && err == nil && (!req.WantReply || ok) {
+			recordWindowSizeFromReq(rec, req)
+		}
+	}
+}
+
+func forwardUpstreamSessionReqs(
+	upChReqs <-chan *ssh.Request,
+	downCh ssh.Channel,
+	startGate *sessionStartGate,
+) {
+	for req := range upChReqs {
+		if !isAllowedUpstreamSessionReq(req.Type) {
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+			continue
+		}
+		if req.Type == "exit-status" || req.Type == "exit-signal" {
+			startGate.wait()
+		}
+		ok, err := downCh.SendRequest(req.Type, req.WantReply, req.Payload)
+		if req.WantReply {
+			_ = req.Reply(err == nil && ok, nil)
+		}
+	}
+}
+
+func copySessionStdout(downCh ssh.Channel, upCh ssh.Channel, rec *SessionRecorder, touch func()) error {
+	if rec != nil {
+		return copyAuditedCoalescedWithTouch(downCh, upCh, rec, touch)
+	}
+	return copyAdaptiveWithTouch(downCh, upCh, mediumIOBufSize, touch)
 }
 
 func isSessionStartReq(reqType string) bool {
@@ -1278,6 +1368,10 @@ func acquireIOBuf(size int) (*[]byte, *sync.Pool) {
 // interactive traffic (1 KiB stdin/stderr, 4 KiB stdout), automatically promoting
 // to a pooled 32 KiB buffer on sustained bulk transfers and demoting when idle.
 func copyAdaptive(dst io.Writer, src io.Reader, initSize int) error {
+	return copyAdaptiveWithTouch(dst, src, initSize, nil)
+}
+
+func copyAdaptiveWithTouch(dst io.Writer, src io.Reader, initSize int, onData func()) error {
 	bufPtr, pool := acquireIOBuf(initSize)
 	defer func() {
 		pool.Put(bufPtr)
@@ -1293,6 +1387,9 @@ func copyAdaptive(dst io.Writer, src io.Reader, initSize int) error {
 		if n > 0 {
 			if err := writeAll(dst, buf[:n]); err != nil {
 				return err
+			}
+			if onData != nil {
+				onData()
 			}
 			if !isBulk {
 				if n == len(buf) {
