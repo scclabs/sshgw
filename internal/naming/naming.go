@@ -23,6 +23,15 @@ const (
 
 	// LabelHostKey marks a Secret as explicitly opted in as an SSHGateway extra host key.
 	LabelHostKey = "sshgw.scclabs.dev/host-key"
+	// LabelHostKeys marks a ConfigMap as a backend SSH host public-key source.
+	LabelHostKeys = "sshgw.scclabs.dev/host-keys"
+
+	// HostPublicKeysDataKey is the preferred ConfigMap/Secret data key holding
+	// one or more OpenSSH host public keys for a backend Service.
+	HostPublicKeysDataKey = "host_public_keys"
+	// SnapshotVerifyPubKeyDataKey is the ConfigMap data key projecting the
+	// controller's Ed25519 snapshot verification public key in Hyperscale mode.
+	SnapshotVerifyPubKeyDataKey = "snapshot-verify-pubkey"
 
 	ComponentSSHGateway        = "ssh-gateway"
 	ComponentSSHGatewayMetrics = "ssh-gateway-metrics"

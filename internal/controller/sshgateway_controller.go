@@ -90,6 +90,11 @@ type SSHGatewayReconciler struct {
 	WatchNamespace string
 	// GatewayImage is the sshgw proxy image that serves the gateways.
 	GatewayImage string
+	// LegacyClusterSecretRead enables reading labeled cross-namespace Secrets
+	// for authorizedKeysFrom and legacy <service>-hostkey Secrets.
+	LegacyClusterSecretRead bool
+	// SnapshotServer serves Ed25519-signed snapshots for Hyperscale gateways. Optional.
+	SnapshotServer *SnapshotServer
 	// MaxConcurrentReconciles bounds parallel SSHGateway reconciles.
 	MaxConcurrentReconciles int
 	// CoalesceDelay debounces secondary watch events (routes, backends, grants,
@@ -127,6 +132,9 @@ func (r *SSHGatewayReconciler) invalidateGatewayCache(gwName string) {
 	if r.StateCache != nil {
 		r.StateCache.InvalidateGateway(gwName)
 	}
+	if r.SnapshotServer != nil {
+		r.SnapshotServer.Delete(gwName)
+	}
 }
 
 func (r *SSHGatewayReconciler) planShards(
@@ -146,7 +154,7 @@ func (r *SSHGatewayReconciler) planShards(
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshroutes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshreferencegrants,verbs=get;list;watch
 // +kubebuilder:rbac:groups=sshgw.scclabs.dev,resources=sshaccesspolicies,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=services;secrets;configmaps;namespaces,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=services;configmaps;namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete,namespace=system
@@ -154,7 +162,6 @@ func (r *SSHGatewayReconciler) planShards(
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete,namespace=system
 // +kubebuilder:rbac:groups="",resources=services;configmaps,verbs=get;list;watch;create;update;patch;delete,namespace=system
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch,namespace=system
-// +kubebuilder:rbac:groups="",resources=pods,verbs=list;patch,namespace=system
 
 // Reconcile serves the SSHGateway in the gateway namespace and reconciles its
 // data-plane resources (Deployment, Services, sharded ConfigMaps, host key
@@ -360,7 +367,9 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1.SSHGateway) (
 	idNextFP := sshgateway.FingerprintSHA256(idRes.NextPublicKey)
 
 	planStart := time.Now()
-	planRes, err := planSSHGatewayWithCache(ctx, r.Client, r.GatewayNamespace, r.WatchNamespace, gw, now, r.StateCache)
+	planRes, err := planSSHGatewayWithCache(
+		ctx, r.Client, r.GatewayNamespace, r.WatchNamespace, r.LegacyClusterSecretRead, gw, now, r.StateCache,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -371,7 +380,22 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1.SSHGateway) (
 	plan.GatewayDeniedCIDRs = cfg.deniedCIDRs
 	plan.GatewayRateLimit = cfg.rateLimit
 
-	shards, err := r.planShards(gw.Name, plan, planRes.shardHint)
+	partIdx, partCount := 0, 1
+	shardHint := planRes.shardHint
+	if gw.Spec.Partition != nil && gw.Spec.Partition.Count > 1 {
+		partIdx = int(gw.Spec.Partition.Index)
+		partCount = int(gw.Spec.Partition.Count)
+		filtered := make([]sshgateway.RouteEntry, 0, len(plan.Routes)/partCount+1)
+		for i := range plan.Routes {
+			if sshgateway.ShardIndexForKey(sshgateway.ShardKey(plan.Routes[i]), partCount) == partIdx {
+				filtered = append(filtered, plan.Routes[i])
+			}
+		}
+		plan.Routes = filtered
+		shardHint = shardPlanHint{}
+	}
+
+	shards, err := r.planShards(gw.Name, plan, shardHint)
 	if err != nil {
 		if errors.Is(err, sshgateway.ErrConfigTooLarge) {
 			// Preserve Accepted=True and current serving state (Ready, Addresses,
@@ -384,6 +408,36 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1.SSHGateway) (
 			return requeueDurationForExpiry(planRes.nextExpiry, now), nil
 		}
 		return 0, err
+	}
+	if gw.Spec.ScaleProfile == v1.SSHScaleProfileHyperscale && r.SnapshotServer != nil {
+		payloads := make(map[int][]byte, len(shards))
+		counts := make(map[int]int, len(shards))
+		for i := range shards {
+			data, matErr := shards[i].Materialize()
+			if matErr != nil {
+				return 0, matErr
+			}
+			payloads[shards[i].Index] = data
+			counts[shards[i].Index] = shards[i].RouteCount
+		}
+		snapGen := uint64(max(gw.Generation, 1))
+		if _, pubErr := r.SnapshotServer.Publish(
+			gw.Name, snapGen, partIdx, partCount, len(shards), payloads, counts,
+		); pubErr != nil {
+			return 0, pubErr
+		}
+		cfg.snapshotURL = r.SnapshotServer.AdvertiseURL(gw.Namespace, gw.Name)
+		cfg.snapshotVerifyPubKey = r.SnapshotServer.PublicKeyBase64()
+		for i := range shards {
+			if shards[i].Index == 0 {
+				shards[i].ExtraData = map[string]string{
+					naming.SnapshotVerifyPubKeyDataKey: cfg.snapshotVerifyPubKey,
+				}
+				break
+			}
+		}
+	} else if r.SnapshotServer != nil {
+		r.SnapshotServer.Delete(gw.Name)
 	}
 	var totalConfigBytes int64
 	for i := range shards {
@@ -483,7 +537,7 @@ func (r *SSHGatewayReconciler) reconcileGatewayResources(
 			fmt.Sprintf("Gateway config shards updated to %d", len(shards)))
 	}
 	desiredDeploy := r.StateCache.desiredDeployment(
-		gw, r.GatewayImage, hostKeySecret, hostKeyHash, cfg.extraHostKeyDataKey,
+		gw, r.GatewayImage, hostKeySecret, hostKeyHash, cfg.extraHostKeyDataKey, cfg.snapshotURL, cfg.snapshotVerifyPubKey,
 		func() *appsv1.Deployment {
 			return proxyDeployment(gw, name, r.GatewayImage, cfg, hostKeySecret, hostKeyHash)
 		},
@@ -495,7 +549,7 @@ func (r *SSHGatewayReconciler) reconcileGatewayResources(
 	if err := r.reconcilePDB(ctx, gw, name); err != nil {
 		return nil, nil, err
 	}
-	if err := r.reconcileNetworkPolicy(ctx, gw, name, cfg.listener, backendNamespaces); err != nil {
+	if err := r.reconcileNetworkPolicy(ctx, gw, name, cfg.listener, backendNamespaces, cfg.snapshotURL); err != nil {
 		return nil, nil, err
 	}
 	return svc, deploy, nil
@@ -1005,7 +1059,7 @@ func (r *SSHGatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return gatewaySecretRequests(ctx, c, r.GatewayNamespace, obj)
 	})
 	authKeysCMHandler := coalescedObjectHandler(r.StateCache, depKindConfigMap, delay, func(ctx context.Context, obj client.Object) []reconcile.Request {
-		return gatewaysForRoutes(r.GatewayNamespace, routesForAuthorizedKeysSource(ctx, c, obj))
+		return gatewaysForRoutes(r.GatewayNamespace, routesForConfigMap(ctx, c, obj))
 	})
 	refGrantHandler := coalescedMultiObjectHandler(r.StateCache, depKindGrantNamespace, delay, func(ctx context.Context, objs ...client.Object) []reconcile.Request {
 		return gatewaysForRoutes(r.GatewayNamespace, routesForReferenceGrantObjects(ctx, c, objs...))

@@ -89,6 +89,7 @@ func accessPolicySpecChangedPredicate() predicate.Predicate {
 func serviceSpecChangedPredicate() predicate.Predicate {
 	return updatePredicate(func(oldSvc, newSvc *corev1.Service) bool {
 		return oldSvc.Spec.Type != newSvc.Spec.Type ||
+			oldSvc.Spec.ClusterIP != newSvc.Spec.ClusterIP ||
 			(len(oldSvc.Spec.Selector) == 0) != (len(newSvc.Spec.Selector) == 0)
 	})
 }
@@ -120,6 +121,7 @@ func gatewayOwnedServicePredicate() predicate.Predicate {
 func gatewayOwnedConfigMapPredicate() predicate.Predicate {
 	return updatePredicate(func(oldCM, newCM *corev1.ConfigMap) bool {
 		return !maps.Equal(oldCM.Data, newCM.Data) ||
+			!maps.EqualFunc(oldCM.BinaryData, newCM.BinaryData, bytes.Equal) ||
 			!maps.Equal(oldCM.Labels, newCM.Labels) ||
 			!equality.Semantic.DeepEqual(oldCM.OwnerReferences, newCM.OwnerReferences) ||
 			oldCM.Annotations[naming.AnnotationConfigHash] != newCM.Annotations[naming.AnnotationConfigHash]
@@ -257,7 +259,10 @@ func authorizedKeysConfigMapPredicate(gwNS string) predicate.Predicate {
 		if !ok || cm == nil || isGatewayConfigMap(cm, gwNS) {
 			return false
 		}
-		return len(cm.Data) > 0 || hasAuthorizedKeysLabel(cm.Labels)
+		return len(cm.Data) > 0 ||
+			hasAuthorizedKeysLabel(cm.Labels) ||
+			hasHostKeysLabel(cm.Labels) ||
+			strings.HasSuffix(cm.Name, hostKeySecretSuffix)
 	}
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool { return isRelevant(e.Object) },
@@ -276,7 +281,8 @@ func authorizedKeysConfigMapPredicate(gwNS string) predicate.Predicate {
 			}
 			return deletionChanged(oldCM, newCM) ||
 				!maps.Equal(oldCM.Data, newCM.Data) ||
-				hasAuthorizedKeysLabel(oldCM.Labels) != hasAuthorizedKeysLabel(newCM.Labels)
+				hasAuthorizedKeysLabel(oldCM.Labels) != hasAuthorizedKeysLabel(newCM.Labels) ||
+				hasHostKeysLabel(oldCM.Labels) != hasHostKeysLabel(newCM.Labels)
 		},
 		GenericFunc: func(e event.GenericEvent) bool { return isRelevant(e.Object) },
 	}

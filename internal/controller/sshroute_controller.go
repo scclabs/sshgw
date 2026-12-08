@@ -58,6 +58,9 @@ type SSHRouteReconciler struct {
 	// WatchNamespace, when non-empty, enables single-namespace mode and disables
 	// cluster-scoped SSHGatewayClass and Namespace watches.
 	WatchNamespace string
+	// LegacyClusterSecretRead enables reading labeled cross-namespace Secrets
+	// for authorizedKeysFrom and legacy <service>-hostkey Secrets.
+	LegacyClusterSecretRead bool
 	// MaxConcurrentReconciles bounds parallel SSHRoute reconciles.
 	MaxConcurrentReconciles int
 	// StateCache is shared with SSHGatewayReconciler so gateway-level
@@ -131,7 +134,7 @@ func (r *SSHRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			continue
 		}
 		acceptProblem, refProblem, nextExpiry, err := resolveRouteForGatewayDetailed(
-			ctx, r.Client, r.GatewayNamespace, r.WatchNamespace, route, verdict.gw, now,
+			ctx, r.Client, r.GatewayNamespace, r.WatchNamespace, r.LegacyClusterSecretRead, route, verdict.gw, now,
 		)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -393,7 +396,7 @@ func (r *SSHRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return secretRouteRequests(ctx, c, r.GatewayNamespace, obj)
 	}
 	authKeysCM := func(ctx context.Context, obj client.Object) []reconcile.Request {
-		return authorizedKeysSourceRequests(ctx, c, r.GatewayNamespace, obj)
+		return configMapRouteRequests(ctx, c, r.GatewayNamespace, obj)
 	}
 	refGrant := routeMultiObjectHandler(func(ctx context.Context, objs ...client.Object) []reconcile.Request {
 		return referenceGrantRequestsObjects(ctx, c, r.GatewayNamespace, objs...)
