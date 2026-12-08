@@ -12,6 +12,9 @@ type BuilderOptions struct {
 	// (the field is left nil), saving an O(routes) map per commit for callers
 	// that never read it.
 	OmitClaimedUsernames bool
+	// MaxUsernamesPerNamespace caps distinct claimed usernames per route
+	// namespace in deterministic route order. Zero or negative means unlimited.
+	MaxUsernamesPerNamespace int
 }
 
 // builderChangeLogLimit bounds the per-revision shard change log retained by a
@@ -46,6 +49,7 @@ type builderOutcome struct {
 	accepted     bool
 	entries      []RouteEntry
 	contrib      []string
+	nsAddedCount int
 	upper        int
 	bucketUppers []bucketUpperDelta
 	shardBits    uint32
@@ -68,8 +72,9 @@ type builderEntry struct {
 	heapIdx   int
 	// lastSeen records which names were claimed by earlier routes when the
 	// route was last evaluated.
-	lastSeen []bool
-	out      builderOutcome
+	lastSeen   []bool
+	lastNSUsed int
+	out        builderOutcome
 }
 
 // RouteChange describes a route whose presence, content, or rejection state
@@ -104,13 +109,15 @@ type builderRevMask struct {
 // share immutable backing storage with the Builder and later Plans; callers
 // must not mutate them. A Builder is not safe for concurrent use.
 type Builder struct {
-	opts     BuilderOptions
-	entries  map[builderKey]*builderEntry
-	order    []*builderEntry
-	adds     []*builderEntry
-	mentions map[string][]*builderEntry
-	claimers map[string][]*builderEntry
-	queue    builderHeap
+	opts       BuilderOptions
+	entries    map[builderKey]*builderEntry
+	order      []*builderEntry
+	adds       []*builderEntry
+	mentions   map[string][]*builderEntry
+	claimers   map[string][]*builderEntry
+	nsEntries  map[string][]*builderEntry
+	nsClaimers map[string][]*builderEntry
+	queue      builderHeap
 
 	gen        uint64
 	scanning   bool
@@ -145,7 +152,7 @@ type Builder struct {
 
 // NewBuilder returns an empty incremental Builder.
 func NewBuilder(opts BuilderOptions) *Builder {
-	return &Builder{
+	b := &Builder{
 		opts:     opts,
 		entries:  make(map[builderKey]*builderEntry),
 		mentions: make(map[string][]*builderEntry),
@@ -154,6 +161,11 @@ func NewBuilder(opts BuilderOptions) *Builder {
 
 		pendingChanges: make(map[*builderEntry]*routeSnapshot),
 	}
+	if opts.MaxUsernamesPerNamespace > 0 {
+		b.nsEntries = make(map[string][]*builderEntry)
+		b.nsClaimers = make(map[string][]*builderEntry)
+	}
+	return b
 }
 
 // Len returns the number of routes currently held by the Builder.
@@ -192,6 +204,9 @@ func (b *Builder) Set(route Route, version uint64) {
 			stale:      true,
 		}
 		b.entries[k] = e
+		if b.opts.MaxUsernamesPerNamespace > 0 {
+			b.nsEntries[k.namespace] = append(b.nsEntries[k.namespace], e)
+		}
 		b.pendingChanges[e] = &routeSnapshot{}
 		b.setNames(e)
 		b.adds = append(b.adds, e)
@@ -388,6 +403,13 @@ func (b *Builder) detach(e *builderEntry) {
 	e.removed = true
 	b.anyRemoved = true
 	b.unsetNames(e)
+	if b.opts.MaxUsernamesPerNamespace > 0 {
+		ns := e.key.namespace
+		b.nsEntries[ns] = removeEntryRef(b.nsEntries[ns], e)
+		if len(b.nsEntries[ns]) == 0 {
+			delete(b.nsEntries, ns)
+		}
+	}
 	if e.evaluated {
 		b.applyOutcome(e, builderOutcome{})
 	}
@@ -433,6 +455,19 @@ func (b *Builder) claimedBefore(e *builderEntry) []bool {
 	return seen
 }
 
+func (b *Builder) nsUsedBefore(e *builderEntry) int {
+	if b.opts.MaxUsernamesPerNamespace <= 0 {
+		return 0
+	}
+	used := 0
+	for _, c := range b.nsClaimers[e.key.namespace] {
+		if c != e && builderLess(c, e) {
+			used += c.out.nsAddedCount
+		}
+	}
+	return used
+}
+
 func (b *Builder) processQueue() {
 	if b.queue.Len() == 0 {
 		return
@@ -445,14 +480,16 @@ func (b *Builder) processQueue() {
 			continue
 		}
 		seen := b.claimedBefore(e)
-		if e.evaluated && !e.stale && slices.Equal(seen, e.lastSeen) {
+		nsUsed := b.nsUsedBefore(e)
+		if e.evaluated && !e.stale && slices.Equal(seen, e.lastSeen) && nsUsed == e.lastNSUsed {
 			continue
 		}
 		if bc == nil {
 			bc = newBuildCache()
 		}
-		out := evaluateRoute(e, seen, scratch, bc)
+		out := evaluateRoute(e, seen, nsUsed, b.opts.MaxUsernamesPerNamespace, scratch, bc)
 		e.lastSeen = seen
+		e.lastNSUsed = nsUsed
 		e.stale = false
 		e.evaluated = true
 		b.applyOutcome(e, out)
@@ -462,7 +499,13 @@ func (b *Builder) processQueue() {
 // evaluateRoute mirrors one iteration of Build's per-route loop with the
 // claimed set restricted to the route's own usernames, omitting the
 // MaxTotalConfigBytes check (guarded globally by Builder.assemble).
-func evaluateRoute(e *builderEntry, seen []bool, claimed map[string]bool, bc *buildCache) builderOutcome {
+func evaluateRoute(
+	e *builderEntry,
+	seen []bool,
+	nsUsed, maxPerNS int,
+	claimed map[string]bool,
+	bc *buildCache,
+) builderOutcome {
 	clear(claimed)
 	for i, u := range e.names {
 		if seen[i] {
@@ -477,10 +520,26 @@ func evaluateRoute(e *builderEntry, seen []bool, claimed map[string]bool, bc *bu
 		out.bad = true
 		out.problem = p
 		if !route.Expired && canReserve {
-			reserveRouteUsernames(route, claimed, bc)
+			added := collectReservedUsernames(route, claimed, bc)
+			if maxPerNS <= 0 || nsUsed+len(added) <= maxPerNS {
+				for _, u := range added {
+					claimed[u] = true
+				}
+				out.nsAddedCount = len(added)
+			}
 		}
 	case count == 0:
 	default:
+		var disabledAdded []string
+		if !route.Expired {
+			disabledAdded = collectDisabledReservedUsernames(route, claimed, bc)
+		}
+		newUsers := countPreparedUsernames(single, multi) + len(disabledAdded)
+		if maxPerNS > 0 && nsUsed+newUsers > maxPerNS {
+			out.bad = true
+			out.problem = namespaceQuotaProblem(route.Namespace, maxPerNS)
+			break
+		}
 		out.accepted = true
 		prs := multi
 		if len(multi) == 0 {
@@ -518,9 +577,10 @@ func evaluateRoute(e *builderEntry, seen []bool, claimed map[string]bool, bc *bu
 			})
 			out.entries = append(out.entries, entry)
 		}
-		if !route.Expired {
-			reserveDisabledRuleUsernames(route, claimed, bc)
+		for _, u := range disabledAdded {
+			claimed[u] = true
 		}
+		out.nsAddedCount = newUsers
 	}
 	for _, u := range e.names {
 		if claimed[u] {
@@ -587,6 +647,26 @@ func (b *Builder) applyOutcome(e *builderEntry, next builderOutcome) {
 		}
 	}
 	e.out = next
+	if b.opts.MaxUsernamesPerNamespace > 0 && prev.nsAddedCount != next.nsAddedCount {
+		ns := e.key.namespace
+		if prev.nsAddedCount == 0 {
+			b.nsClaimers[ns] = append(b.nsClaimers[ns], e)
+		} else if next.nsAddedCount == 0 {
+			b.nsClaimers[ns] = removeEntryRef(b.nsClaimers[ns], e)
+			if len(b.nsClaimers[ns]) == 0 {
+				delete(b.nsClaimers, ns)
+			}
+		}
+		b.propagateNamespace(e)
+	}
+}
+
+func (b *Builder) propagateNamespace(e *builderEntry) {
+	for _, m := range b.nsEntries[e.key.namespace] {
+		if m != e && builderLess(e, m) {
+			b.enqueue(m)
+		}
+	}
 }
 
 // propagate queues every route ordered after e that mentions username u.
@@ -615,7 +695,9 @@ func (b *Builder) assemble() Plan {
 		for i, e := range b.order {
 			routes[i] = e.route
 		}
-		plan := Build(routes)
+		plan := BuildWithOptions(routes, BuildOptions{
+			MaxUsernamesPerNamespace: b.opts.MaxUsernamesPerNamespace,
+		})
 		if b.opts.OmitClaimedUsernames {
 			plan.ClaimedUsernames = nil
 		}

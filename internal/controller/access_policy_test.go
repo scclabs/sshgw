@@ -50,8 +50,9 @@ func TestSSHAccessPolicySameCrossAndServiceScoping(t *testing.T) {
 		t.Fatal(err)
 	}
 	const (
-		nsA = "tenant-a"
-		nsB = "tenant-b"
+		nsA                 = "tenant-a"
+		nsB                 = "tenant-b"
+		testPolicySvcShared = "shared"
 	)
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 
@@ -75,9 +76,18 @@ func TestSSHAccessPolicySameCrossAndServiceScoping(t *testing.T) {
 		gw,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsA}},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsB}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testLabelApp, Namespace: nsA}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testPolicySvcOther, Namespace: nsA}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: nsB}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testLabelApp, Namespace: nsA},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testLabelApp}},
+		},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testPolicySvcOther, Namespace: nsA},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testPolicySvcOther}},
+		},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testPolicySvcShared, Namespace: nsB},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testPolicySvcShared}},
+		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testLabelApp), Namespace: nsA},
 			Type:       corev1.SecretTypeOpaque,
@@ -89,7 +99,7 @@ func TestSSHAccessPolicySameCrossAndServiceScoping(t *testing.T) {
 			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
 		},
 		&corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret("shared"), Namespace: nsB},
+			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testPolicySvcShared), Namespace: nsB},
 			Type:       corev1.SecretTypeOpaque,
 			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
 		},
@@ -101,7 +111,7 @@ func TestSSHAccessPolicySameCrossAndServiceScoping(t *testing.T) {
 					Group: v1.GroupVersion.Group, Kind: kindSSHRoute, Namespace: nsA,
 				}},
 				To: []v1.SSHReferenceGrantTo{{
-					Group: "", Kind: kindService, Name: new("shared"),
+					Group: "", Kind: kindService, Name: new(testPolicySvcShared),
 				}},
 			},
 		},
@@ -167,7 +177,7 @@ func TestSSHAccessPolicySameCrossAndServiceScoping(t *testing.T) {
 				Rules: []v1.SSHRouteRule{{
 					Matches:        []v1.SSHRouteMatch{{Username: "ucross"}},
 					AuthorizedKeys: []string{pub},
-					BackendRefs:    []v1.SSHBackendRef{{Name: "shared", Namespace: new(nsB), Username: testLabelApp}},
+					BackendRefs:    []v1.SSHBackendRef{{Name: testPolicySvcShared, Namespace: new(nsB), Username: testLabelApp}},
 				}},
 			},
 		},
@@ -256,7 +266,10 @@ func TestSSHAccessPolicyExpiryFailClosedAndCacheInvalidation(t *testing.T) {
 		},
 		gw,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, ResourceVersion: "1"}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testLabelApp, Namespace: ns, ResourceVersion: "2"}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testLabelApp, Namespace: ns, ResourceVersion: "2"},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testLabelApp}},
+		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testLabelApp), Namespace: ns, ResourceVersion: "3"},
 			Type:       corev1.SecretTypeOpaque,
@@ -487,7 +500,8 @@ var _ = Describe("SSHAccessPolicy and Gateway CIDR/RateLimit", func() {
 		Expect(k8sClient.Create(ctx, &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{Name: testLabelApp, Namespace: nsName},
 			Spec: corev1.ServiceSpec{
-				Ports: []corev1.ServicePort{{Port: 22}},
+				Selector: map[string]string{testLabelApp: testLabelApp},
+				Ports:    []corev1.ServicePort{{Port: 22}},
 			},
 		})).To(Succeed())
 		Expect(k8sClient.Create(ctx, &corev1.Secret{

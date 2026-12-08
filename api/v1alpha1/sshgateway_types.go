@@ -535,6 +535,15 @@ type SSHGatewaySpec struct {
 	// to keep per-client backend connection isolation.
 	// +optional
 	UpstreamMultiplexing *SSHGatewayUpstreamMultiplexingSpec `json:"upstreamMultiplexing,omitempty"`
+
+	// maxUsernamesPerNamespace caps the total number of distinct SSH usernames
+	// a single namespace can claim on this SSHGateway across admitted SSHRoutes
+	// (ordered deterministically by creationTimestamp, namespace, name). Routes
+	// that would push their namespace over the limit are rejected cleanly without
+	// reserving their usernames. Unset means unlimited.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxUsernamesPerNamespace *int32 `json:"maxUsernamesPerNamespace,omitempty"`
 }
 
 // SSHGatewayConnectionLimitsSpec configures per-pod sshgw proxy concurrency caps.

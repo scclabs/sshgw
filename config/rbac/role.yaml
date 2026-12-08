@@ -24,18 +24,6 @@ rules:
   - create
   - patch
 - apiGroups:
-  - apps
-  resources:
-  - deployments
-  verbs:
-  - get
-- apiGroups:
-  - apps
-  resources:
-  - deployments/scale
-  verbs:
-  - update
-- apiGroups:
   - sshgw.scclabs.dev
   resources:
   - sshaccesspolicies

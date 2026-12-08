@@ -88,6 +88,9 @@ const (
 	testMetricShards      = "sshgw_gateway_config_shards"
 	testMetricPlanDur     = "sshgw_gateway_plan_duration_seconds"
 	testTeamPlatform      = "platform"
+	testLabelTeam         = "team"
+	testOtherKey          = "other"
+	testEvilValue         = "evil"
 	testDropValue         = "drop"
 )
 
@@ -278,7 +281,10 @@ func TestBugFix1_AttachedRoutesCountsAcceptedOnly(t *testing.T) {
 	cl := newTestFakeClient(t,
 		gw,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS},
 			Type:       corev1.SecretTypeOpaque,
@@ -533,7 +539,7 @@ func TestP0_HAAndSchedulingBuilders(t *testing.T) {
 		WhenUnsatisfiable: corev1.ScheduleAnyway,
 	}}
 	gw.Spec.PodLabels = map[string]string{
-		"team":                 testTeamPlatform,
+		testLabelTeam:          testTeamPlatform,
 		naming.LabelSSHGateway: "attempt-override",
 	}
 	gw.Spec.PodAnnotations = map[string]string{"custom.io/pod": "annotated"}
@@ -562,7 +568,7 @@ func TestP0_HAAndSchedulingBuilders(t *testing.T) {
 		ps.Affinity == nil || len(ps.TopologySpreadConstraints) != 1 {
 		t.Fatalf("scheduling fields not applied: %+v", ps)
 	}
-	if deploy.Spec.Template.Labels[naming.LabelSSHGateway] != gw.Name || deploy.Spec.Template.Labels["team"] != testTeamPlatform {
+	if deploy.Spec.Template.Labels[naming.LabelSSHGateway] != gw.Name || deploy.Spec.Template.Labels[testLabelTeam] != testTeamPlatform {
 		t.Fatalf("podLabels = %v, selector label must not be overridden", deploy.Spec.Template.Labels)
 	}
 	if deploy.Spec.Template.Annotations["custom.io/pod"] != "annotated" ||
@@ -659,7 +665,10 @@ func TestP0_EventRecorderTransitions(t *testing.T) {
 	cl := newTestFakeClient(t,
 		classObj, gw, route,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS},
 			Type:       corev1.SecretTypeOpaque,
@@ -1065,7 +1074,10 @@ func TestP2_ExpiresAtDeterministicClockAndAutoUnblock(t *testing.T) {
 	cl := newTestFakeClient(t,
 		gw, older, newer,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS},
 			Type:       corev1.SecretTypeOpaque,
@@ -1193,7 +1205,10 @@ func TestP2_ShardBucketOverflowRejectsNewestRoutes(t *testing.T) {
 			Data: map[string][]byte{sshgateway.SSHHostKeyKey: gwHostPriv},
 		},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS},
 			Type:       corev1.SecretTypeOpaque,
@@ -1302,7 +1317,10 @@ func TestP2_ReferenceGrantNoProbeOracle(t *testing.T) {
 		gw, route,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testCallerNS}},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTargetNS}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testTargetSvcName, Namespace: testTargetNS}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testTargetSvcName, Namespace: testTargetNS},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testTargetSvcName}},
+		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testTargetSvcName), Namespace: testTargetNS},
 			Type:       corev1.SecretTypeOpaque,
@@ -1490,24 +1508,25 @@ func TestP2_ExtraHostKeyValidationAndAudit(t *testing.T) {
 	extraPriv, extraPubLine := mustGenECDSAP256(t)
 	gw := makeUnitGateway("extra-audit-gw")
 
+	hostKeyLabels := map[string]string{naming.LabelHostKey: testAuthorizedKeysVal}
 	cl := newTestFakeClient(t,
 		&corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: testExtraHostKeyName, Namespace: configNamespace},
+			ObjectMeta: metav1.ObjectMeta{Name: testExtraHostKeyName, Namespace: configNamespace, Labels: hostKeyLabels},
 			Type:       corev1.SecretTypeOpaque,
 			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: extraPriv},
 		},
 		&corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: ecdsaKeyedSecName, Namespace: configNamespace},
+			ObjectMeta: metav1.ObjectMeta{Name: ecdsaKeyedSecName, Namespace: configNamespace, Labels: hostKeyLabels},
 			Type:       corev1.SecretTypeOpaque,
 			Data:       map[string][]byte{sshHostECDSAKey: extraPriv},
 		},
 		&corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: ed25519SecName, Namespace: configNamespace},
+			ObjectMeta: metav1.ObjectMeta{Name: ed25519SecName, Namespace: configNamespace, Labels: hostKeyLabels},
 			Type:       corev1.SecretTypeOpaque,
 			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: ed25519Priv},
 		},
 		&corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: "corrupt-hostkey", Namespace: configNamespace},
+			ObjectMeta: metav1.ObjectMeta{Name: "corrupt-hostkey", Namespace: configNamespace, Labels: hostKeyLabels},
 			Type:       corev1.SecretTypeOpaque,
 			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: []byte("not-a-pem")},
 		},
@@ -1562,6 +1581,7 @@ func TestP2_ExtraHostKeyValidationAndAudit(t *testing.T) {
 		testFlagHostKeyDir, proxyHostKeyDir,
 		testFlagAuditDir, proxyRecordingsDir,
 		"--audit-format", string(v1.SSHScreenRecordingFormatAsciicast),
+		"--audit-gateway-subdir", gw.Name,
 		testFlagAuditSubdir,
 	} {
 		if !slices.Contains(cEmpty.Args, want) {
@@ -1589,6 +1609,7 @@ func TestP2_ExtraHostKeyValidationAndAudit(t *testing.T) {
 	}
 	cPVC := deployPVC.Spec.Template.Spec.Containers[0]
 	if slices.Contains(cPVC.Args, testFlagAuditSubdir) ||
+		!slices.Contains(cPVC.Args, "--audit-gateway-subdir") ||
 		!slices.Contains(cPVC.Args, string(v1.SSHScreenRecordingFormatTypescript)) {
 		t.Fatalf("PVC audit args unexpected: %v", cPVC.Args)
 	}
@@ -1739,6 +1760,38 @@ func assertSecretCacheTransform(t *testing.T, priv []byte, pub string) {
 		string(authSec.Data["priv"]) != invalidCachedAuthKeysSentinel {
 		t.Fatalf("authorizedKeys Secret Data = %v, want keys.pub + invalid sentinel for priv", authSec.Data)
 	}
+
+	// Unlabeled Secret outside gwNS must drop all non-hostkey keys (including authorized_keys).
+	unlabeledSecObj, err := secTransform(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "unlabeled-app-sec", Namespace: testTenantNS},
+		Type:       corev1.SecretTypeOpaque,
+		Data: map[string][]byte{
+			sshgateway.DefaultAuthorizedKeysDataKey: []byte(pub),
+			"api-token":                             []byte("super-secret"),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unlabeledSecObj.(*corev1.Secret).Data) != 0 {
+		t.Fatalf("unlabeled Secret outside gwNS retained Data = %v, want empty", unlabeledSecObj.(*corev1.Secret).Data)
+	}
+	// Unlabeled <svc>-hostkey Secret keeps only compacted ssh_host_key and drops other keys.
+	hkOnlyObj, err := secTransform(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "svc-hostkey", Namespace: testTenantNS},
+		Type:       corev1.SecretTypeOpaque,
+		Data: map[string][]byte{
+			sshgateway.SSHHostKeyKey:                priv,
+			sshgateway.DefaultAuthorizedKeysDataKey: []byte(pub),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hkOnlySec := hkOnlyObj.(*corev1.Secret)
+	if len(hkOnlySec.Data) != 1 || len(hkOnlySec.Data[sshgateway.SSHHostKeyKey]) == 0 {
+		t.Fatalf("unlabeled hostkey Secret Data = %v, want only %s", hkOnlySec.Data, sshgateway.SSHHostKeyKey)
+	}
 }
 
 func assertServiceCacheTransform(t *testing.T) {
@@ -1778,7 +1831,7 @@ func assertServiceCacheTransform(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            testBackendSvc,
 			Namespace:       testTenantNS,
-			Labels:          map[string]string{"team": testTeamPlatform},
+			Labels:          map[string]string{testLabelTeam: testTeamPlatform},
 			Annotations:     map[string]string{"a": "b"},
 			OwnerReferences: []metav1.OwnerReference{{Name: "owner"}},
 		},
@@ -1796,7 +1849,7 @@ func assertServiceCacheTransform(t *testing.T) {
 	if extSvc.Spec.Type != corev1.ServiceTypeClusterIP ||
 		extSvc.Spec.ClusterIP != "" ||
 		extSvc.Spec.Ports != nil ||
-		extSvc.Spec.Selector != nil ||
+		extSvc.Spec.Selector[testLabelApp] != testBackendSvc ||
 		extSvc.Labels != nil ||
 		extSvc.OwnerReferences != nil ||
 		extSvc.Annotations != nil {

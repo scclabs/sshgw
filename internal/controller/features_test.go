@@ -513,8 +513,12 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 		extraFP := sshgateway.FingerprintSHA256(extraPub)
 
 		extraSec := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Namespace: configNamespace, Name: extraSecKey},
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: extraPriv},
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: configNamespace,
+				Name:      extraSecKey,
+				Labels:    map[string]string{naming.LabelHostKey: testAuthorizedKeysVal},
+			},
+			Data: map[string][]byte{sshgateway.SSHHostKeyKey: extraPriv},
 		}
 		Expect(k8sClient.Create(ctx, extraSec)).To(Succeed())
 		DeferCleanup(func() {
@@ -599,6 +603,7 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 				testFlagHostKeyDir, proxyHostKeyDir,
 				testFlagConfigDir, proxyConfigDir,
 				testFlagAuditDir, proxyRecordingsDir,
+				"--audit-gateway-subdir", gwName,
 				testFlagProxyAllowed, "10.30.0.0/16",
 				testFlagMetricsAddr, ":9105",
 				testFlagFailToBan,
@@ -721,8 +726,12 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 		edPriv, _, err := sshgateway.GenerateEd25519()
 		Expect(err).NotTo(HaveOccurred())
 		edSec := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Namespace: configNamespace, Name: ed25519SecKey},
-			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: edPriv},
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: configNamespace,
+				Name:      ed25519SecKey,
+				Labels:    map[string]string{naming.LabelHostKey: testAuthorizedKeysVal},
+			},
+			Data: map[string][]byte{sshgateway.SSHHostKeyKey: edPriv},
 		}
 		Expect(k8sClient.Create(ctx, edSec)).To(Succeed())
 		DeferCleanup(func() {

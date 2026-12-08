@@ -72,6 +72,7 @@ spec:
   # networkPolicy:
   #   enabled: true
   # --- Optional dual host key rotation & session recording ---
+  # extraHostKeySecretName requires an Opaque Secret labeled sshgw.scclabs.dev/host-key: "true":
   # extraHostKeySecretName: sshgw-main-hostkey-ecdsa
   # audit:
   #   enabled: true
@@ -80,7 +81,8 @@ spec:
   #   maxSessionSize: 64Mi
   #   emptyDir: true
   #   emptyDirSizeLimit: 256Mi
-  # --- Optional capacity & upstream connection reuse ---
+  # --- Optional capacity, multi-tenant quota & upstream connection reuse ---
+  # maxUsernamesPerNamespace: 50
   # connectionLimits:               # raise together with resources.limits.memory
   #   maxConnections: 4096
   #   maxUnauthConnections: 512

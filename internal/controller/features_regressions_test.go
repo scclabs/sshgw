@@ -292,7 +292,10 @@ func TestReg_ReferenceGrantUsernamesAndPorts(t *testing.T) {
 		gw, route, defaultPortRoute, grant,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testCallerNS}},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTargetNS}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testTargetSvcName, Namespace: testTargetNS}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testTargetSvcName, Namespace: testTargetNS},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testTargetSvcName}},
+		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testTargetSvcName), Namespace: testTargetNS},
 			Type:       corev1.SecretTypeOpaque,
@@ -444,14 +447,23 @@ func TestReg_CrossTenantUsernameReservationSemantics(t *testing.T) {
 				gw, older, younger,
 				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS}},
 				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: otherTenantNS}},
-				&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS}},
-				&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: noHostKeySvc, Namespace: testTenantNS}},
+				&corev1.Service{
+					ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS},
+					Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+				},
+				&corev1.Service{
+					ObjectMeta: metav1.ObjectMeta{Name: noHostKeySvc, Namespace: testTenantNS},
+					Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: noHostKeySvc}},
+				},
 				&corev1.Secret{
 					ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS},
 					Type:       corev1.SecretTypeOpaque,
 					Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
 				},
-				&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: otherTenantNS}},
+				&corev1.Service{
+					ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: otherTenantNS},
+					Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+				},
 				&corev1.Secret{
 					ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: otherTenantNS},
 					Type:       corev1.SecretTypeOpaque,
@@ -525,7 +537,10 @@ func TestReg_ParentNotAcceptedOnRejectedGateway(t *testing.T) {
 	cl := newTestFakeClient(t,
 		gw, route,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS},
 			Type:       corev1.SecretTypeOpaque,
@@ -578,7 +593,10 @@ func TestReg_SameNamespaceAuthorizedKeysSecretNoExistenceOracle(t *testing.T) {
 	cl := newTestFakeClient(t,
 		gw, missingSecRoute, missingKeyRoute,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS},
 			Type:       corev1.SecretTypeOpaque,
@@ -587,7 +605,7 @@ func TestReg_SameNamespaceAuthorizedKeysSecretNoExistenceOracle(t *testing.T) {
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: "existing-secret", Namespace: testTenantNS},
 			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{"other": []byte("value")},
+			Data:       map[string][]byte{testOtherKey: []byte("value")},
 		},
 	)
 	r := &SSHRouteReconciler{Client: cl, Scheme: cl.Scheme(), GatewayNamespace: configNamespace}
@@ -925,7 +943,10 @@ func TestReg_SingleNamespaceRejectsCrossNamespaceRefsWithoutCacheErrors(t *testi
 
 	baseClient := newTestFakeClient(t,
 		gw, badParentRoute, badBackendRoute, goodLocalRoute,
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS, ResourceVersion: "1"}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS, ResourceVersion: "1"},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS, ResourceVersion: "1"},
 			Type:       corev1.SecretTypeOpaque,
@@ -1099,7 +1120,10 @@ func TestReg_ForeignNamespaceGatewayDoesNotEvictStateCache(t *testing.T) {
 	cl := newTestFakeClient(t,
 		mainGW, foreignGW, route,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS, ResourceVersion: "1"}},
-		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS, ResourceVersion: "1"}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS, ResourceVersion: "1"},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS, ResourceVersion: "1"},
 			Type:       corev1.SecretTypeOpaque,
@@ -1243,8 +1267,14 @@ func TestReg_MultiRuleRefNotPermittedAndInvalidInlineHostKeyDoNotReserve(t *test
 				gw, older, younger,
 				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS}},
 				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: otherNS}},
-				&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS}},
-				&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: otherNS}},
+				&corev1.Service{
+					ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS},
+					Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+				},
+				&corev1.Service{
+					ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: otherNS},
+					Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+				},
 				&corev1.Secret{
 					ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: otherNS},
 					Type:       corev1.SecretTypeOpaque,
@@ -1630,7 +1660,7 @@ func TestReg_OutOfNamespaceSuspendEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("forbidden errors still patch status and return error for retry", func(t *testing.T) {
+	t.Run("forbidden errors log warning, still patch status, and return nil", func(t *testing.T) {
 		for _, tc := range []struct {
 			name      string
 			failGet   bool
@@ -1677,8 +1707,8 @@ func TestReg_OutOfNamespaceSuspendEdgeCases(t *testing.T) {
 				r := &SSHGatewayReconciler{
 					Client: wrapped, APIReader: wrapped, Scheme: cl.Scheme(), GatewayNamespace: configNamespace,
 				}
-				if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gw)}); !apierrors.IsForbidden(err) {
-					t.Fatalf("Reconcile() error = %v, want Forbidden", err)
+				if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gw)}); err != nil {
+					t.Fatalf("Reconcile() error = %v, want nil when suspend RBAC is disabled", err)
 				}
 				got := &v1.SSHGateway{}
 				if err := cl.Get(t.Context(), client.ObjectKeyFromObject(gw), got); err != nil {
@@ -1686,9 +1716,611 @@ func TestReg_OutOfNamespaceSuspendEdgeCases(t *testing.T) {
 				}
 				if acc := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionAccepted); acc == nil ||
 					acc.Status != metav1.ConditionFalse || acc.Reason != v1.SSHReasonNotGatewayNamespace {
-					t.Fatalf("Accepted = %+v, want False/NotGatewayNamespace even when suspend returns error", acc)
+					t.Fatalf("Accepted = %+v, want False/NotGatewayNamespace", acc)
 				}
+				assertDeploymentReplicas(t, cl, client.ObjectKeyFromObject(dep), 1)
 			})
 		}
 	})
+}
+
+func TestReg_SelectorlessServiceRejectedAndNoReservation(t *testing.T) {
+	const (
+		otherNS    = "tenant-legit"
+		headless   = "headless-svc"
+		sharedUser = "contested"
+	)
+	priv, pub := mustGenEd25519(t)
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+
+	gw := makeUnitGateway("sel-gw")
+	older := &v1.SSHRoute{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "older-headless", Namespace: testTenantNS,
+			UID: "uid-older-headless", Generation: 1, ResourceVersion: "1",
+			CreationTimestamp: metav1.NewTime(time.Unix(10, 0)),
+		},
+		Spec: v1.SSHRouteSpec{
+			ParentRefs: []v1.ParentReference{{Name: gw.Name}},
+			Rules: []v1.SSHRouteRule{{
+				Matches:        []v1.SSHRouteMatch{{Username: sharedUser}},
+				AuthorizedKeys: []string{pub},
+				BackendRefs:    []v1.SSHBackendRef{{Name: headless, Username: testBackendUser}},
+			}},
+		},
+	}
+	younger := &v1.SSHRoute{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "younger-valid", Namespace: otherNS,
+			UID: "uid-younger-valid", Generation: 1, ResourceVersion: "1",
+			CreationTimestamp: metav1.NewTime(time.Unix(20, 0)),
+		},
+		Spec: v1.SSHRouteSpec{
+			ParentRefs: []v1.ParentReference{{Name: gw.Name}},
+			Rules: []v1.SSHRouteRule{{
+				Matches:        []v1.SSHRouteMatch{{Username: sharedUser}},
+				AuthorizedKeys: []string{pub},
+				BackendRefs:    []v1.SSHBackendRef{{Name: testBackendSvc, Username: testBackendUser}},
+			}},
+		},
+	}
+
+	headlessSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: headless, Namespace: testTenantNS, ResourceVersion: "1"},
+		Spec:       corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone},
+	}
+	cl := newTestFakeClient(t,
+		gw, older, younger,
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS, ResourceVersion: "1"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: otherNS, ResourceVersion: "1"}},
+		headlessSvc,
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(headless), Namespace: testTenantNS, ResourceVersion: "1"},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+		},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: otherNS, ResourceVersion: "1"},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: otherNS, ResourceVersion: "1"},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+		},
+	)
+
+	wantMsg := fmt.Sprintf("backend Service %q must define a non-empty pod selector", testTenantNS+"/"+headless)
+	stateCache := NewGatewayStateCache()
+	planRes, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", gw, now, stateCache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if planRes.plan.AcceptedRoutes != 1 || len(planRes.plan.Routes) != 1 {
+		t.Fatalf("plan accepted = %d routes = %d, want 1/1 (problems=%+v)",
+			planRes.plan.AcceptedRoutes, len(planRes.plan.Routes), planRes.plan.Problems)
+	}
+	if p := planRes.plan.Problems[testTenantNS+"/older-headless"]; p.Reason != v1.SSHReasonBackendNotFound || p.Message != wantMsg {
+		t.Fatalf("older-headless plan problem = %+v, want Reason=%s Msg=%q", p, v1.SSHReasonBackendNotFound, wantMsg)
+	}
+	if planRes.plan.Routes[0].RouteKey != otherNS+"/younger-valid" {
+		t.Fatalf("accepted route = %q, want younger-valid", planRes.plan.Routes[0].RouteKey)
+	}
+
+	rr := &SSHRouteReconciler{Client: cl, Scheme: cl.Scheme(), GatewayNamespace: configNamespace}
+	for _, req := range []ctrl.Request{
+		{NamespacedName: client.ObjectKeyFromObject(older)},
+		{NamespacedName: client.ObjectKeyFromObject(younger)},
+	} {
+		if _, err := rr.Reconcile(t.Context(), req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotOld := &v1.SSHRoute{}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(older), gotOld); err != nil {
+		t.Fatal(err)
+	}
+	refCond := meta.FindStatusCondition(gotOld.Status.Parents[0].Conditions, v1.SSHConditionResolvedRefs)
+	if refCond == nil || refCond.Status != metav1.ConditionFalse ||
+		refCond.Reason != v1.SSHReasonBackendNotFound || refCond.Message != wantMsg {
+		t.Fatalf("older-headless ResolvedRefs = %+v, want %s/%q", refCond, v1.SSHReasonBackendNotFound, wantMsg)
+	}
+	gotYoung := &v1.SSHRoute{}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(younger), gotYoung); err != nil {
+		t.Fatal(err)
+	}
+	if acc := meta.FindStatusCondition(gotYoung.Status.Parents[0].Conditions, v1.SSHConditionAccepted); acc == nil ||
+		acc.Status != metav1.ConditionTrue {
+		t.Fatalf("younger-valid Accepted = %+v, want True", acc)
+	}
+
+	// Verify predicate & GatewayStateCache invalidation when Service selector flips.
+	pred := serviceSpecChangedPredicate()
+	withSel := headlessSvc.DeepCopy()
+	withSel.Spec.Selector = map[string]string{testLabelApp: headless}
+	withSel.ResourceVersion = "2"
+	if !pred.Update(event.UpdateEvent{ObjectOld: headlessSvc, ObjectNew: withSel}) {
+		t.Fatal("serviceSpecChangedPredicate missed empty->non-empty Selector change")
+	}
+	otherSel := withSel.DeepCopy()
+	otherSel.Spec.Selector = map[string]string{incTestLabel: "ssh"}
+	if pred.Update(event.UpdateEvent{ObjectOld: withSel, ObjectNew: otherSel}) {
+		t.Fatal("serviceSpecChangedPredicate should not fire when both Selectors are non-empty")
+	}
+	liveSvc := &corev1.Service{}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(headlessSvc), liveSvc); err != nil {
+		t.Fatal(err)
+	}
+	liveSvc.Spec.Selector = map[string]string{testLabelApp: headless}
+	if err := cl.Update(t.Context(), liveSvc); err != nil {
+		t.Fatal(err)
+	}
+	planAfter, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", gw, now, stateCache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if planAfter.plan.AcceptedRoutes != 1 || planAfter.plan.Routes[0].RouteKey != testTenantNS+"/older-headless" {
+		t.Fatalf("after adding selector: accepted=%+v problems=%+v", planAfter.plan.Routes, planAfter.plan.Problems)
+	}
+}
+
+func TestReg_GatewayMetadataAndCIDRAndExtraHostKeyHardening(t *testing.T) {
+	extraPriv, _ := mustGenECDSAP256(t)
+	gw := makeUnitGateway("meta-hardening")
+	gw.UID = types.UID("gw-uid-main")
+	otherGW := makeUnitGateway("other-gw")
+	otherGW.UID = types.UID("gw-uid-other")
+
+	cl := newTestFakeClient(t,
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: configNamespace, Name: "unlabeled-hostkey",
+			},
+			Type: corev1.SecretTypeOpaque,
+			Data: map[string][]byte{sshgateway.SSHHostKeyKey: extraPriv},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: configNamespace, Name: "wrong-type-hostkey",
+				Labels: map[string]string{naming.LabelHostKey: testAuthorizedKeysVal},
+			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{sshgateway.SSHHostKeyKey: extraPriv},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: configNamespace, Name: "other-label-gw-hostkey",
+				Labels: map[string]string{
+					naming.LabelHostKey:    testAuthorizedKeysVal,
+					naming.LabelSSHGateway: otherGW.Name,
+				},
+			},
+			Type: corev1.SecretTypeOpaque,
+			Data: map[string][]byte{sshgateway.SSHHostKeyKey: extraPriv},
+		},
+		func() *corev1.Secret {
+			s := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: configNamespace, Name: "other-owner-hostkey",
+					Labels: map[string]string{naming.LabelHostKey: testAuthorizedKeysVal},
+				},
+				Type: corev1.SecretTypeOpaque,
+				Data: map[string][]byte{sshgateway.SSHHostKeyKey: extraPriv},
+			}
+			setControllerOwner(otherGW, s)
+			return s
+		}(),
+	)
+	r := &SSHGatewayReconciler{Client: cl, Scheme: cl.Scheme(), GatewayNamespace: configNamespace}
+
+	// ExtraHostKey existence/ownership/type/label checks must all return one uniform message.
+	for _, secName := range []string{
+		"absent-hostkey",
+		"unlabeled-hostkey",
+		"wrong-type-hostkey",
+		"other-label-gw-hostkey",
+		"other-owner-hostkey",
+	} {
+		cand := gw.DeepCopy()
+		cand.Spec.ExtraHostKeySecretName = secName
+		_, _, reason, msg, err := r.validateExtraHostKey(t.Context(), cand)
+		if err != nil || reason != v1.SSHReasonInvalid || msg != extraHostKeyNotFoundMsg {
+			t.Fatalf("validateExtraHostKey(%q) = (%q, %q, %v), want Invalid/%q",
+				secName, reason, msg, err, extraHostKeyNotFoundMsg)
+		}
+	}
+
+	// gatewaySecretPredicate must trigger when LabelHostKey or LabelSSHGateway changes in gwNS.
+	secPred := gatewaySecretPredicate(configNamespace)
+	oldSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: configNamespace, Name: "watch-hk"},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{sshgateway.SSHHostKeyKey: extraPriv},
+	}
+	labeledSec := oldSec.DeepCopy()
+	labeledSec.Labels = map[string]string{naming.LabelHostKey: testAuthorizedKeysVal}
+	if !secPred.Update(event.UpdateEvent{ObjectOld: oldSec, ObjectNew: labeledSec}) {
+		t.Fatal("gatewaySecretPredicate missed LabelHostKey addition")
+	}
+	gwOwnedSec := labeledSec.DeepCopy()
+	gwOwnedSec.Labels[naming.LabelSSHGateway] = gw.Name
+	if !secPred.Update(event.UpdateEvent{ObjectOld: labeledSec, ObjectNew: gwOwnedSec}) {
+		t.Fatal("gatewaySecretPredicate missed LabelSSHGateway change")
+	}
+
+	// Dangerous podLabels must be rejected by validation and stripped defensively.
+	for _, badLbl := range []string{
+		"control-plane",
+		"app.kubernetes.io/name",
+		"sshgw.scclabs.dev/custom",
+		"kubernetes.io/hostname",
+		"k8s.io/component",
+	} {
+		cand := gw.DeepCopy()
+		cand.Spec.PodLabels = map[string]string{badLbl: testEvilValue, testLabelTeam: testTeamPlatform}
+		if _, reason, _, err := r.validateGatewaySpec(t.Context(), cand); err != nil || reason != v1.SSHReasonInvalid {
+			t.Fatalf("podLabel %q validation reason = (%q, %v), want Invalid", badLbl, reason, err)
+		}
+		dep := proxyDeployment(cand, naming.SSHGatewayName(cand.Name), testGatewayImage,
+			validatedGatewayConfig{listener: cand.Spec.Listeners[0]}, "hk", testHostKeyHash)
+		if _, leaked := dep.Spec.Template.Labels[badLbl]; leaked {
+			t.Fatalf("proxyDeployment leaked disallowed podLabel %q", badLbl)
+		}
+		if dep.Spec.Template.Labels[testLabelTeam] != testTeamPlatform {
+			t.Fatalf("proxyDeployment dropped allowed podLabel team")
+		}
+	}
+
+	// Dangerous podAnnotations must be rejected and stripped; benign annotations remain allowed.
+	for _, badAnn := range []string{
+		"sshgw.scclabs.dev/hostkey-hash",
+		"kubectl.kubernetes.io/default-container",
+		"kubernetes.io/psp",
+		"k8s.io/custom",
+		"container.apparmor.security.beta.kubernetes.io/sshgw-proxy",
+		"seccomp.security.alpha.kubernetes.io/pod",
+		"vault.hashicorp.com/agent-inject",
+		"sidecar.istio.io/inject",
+		"proxy.istio.io/config",
+		"inject.istio.io/templates",
+		"traffic.sidecar.istio.io/includeInboundPorts",
+		"linkerd.io/inject",
+		"config.linkerd.io/proxy-cpu",
+		"k8s.v1.cni.cncf.io/networks",
+		"cni.projectcalico.org/ipAddrs",
+		"policy.cilium.io/proxy-visibility",
+		"io.cilium/proxy-visibility",
+	} {
+		cand := gw.DeepCopy()
+		cand.Spec.PodAnnotations = map[string]string{badAnn: testEvilValue, "custom.io/note": "ok"}
+		if _, reason, _, err := r.validateGatewaySpec(t.Context(), cand); err != nil || reason != v1.SSHReasonInvalid {
+			t.Fatalf("podAnnotation %q validation reason = (%q, %v), want Invalid", badAnn, reason, err)
+		}
+		anns := proxyPodAnnotations(cand, testHostKeyHash)
+		if val, leaked := anns[badAnn]; leaked && badAnn != naming.AnnotationHostKeyHash {
+			t.Fatalf("proxyPodAnnotations leaked disallowed key %q", badAnn)
+		} else if badAnn == naming.AnnotationHostKeyHash && val != testHostKeyHash {
+			t.Fatalf("proxyPodAnnotations allowed Spec.PodAnnotations to override hostkey-hash: got %q", val)
+		}
+		if anns["custom.io/note"] != "ok" {
+			t.Fatalf("proxyPodAnnotations dropped allowed custom annotation")
+		}
+	}
+
+	// Dangerous serviceAnnotations rejected & stripped; metallb.universe.tf/* & cloud LB kept allowed.
+	for _, badSvcAnn := range []string{
+		"sshgw.scclabs.dev/custom",
+		"kubectl.kubernetes.io/last-applied-configuration",
+		"kubernetes.io/ingress.class",
+		"k8s.io/custom",
+	} {
+		cand := gw.DeepCopy()
+		cand.Spec.ServiceAnnotations = map[string]string{badSvcAnn: testEvilValue, "metallb.universe.tf/address-pool": testPhase2EnvProd}
+		if _, reason, _, err := r.validateGatewaySpec(t.Context(), cand); err != nil || reason != v1.SSHReasonInvalid {
+			t.Fatalf("serviceAnnotation %q validation reason = (%q, %v), want Invalid", badSvcAnn, reason, err)
+		}
+		svc := proxyService(cand, naming.SSHGatewayName(cand.Name), 2222, nil)
+		if _, leaked := svc.Annotations[badSvcAnn]; leaked {
+			t.Fatalf("proxyService leaked disallowed annotation %q", badSvcAnn)
+		}
+		if svc.Annotations["metallb.universe.tf/address-pool"] != testPhase2EnvProd {
+			t.Fatalf("proxyService dropped allowed MetalLB annotation")
+		}
+	}
+	gwAllowedAnn := gw.DeepCopy()
+	gwAllowedAnn.Spec.ServiceAnnotations = map[string]string{
+		"metallb.universe.tf/address-pool":                        "public-pool",
+		"service.beta.kubernetes.io/aws-load-balancer-nlb-target": "ip",
+	}
+	if _, reason, msg, err := r.validateGatewaySpec(t.Context(), gwAllowedAnn); err != nil || reason != "" {
+		t.Fatalf("allowed serviceAnnotations rejected: (%q, %q, %v)", reason, msg, err)
+	}
+
+	// /0 CIDR prefixes in proxyProtocol must be rejected with ReasonInvalidCIDR.
+	for _, wildcard := range []string{"0.0.0.0/0", "::/0", "::ffff:0.0.0.0/96"} {
+		_, reason, _ := validateProxyProtocol(&v1.SSHGatewayProxyProtocolSpec{
+			Enabled:          true,
+			AllowedAddresses: []string{wildcard},
+		})
+		if reason != v1.SSHReasonInvalidCIDR {
+			t.Fatalf("validateProxyProtocol(%q) reason = %q, want %s", wildcard, reason, v1.SSHReasonInvalidCIDR)
+		}
+	}
+}
+
+func TestReg_AuthorizedKeysFromAntiOracleAndSecretProtection(t *testing.T) {
+	priv, pub := mustGenEd25519(t)
+	gw := makeUnitGateway("akf-oracle-gw")
+
+	mkRoute := func(name, user string, src v1.SSHAuthorizedKeysSource) *v1.SSHRoute {
+		return &v1.SSHRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testTenantNS},
+			Spec: v1.SSHRouteSpec{
+				ParentRefs: []v1.ParentReference{{Name: gw.Name}},
+				Rules: []v1.SSHRouteRule{{
+					Matches:            []v1.SSHRouteMatch{{Username: user}},
+					AuthorizedKeysFrom: []v1.SSHAuthorizedKeysSource{src},
+					BackendRefs:        []v1.SSHBackendRef{{Name: testBackendSvc, Username: testBackendUser}},
+				}},
+			},
+		}
+	}
+
+	secIdentityRef := mkRoute("sec-identity", "u-id", v1.SSHAuthorizedKeysSource{
+		SecretRef: &v1.SSHObjectKeySelector{Name: naming.SSHIdentitySecretName, Key: sshgateway.SSHIdentityPrivateKeyKey},
+	})
+	secGWHostKeyRef := mkRoute("sec-gw-hk", "u-hk", v1.SSHAuthorizedKeysSource{
+		SecretRef: &v1.SSHObjectKeySelector{Name: "sshgw-main-hostkey", Key: sshgateway.SSHHostKeyKey},
+	})
+	secUnlabeled := mkRoute("sec-unlabeled", "u-unlab-sec", v1.SSHAuthorizedKeysSource{
+		SecretRef: &v1.SSHObjectKeySelector{Name: "unlabeled-sec", Key: sshgateway.DefaultAuthorizedKeysDataKey},
+	})
+	secLabeledMissingKey := mkRoute("sec-lab-miss", "u-lab-miss", v1.SSHAuthorizedKeysSource{
+		SecretRef: &v1.SSHObjectKeySelector{Name: "labeled-sec", Key: "absent"},
+	})
+	cmMissing := mkRoute("cm-missing", "u-cm-miss", v1.SSHAuthorizedKeysSource{
+		ConfigMapRef: &v1.SSHObjectKeySelector{Name: "absent-cm"},
+	})
+	cmMissingKey := mkRoute("cm-missing-key", "u-cm-key", v1.SSHAuthorizedKeysSource{
+		ConfigMapRef: &v1.SSHObjectKeySelector{Name: "labeled-cm", Key: "absent"},
+	})
+	cmUnlabeledInvalid := mkRoute("cm-unlabeled-bad", "u-cm-unlab-bad", v1.SSHAuthorizedKeysSource{
+		ConfigMapRef: &v1.SSHObjectKeySelector{Name: "unlabeled-bad-cm"},
+	})
+	cmLabeledInvalid := mkRoute("cm-labeled-bad", "u-cm-lab-bad", v1.SSHAuthorizedKeysSource{
+		ConfigMapRef: &v1.SSHObjectKeySelector{Name: "labeled-bad-cm"},
+	})
+
+	cl := newTestFakeClient(t,
+		gw,
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHIdentitySecretName, Namespace: testTenantNS},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{sshgateway.SSHIdentityPrivateKeyKey: priv},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "sshgw-main-hostkey", Namespace: testTenantNS},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "unlabeled-sec", Namespace: testTenantNS},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{sshgateway.DefaultAuthorizedKeysDataKey: []byte(pub)},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "labeled-sec",
+				Namespace: testTenantNS,
+				Labels:    map[string]string{naming.LabelAuthorizedKeys: testAuthorizedKeysVal},
+			},
+			Type: corev1.SecretTypeOpaque,
+			Data: map[string][]byte{testOtherKey: []byte(pub)},
+		},
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "labeled-cm",
+				Namespace: testTenantNS,
+				Labels:    map[string]string{naming.LabelAuthorizedKeys: testAuthorizedKeysVal},
+			},
+			Data: map[string]string{sshgateway.DefaultAuthorizedKeysDataKey: pub},
+		},
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "unlabeled-bad-cm", Namespace: testTenantNS},
+			Data:       map[string]string{sshgateway.DefaultAuthorizedKeysDataKey: "not-a-valid-key"},
+		},
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "labeled-bad-cm",
+				Namespace: testTenantNS,
+				Labels:    map[string]string{naming.LabelAuthorizedKeys: testAuthorizedKeysVal},
+			},
+			Data: map[string]string{sshgateway.DefaultAuthorizedKeysDataKey: "not-a-valid-key"},
+		},
+		secIdentityRef, secGWHostKeyRef, secUnlabeled, secLabeledMissingKey,
+		cmMissing, cmMissingKey, cmUnlabeledInvalid, cmLabeledInvalid,
+	)
+
+	rr := &SSHRouteReconciler{Client: cl, Scheme: cl.Scheme(), GatewayNamespace: configNamespace}
+	for _, rt := range []*v1.SSHRoute{
+		secIdentityRef, secGWHostKeyRef, secUnlabeled, secLabeledMissingKey,
+		cmMissing, cmMissingKey, cmUnlabeledInvalid,
+	} {
+		if _, err := rr.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rt)}); err != nil {
+			t.Fatal(err)
+		}
+		got := &v1.SSHRoute{}
+		if err := cl.Get(t.Context(), client.ObjectKeyFromObject(rt), got); err != nil {
+			t.Fatal(err)
+		}
+		cond := meta.FindStatusCondition(got.Status.Parents[0].Conditions, v1.SSHConditionResolvedRefs)
+		if cond == nil || cond.Status != metav1.ConditionFalse ||
+			cond.Reason != v1.SSHReasonAuthorizedKeysSourceNotFound ||
+			cond.Message != authKeysSourceNotFoundMsg {
+			t.Fatalf("%s ResolvedRefs = %+v, want unified %s/%q",
+				rt.Name, cond, v1.SSHReasonAuthorizedKeysSourceNotFound, authKeysSourceNotFoundMsg)
+		}
+	}
+
+	if _, err := rr.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cmLabeledInvalid)}); err != nil {
+		t.Fatal(err)
+	}
+	gotLabBad := &v1.SSHRoute{}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(cmLabeledInvalid), gotLabBad); err != nil {
+		t.Fatal(err)
+	}
+	acc := meta.FindStatusCondition(gotLabBad.Status.Parents[0].Conditions, v1.SSHConditionAccepted)
+	if acc == nil || acc.Status != metav1.ConditionFalse ||
+		acc.Reason != v1.SSHReasonInvalidAuthorizedKeys || !strings.Contains(acc.Message, "labeled-bad-cm") {
+		t.Fatalf("labeled-bad-cm Accepted = %+v, want InvalidAuthorizedKeys naming ConfigMap", acc)
+	}
+}
+
+func TestReg_MaxUsernamesPerNamespaceController(t *testing.T) {
+	const otherNS = "tenant-b"
+	priv, pub := mustGenEd25519(t)
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+
+	gwZero := makeUnitGateway("quota-zero")
+	gwZero.Spec.MaxUsernamesPerNamespace = new(int32(0))
+	if _, reason, _, err := (&SSHGatewayReconciler{GatewayNamespace: configNamespace}).validateGatewaySpec(t.Context(), gwZero); err != nil || reason != v1.SSHReasonInvalid {
+		t.Fatalf("maxUsernamesPerNamespace=0 reason = (%q, %v), want Invalid", reason, err)
+	}
+
+	gw := makeUnitGateway("quota-gw")
+	gw.Spec.MaxUsernamesPerNamespace = new(int32(2))
+
+	mkRoute := func(ns, name string, sec int64, users ...string) *v1.SSHRoute {
+		matches := make([]v1.SSHRouteMatch, 0, len(users))
+		for _, u := range users {
+			matches = append(matches, v1.SSHRouteMatch{Username: u})
+		}
+		return &v1.SSHRoute{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: ns,
+				UID: types.UID("uid-" + ns + "-" + name), Generation: 1, ResourceVersion: "1",
+				CreationTimestamp: metav1.NewTime(time.Unix(sec, 0)),
+			},
+			Spec: v1.SSHRouteSpec{
+				ParentRefs: []v1.ParentReference{{Name: gw.Name}},
+				Rules: []v1.SSHRouteRule{{
+					Matches:        matches,
+					AuthorizedKeys: []string{pub},
+					BackendRefs:    []v1.SSHBackendRef{{Name: testBackendSvc, Username: testBackendUser}},
+				}},
+			},
+		}
+	}
+
+	r1 := mkRoute(testTenantNS, "r1", 10, "u1", "u2")
+	r2Over := mkRoute(testTenantNS, "r2-over", 20, "u3")
+	r3OtherNS := mkRoute(otherNS, "r3-other", 30, "u3")
+
+	cl := newTestFakeClient(t,
+		gw, r1, r2Over, r3OtherNS,
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenantNS, ResourceVersion: "1"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: otherNS, ResourceVersion: "1"}},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: testTenantNS, ResourceVersion: "1"},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: testTenantNS, ResourceVersion: "1"},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+		},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: testBackendSvc, Namespace: otherNS, ResourceVersion: "1"},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{testLabelApp: testBackendSvc}},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: naming.SSHHostKeySecret(testBackendSvc), Namespace: otherNS, ResourceVersion: "1"},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+		},
+	)
+
+	stateCache := NewGatewayStateCache()
+	planRes, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", gw, now, stateCache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if planRes.plan.AcceptedRoutes != 2 || planRes.plan.Problems[testTenantNS+"/r2-over"].Reason != v1.SSHReasonInvalid {
+		t.Fatalf("plan accepted=%d problems=%+v, want 2 accepted and r2-over Invalid",
+			planRes.plan.AcceptedRoutes, planRes.plan.Problems)
+	}
+
+	rr := &SSHRouteReconciler{Client: cl, Scheme: cl.Scheme(), GatewayNamespace: configNamespace}
+	for _, rt := range []*v1.SSHRoute{r1, r2Over, r3OtherNS} {
+		if _, err := rr.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rt)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotOver := &v1.SSHRoute{}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(r2Over), gotOver); err != nil {
+		t.Fatal(err)
+	}
+	if acc := meta.FindStatusCondition(gotOver.Status.Parents[0].Conditions, v1.SSHConditionAccepted); acc == nil ||
+		acc.Status != metav1.ConditionFalse || acc.Reason != v1.SSHReasonInvalid {
+		t.Fatalf("r2-over Accepted = %+v, want False/Invalid", acc)
+	}
+	gotOther := &v1.SSHRoute{}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(r3OtherNS), gotOther); err != nil {
+		t.Fatal(err)
+	}
+	if acc := meta.FindStatusCondition(gotOther.Status.Parents[0].Conditions, v1.SSHConditionAccepted); acc == nil ||
+		acc.Status != metav1.ConditionTrue {
+		t.Fatalf("r3-other Accepted = %+v, want True (over-quota route must not reserve)", acc)
+	}
+
+	// Quota sibling enqueue must wake r2Over when r1 changes/deletes, and raising quota re-plans cache cleanly.
+	reqs := conflictingRoutesForGatewayNS(t.Context(), cl, configNamespace, r1)
+	if !slices.Contains(reqs, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(r2Over)}) {
+		t.Fatalf("conflictingRoutesForGatewayNS did not enqueue same-namespace quota sibling %v: %v", r2Over.Name, reqs)
+	}
+	gwRaised := &v1.SSHGateway{}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(gw), gwRaised); err != nil {
+		t.Fatal(err)
+	}
+	gwRaised.Spec.MaxUsernamesPerNamespace = new(int32(3))
+	if !routeRelevantGatewayPredicate(configNamespace).Update(event.UpdateEvent{ObjectOld: gw, ObjectNew: gwRaised}) {
+		t.Fatal("routeRelevantGatewayPredicate missed MaxUsernamesPerNamespace update")
+	}
+	if err := cl.Update(t.Context(), gwRaised); err != nil {
+		t.Fatal(err)
+	}
+	planRaised, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", gwRaised, now, stateCache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Raising quota admits older r2Over (t=20), which takes priority on "u3" ahead of r3OtherNS (t=30).
+	if planRaised.plan.AcceptedRoutes != 2 ||
+		planRaised.plan.Problems[otherNS+"/r3-other"].Reason != v1.SSHReasonUsernameConflict {
+		t.Fatalf("after raising quota: accepted=%d problems=%+v, want 2 accepted and r3-other UsernameConflict",
+			planRaised.plan.AcceptedRoutes, planRaised.plan.Problems)
+	}
+	if _, bad := planRaised.plan.Problems[testTenantNS+"/r2-over"]; bad {
+		t.Fatalf("r2-over unexpectedly rejected after raising quota: %+v", planRaised.plan.Problems)
+	}
+	if err := cl.Delete(t.Context(), r2Over); err != nil {
+		t.Fatal(err)
+	}
+	planAfterDelete, err := planSSHGatewayWithCache(t.Context(), cl, configNamespace, "", gwRaised, now, stateCache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if planAfterDelete.plan.AcceptedRoutes != 2 || len(planAfterDelete.plan.Problems) != 0 {
+		t.Fatalf("after deleting r2-over: accepted=%d problems=%+v, want 2/0",
+			planAfterDelete.plan.AcceptedRoutes, planAfterDelete.plan.Problems)
+	}
 }

@@ -21,6 +21,9 @@ const (
 	// LabelAuthorizedKeys marks a ConfigMap or Secret as an SSHRoute authorized_keys source.
 	LabelAuthorizedKeys = "sshgw.scclabs.dev/authorized-keys"
 
+	// LabelHostKey marks a Secret as explicitly opted in as an SSHGateway extra host key.
+	LabelHostKey = "sshgw.scclabs.dev/host-key"
+
 	ComponentSSHGateway        = "ssh-gateway"
 	ComponentSSHGatewayMetrics = "ssh-gateway-metrics"
 

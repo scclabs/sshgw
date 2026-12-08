@@ -225,10 +225,14 @@ func shardBuckets(entries []RouteEntry) [MaxConfigShards][]RouteEntry {
 }
 
 func runBuilderProperty(t *testing.T, seed uint64, steps int) {
+	runBuilderPropertyWithOptions(t, seed, steps, BuilderOptions{})
+}
+
+func runBuilderPropertyWithOptions(t *testing.T, seed uint64, steps int, bOpts BuilderOptions) {
 	t.Helper()
 	f := newBuilderFixture(t)
 	r := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
-	b := NewBuilder(BuilderOptions{})
+	b := NewBuilder(bOpts)
 	model := map[string]builderModelRoute{}
 	var nextVersion uint64
 	newVersion := func() uint64 {
@@ -258,7 +262,7 @@ func runBuilderProperty(t *testing.T, seed uint64, steps int) {
 			slices.Sort(keys)
 			switch op := r.IntN(10); {
 			case op < 3 || len(keys) == 0:
-				ns := pick(r, []string{"ns-a", "ns-b"})
+				ns := pick(r, []string{testNSA, "ns-b"})
 				name := fmt.Sprintf("route-%d", r.IntN(30))
 				k := ns + "/" + name
 				model[k] = builderModelRoute{route: f.randomRoute(r, ns, name), version: newVersion()}
@@ -303,7 +307,9 @@ func runBuilderProperty(t *testing.T, seed uint64, steps int) {
 			routes = append(routes, m.route)
 		}
 		got := b.Commit()
-		want := Build(routes)
+		want := BuildWithOptions(routes, BuildOptions{
+			MaxUsernamesPerNamespace: bOpts.MaxUsernamesPerNamespace,
+		})
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("seed %d step %d: Builder plan differs from Build\n got: %+v\nwant: %+v", seed, step, got, want)
 		}
@@ -533,5 +539,52 @@ func TestBuilderMatchesBuildWithBucketOverflowFallback(t *testing.T) {
 	}
 	if b.Rev() == 0 {
 		t.Fatalf("expected incremental Rev()>0 after removing overflowing routes, got 0")
+	}
+}
+
+func TestBuilderMatchesBuildWithNamespaceQuotaRandomized(t *testing.T) {
+	for seed := range uint64(16) {
+		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
+			runBuilderPropertyWithOptions(t, 2000+seed, 150, BuilderOptions{
+				MaxUsernamesPerNamespace: 3,
+			})
+		})
+	}
+}
+
+func TestBuilderNamespaceQuotaReclaimsOnDelete(t *testing.T) {
+	f := newBuilderFixture(t)
+	b := NewBuilder(BuilderOptions{MaxUsernamesPerNamespace: 2})
+	r1 := Route{
+		Namespace: testNSA, Name: "r1", Created: time.Unix(1, 0),
+		Rules: []Rule{{
+			Usernames: []string{"u1", "u2"}, AuthorizedKeys: []string{f.clientKeys[0]},
+			Backend: testBackend, BackendUser: testBackendUser, HostKey: f.hostKeys[0],
+		}},
+	}
+	r2 := Route{
+		Namespace: testNSA, Name: "r2", Created: time.Unix(2, 0),
+		Rules: []Rule{{
+			Usernames: []string{"u3"}, AuthorizedKeys: []string{f.clientKeys[0]},
+			Backend: testBackend, BackendUser: testBackendUser, HostKey: f.hostKeys[0],
+		}},
+	}
+
+	b.Begin()
+	b.Set(r1, 1)
+	b.Set(r2, 1)
+	p1 := b.Commit()
+	if p1.Problems["ns-a/r2"].Reason != ReasonInvalid {
+		t.Fatalf("r2 problem = %+v, want %s", p1.Problems["ns-a/r2"], ReasonInvalid)
+	}
+	if p1.ClaimedUsernames["u3"] {
+		t.Fatalf("u3 should not be claimed while over quota")
+	}
+
+	b.Begin()
+	b.Set(r2, 1)
+	p2 := b.Commit()
+	if len(p2.Problems) != 0 || p2.AcceptedRoutes != 1 {
+		t.Fatalf("after deleting r1: problems=%+v accepted=%d, want 0/1", p2.Problems, p2.AcceptedRoutes)
 	}
 }

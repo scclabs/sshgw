@@ -53,9 +53,26 @@ func compileProxyProtocol(cfg ProxyProtocolConfig) compiledProxyProtocol {
 	if timeout <= 0 {
 		timeout = 200 * time.Millisecond
 	}
+	filtered := make([]netip.Prefix, 0, len(cfg.AllowedPrefixes))
+	for _, pfx := range cfg.AllowedPrefixes {
+		if !pfx.IsValid() {
+			continue
+		}
+		if pfx.Addr().Is4In6() {
+			if pfx.Bits() < 96 {
+				continue
+			}
+			pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96)
+		}
+		// Never permit /0 wildcard prefixes (0.0.0.0/0, ::/0) in the PROXY allowlist.
+		if pfx.Bits() == 0 {
+			continue
+		}
+		filtered = append(filtered, pfx)
+	}
 	return compiledProxyProtocol{
 		enabled:    cfg.Enabled,
-		allowedSet: sshgateway.NewCIDRSet(cfg.AllowedPrefixes),
+		allowedSet: sshgateway.NewCIDRSet(filtered),
 		timeout:    timeout,
 	}
 }

@@ -71,14 +71,6 @@ var (
 		"sk-ssh-",
 		"sk-ecdsa-",
 	}
-
-	sshPublicKeyTokenBytes = func() [][]byte {
-		out := make([][]byte, len(sshPublicKeyTokenStrings))
-		for i, s := range sshPublicKeyTokenStrings {
-			out[i] = []byte(s)
-		}
-		return out
-	}()
 )
 
 // configMapDataDigest returns "sha256:<64-char-lowercase-hex>" for raw without
@@ -339,7 +331,8 @@ func transformService(gatewayNamespace string) toolscache.TransformFunc {
 			svc.Labels = nil
 			svc.OwnerReferences = nil
 			svc.Spec = corev1.ServiceSpec{
-				Type: svc.Spec.Type,
+				Type:     svc.Spec.Type,
+				Selector: svc.Spec.Selector,
 			}
 			svc.Status = corev1.ServiceStatus{}
 		}
@@ -424,21 +417,20 @@ func filterSecretKeys(data map[string][]byte, isHostKey, labeled bool) map[strin
 			keep[k] = compactCachedHostKey(v)
 			continue
 		}
-		if len(v) > maxCachedAuthKeysBytes || hasPrivateKeyPEMBytes(v) {
-			if labeled {
-				if keep == nil {
-					keep = make(map[string][]byte, 2)
-				}
-				keep[k] = []byte(invalidCachedAuthKeysSentinel)
-			}
+		if !labeled {
 			continue
 		}
-		if labeled || k == sshgateway.DefaultAuthorizedKeysDataKey || hasSSHPublicKeyTokenBytes(v) {
+		if len(v) > maxCachedAuthKeysBytes || hasPrivateKeyPEMBytes(v) {
 			if keep == nil {
 				keep = make(map[string][]byte, 2)
 			}
-			keep[k] = v
+			keep[k] = []byte(invalidCachedAuthKeysSentinel)
+			continue
 		}
+		if keep == nil {
+			keep = make(map[string][]byte, 2)
+		}
+		keep[k] = v
 	}
 	return keep
 }
@@ -477,15 +469,6 @@ func hasPrivateKeyPEMBytes(b []byte) bool {
 func hasSSHPublicKeyToken(s string) bool {
 	for _, tok := range sshPublicKeyTokenStrings {
 		if strings.Contains(s, tok) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasSSHPublicKeyTokenBytes(b []byte) bool {
-	for _, tok := range sshPublicKeyTokenBytes {
-		if bytes.Contains(b, tok) {
 			return true
 		}
 	}

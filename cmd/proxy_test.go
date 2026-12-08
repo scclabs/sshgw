@@ -18,19 +18,16 @@ const (
 	testFlagFailToBanIgnore      = "--failtoban-ignore-cidrs"
 	testFlagIdleTimeout          = "--idle-timeout"
 	testFlagAuditMaxSessionBytes = "--audit-max-session-bytes"
+	testFlagAuditGatewaySubdir   = "--audit-gateway-subdir"
 	testCIDR10                   = "10.0.0.0/8"
 	testWantPositive             = "must be positive"
 	testWantNonNegative          = "must be >= 0"
+	testWantWildcardPrefix       = "wildcard prefix"
+	testWantInvalidAuditSubdir   = "invalid --audit-gateway-subdir"
 )
 
-func TestParseProxyArgsDefaultsAndFlags(t *testing.T) {
-	cfg, logger, err := parseProxyArgs(nil, io.Discard)
-	if err != nil {
-		t.Fatalf("parseProxyArgs(nil) error = %v", err)
-	}
-	if logger == nil {
-		t.Fatal("parseProxyArgs(nil) returned nil logger")
-	}
+func assertDefaultProxyConfig(t *testing.T, cfg proxy.ServerConfig) {
+	t.Helper()
 	if cfg.IdentityKeyPath != defaultIdentityKeyPath {
 		t.Fatalf("IdentityKeyPath = %q, want %q", cfg.IdentityKeyPath, defaultIdentityKeyPath)
 	}
@@ -43,6 +40,48 @@ func TestParseProxyArgsDefaultsAndFlags(t *testing.T) {
 	if cfg.ProxyProtocol.Enabled || cfg.Audit.Enabled {
 		t.Fatalf("expected proxy protocol and audit disabled by default")
 	}
+}
+
+func assertFullProxyConfig(t *testing.T, cfg proxy.ServerConfig) {
+	t.Helper()
+	if cfg.ListenAddr != ":2200" || cfg.ProbeAddr != ":18082" || cfg.MetricsAddr != ":9090" {
+		t.Fatalf("unexpected listen addrs: %+v", cfg)
+	}
+	if cfg.MaxUnauthPerIP != 16 || cfg.FailToBan.MaxTrackedIPs != 4096 || !cfg.FailToBan.LogOnly {
+		t.Fatalf("unexpected limits/failtoban: maxUnauthPerIP=%d ftb=%+v", cfg.MaxUnauthPerIP, cfg.FailToBan)
+	}
+	if cfg.MaxSessionsPerConn != 4 || !cfg.UpstreamMux.Enabled || cfg.UpstreamMux.MaxSessionsPerConn != 6 ||
+		cfg.UpstreamMux.IdleTimeout != 2*time.Minute {
+		t.Fatalf("unexpected session/mux limits: sessions=%d mux=%+v", cfg.MaxSessionsPerConn, cfg.UpstreamMux)
+	}
+	wantPP := []netip.Prefix{netip.MustParsePrefix(testCIDR10), netip.MustParsePrefix("192.0.2.1/32")}
+	if !cfg.ProxyProtocol.Enabled || !slices.Equal(cfg.ProxyProtocol.AllowedPrefixes, wantPP) ||
+		cfg.ProxyProtocol.ReadHeaderTimeout != 500*time.Millisecond {
+		t.Fatalf("unexpected ProxyProtocol: %+v", cfg.ProxyProtocol)
+	}
+	wantIgnore := []netip.Prefix{netip.MustParsePrefix("10.0.0.1/32"), netip.MustParsePrefix("2001:db8::/32")}
+	if !slices.Equal(cfg.FailToBan.IgnoreCIDRs, wantIgnore) {
+		t.Fatalf("FailToBan.IgnoreCIDRs = %v, want %v", cfg.FailToBan.IgnoreCIDRs, wantIgnore)
+	}
+	if !cfg.Audit.Enabled || cfg.Audit.Dir != "/var/log/rec" ||
+		cfg.Audit.Format != proxy.AuditFormatTypescript ||
+		cfg.Audit.GatewaySubdir != "gw-primary" || !cfg.Audit.UsernameAsSubdir {
+		t.Fatalf("unexpected Audit: %+v", cfg.Audit)
+	}
+	if cfg.AllowLoopbackUpstream {
+		t.Fatal("AllowLoopbackUpstream must default to false from CLI args")
+	}
+}
+
+func TestParseProxyArgsDefaultsAndFlags(t *testing.T) {
+	cfg, logger, err := parseProxyArgs(nil, io.Discard)
+	if err != nil {
+		t.Fatalf("parseProxyArgs(nil) error = %v", err)
+	}
+	if logger == nil {
+		t.Fatal("parseProxyArgs(nil) returned nil logger")
+	}
+	assertDefaultProxyConfig(t, cfg)
 
 	args := []string{
 		"--listen-addr", ":2200",
@@ -74,35 +113,14 @@ func TestParseProxyArgsDefaultsAndFlags(t *testing.T) {
 		testFlagFailToBanIgnore, "::ffff:10.0.0.1,2001:db8::/32",
 		"--audit-dir", "/var/log/rec",
 		"--audit-format", "typescript",
+		testFlagAuditGatewaySubdir, "gw-primary",
 		"--audit-username-subdir",
 	}
 	cfg, _, err = parseProxyArgs(args, io.Discard)
 	if err != nil {
 		t.Fatalf("parseProxyArgs(full) error = %v", err)
 	}
-	if cfg.ListenAddr != ":2200" || cfg.ProbeAddr != ":18082" || cfg.MetricsAddr != ":9090" {
-		t.Fatalf("unexpected listen addrs: %+v", cfg)
-	}
-	if cfg.MaxUnauthPerIP != 16 || cfg.FailToBan.MaxTrackedIPs != 4096 || !cfg.FailToBan.LogOnly {
-		t.Fatalf("unexpected limits/failtoban: maxUnauthPerIP=%d ftb=%+v", cfg.MaxUnauthPerIP, cfg.FailToBan)
-	}
-	if cfg.MaxSessionsPerConn != 4 || !cfg.UpstreamMux.Enabled || cfg.UpstreamMux.MaxSessionsPerConn != 6 ||
-		cfg.UpstreamMux.IdleTimeout != 2*time.Minute {
-		t.Fatalf("unexpected session/mux limits: sessions=%d mux=%+v", cfg.MaxSessionsPerConn, cfg.UpstreamMux)
-	}
-	wantPP := []netip.Prefix{netip.MustParsePrefix(testCIDR10), netip.MustParsePrefix("192.0.2.1/32")}
-	if !cfg.ProxyProtocol.Enabled || !slices.Equal(cfg.ProxyProtocol.AllowedPrefixes, wantPP) ||
-		cfg.ProxyProtocol.ReadHeaderTimeout != 500*time.Millisecond {
-		t.Fatalf("unexpected ProxyProtocol: %+v", cfg.ProxyProtocol)
-	}
-	wantIgnore := []netip.Prefix{netip.MustParsePrefix("10.0.0.1/32"), netip.MustParsePrefix("2001:db8::/32")}
-	if !slices.Equal(cfg.FailToBan.IgnoreCIDRs, wantIgnore) {
-		t.Fatalf("FailToBan.IgnoreCIDRs = %v, want %v", cfg.FailToBan.IgnoreCIDRs, wantIgnore)
-	}
-	if !cfg.Audit.Enabled || cfg.Audit.Dir != "/var/log/rec" ||
-		cfg.Audit.Format != proxy.AuditFormatTypescript || !cfg.Audit.UsernameAsSubdir {
-		t.Fatalf("unexpected Audit: %+v", cfg.Audit)
-	}
+	assertFullProxyConfig(t, cfg)
 }
 
 func TestParseProxyArgsIdleAndAuditCap(t *testing.T) {
@@ -202,6 +220,66 @@ func TestParseProxyArgsRejectsInvalidInputs(t *testing.T) {
 			name:    "ipv6 zone rejected",
 			args:    []string{testFlagFailToBanIgnore, "fe80::1%eth0"},
 			wantErr: "invalid --failtoban-ignore-cidrs",
+		},
+		{
+			name:    "wildcard ipv4 /0 rejected in proxy protocol",
+			args:    []string{testFlagProxyProtoAllowed, "0.0.0.0/0"},
+			wantErr: testWantWildcardPrefix,
+		},
+		{
+			name:    "wildcard ipv6 /0 rejected in proxy protocol",
+			args:    []string{testFlagProxyProtoAllowed, "::/0"},
+			wantErr: testWantWildcardPrefix,
+		},
+		{
+			name:    "wildcard 4in6 /96 rejected in proxy protocol",
+			args:    []string{testFlagProxyProtoAllowed, "::ffff:0.0.0.0/96"},
+			wantErr: testWantWildcardPrefix,
+		},
+		{
+			name:    "mixed wildcard /0 rejected in proxy protocol",
+			args:    []string{testFlagProxyProtoAllowed, testCIDR10 + ",0.0.0.0/0"},
+			wantErr: testWantWildcardPrefix,
+		},
+		{
+			name:    "audit gateway subdir slash rejected",
+			args:    []string{testFlagAuditGatewaySubdir, "a/b"},
+			wantErr: testWantInvalidAuditSubdir,
+		},
+		{
+			name:    "audit gateway subdir backslash rejected",
+			args:    []string{testFlagAuditGatewaySubdir, `a\b`},
+			wantErr: testWantInvalidAuditSubdir,
+		},
+		{
+			name:    "audit gateway subdir traversal rejected",
+			args:    []string{testFlagAuditGatewaySubdir, ".."},
+			wantErr: testWantInvalidAuditSubdir,
+		},
+		{
+			name:    "audit gateway subdir uppercase rejected",
+			args:    []string{testFlagAuditGatewaySubdir, "MainGW"},
+			wantErr: testWantInvalidAuditSubdir,
+		},
+		{
+			name:    "audit gateway subdir leading dash rejected",
+			args:    []string{testFlagAuditGatewaySubdir, "-gw"},
+			wantErr: testWantInvalidAuditSubdir,
+		},
+		{
+			name:    "audit gateway subdir trailing dash rejected",
+			args:    []string{testFlagAuditGatewaySubdir, "gw-"},
+			wantErr: testWantInvalidAuditSubdir,
+		},
+		{
+			name:    "audit gateway subdir over 63 chars rejected",
+			args:    []string{testFlagAuditGatewaySubdir, strings.Repeat("a", 64)},
+			wantErr: testWantInvalidAuditSubdir,
+		},
+		{
+			name:    "allow loopback upstream is not a CLI flag",
+			args:    []string{"--allow-loopback-upstream"},
+			wantErr: "flag provided",
 		},
 	}
 

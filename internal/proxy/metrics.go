@@ -52,6 +52,7 @@ type Metrics struct {
 	ConfigReloadErrors prometheus.Counter
 	AuditWriteErrors   prometheus.Counter
 	IdleTimeouts       prometheus.Counter
+	RevokedSessions    prometheus.Counter
 	HandshakeDuration  prometheus.Histogram
 
 	// UpstreamPoolConnections tracks shared upstream SSH connections held by the
@@ -144,6 +145,10 @@ func NewMetrics() *Metrics {
 			Name: "sshgw_proxy_idle_timeouts_total",
 			Help: "Total authenticated SSH connections terminated after exceeding idle timeout.",
 		}),
+		RevokedSessions: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "sshgw_proxy_revoked_sessions_total",
+			Help: "Total active SSH connections closed after authorization or route change.",
+		}),
 		HandshakeDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "sshgw_proxy_handshake_duration_seconds",
 			Help:    "Duration in seconds of downstream SSH handshake and public-key authentication.",
@@ -170,6 +175,7 @@ func NewMetrics() *Metrics {
 		m.ConfigReloadErrors,
 		m.AuditWriteErrors,
 		m.IdleTimeouts,
+		m.RevokedSessions,
 		m.HandshakeDuration,
 		m.UpstreamPoolConnections,
 		m.UpstreamSessionOpens,

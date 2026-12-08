@@ -1383,6 +1383,16 @@ spec:
                 description: loginGraceTime bounds the SSH authentication handshake
                   timeout (1s..10m).
                 type: string
+              maxUsernamesPerNamespace:
+                description: |-
+                  maxUsernamesPerNamespace caps the total number of distinct SSH usernames
+                  a single namespace can claim on this SSHGateway across admitted SSHRoutes
+                  (ordered deterministically by creationTimestamp, namespace, name). Routes
+                  that would push their namespace over the limit are rejected cleanly without
+                  reserving their usernames. Unset means unlimited.
+                format: int32
+                minimum: 1
+                type: integer
               metrics:
                 description: |-
                   metrics configures the sshgw proxy Prometheus metrics endpoint and its

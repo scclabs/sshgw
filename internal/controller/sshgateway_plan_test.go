@@ -23,12 +23,12 @@ func TestAdmits(t *testing.T) {
 		AllowedRoutes: &v1.AllowedRoutes{
 			Namespaces: &v1.RouteNamespaces{
 				From:     v1.RouteNamespacesSelector,
-				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{envLabel: "prod"}},
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{envLabel: testPhase2EnvProd}},
 			},
 		},
 	}
 	cl := newTestFakeClient(t,
-		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-prod", Labels: map[string]string{envLabel: "prod"}}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-prod", Labels: map[string]string{envLabel: testPhase2EnvProd}}},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-dev", Labels: map[string]string{envLabel: "dev"}}},
 	)
 	cases := []struct {
@@ -81,7 +81,7 @@ func TestValidateAllowedRoutes(t *testing.T) {
 				AllowedRoutes: &v1.AllowedRoutes{
 					Namespaces: &v1.RouteNamespaces{
 						From:     v1.RouteNamespacesSelector,
-						Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"tier": testLabelApp}},
+						Selector: &metav1.LabelSelector{MatchLabels: map[string]string{incTestLabel: testLabelApp}},
 					},
 				},
 			},
@@ -105,7 +105,7 @@ func TestValidateAllowedRoutes(t *testing.T) {
 						From: v1.RouteNamespacesSelector,
 						Selector: &metav1.LabelSelector{
 							MatchExpressions: []metav1.LabelSelectorRequirement{{
-								Key:      "tier",
+								Key:      incTestLabel,
 								Operator: metav1.LabelSelectorOperator("Bogus"),
 								Values:   []string{testLabelApp},
 							}},

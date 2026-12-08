@@ -26,7 +26,8 @@ spec:
       authorizedKeys:
         - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea alice@example.com
       # Optional: load keys from same-namespace ConfigMaps/Secrets (default key: authorized_keys).
-      # Label external sources with sshgw.scclabs.dev/authorized-keys: "true".
+      # secretRef requires label sshgw.scclabs.dev/authorized-keys: "true" on the Secret;
+      # label ConfigMaps with sshgw.scclabs.dev/authorized-keys: "true" as well so parse errors surface.
       # authorizedKeysFrom:
       #   - configMapRef:
       #       name: alice-keys

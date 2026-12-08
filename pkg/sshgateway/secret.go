@@ -6,7 +6,7 @@ const SSHHostKeyKey = "ssh_host_ed25519_key"
 
 // DefaultGatewayImage is the container image used to run the native sshgw
 // data-plane proxy when the operator is not given another one via --gateway-image.
-const DefaultGatewayImage = "ghcr.io/scclabs/sshgw:latest"
+const DefaultGatewayImage = "ghcr.io/scclabs/sshgw:0.6.1"
 
 // Secret and ConfigMap data keys used for gateway identity rotation and
 // external authorized_keys sources.

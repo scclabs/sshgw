@@ -20,6 +20,8 @@ import (
 	"testing"
 
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
+
+	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
 
 func TestNewManagerSchemeRecognizesScale(t *testing.T) {
@@ -27,5 +29,34 @@ func TestNewManagerSchemeRecognizesScale(t *testing.T) {
 	gvk := autoscalingv1.SchemeGroupVersion.WithKind("Scale")
 	if !s.Recognizes(gvk) {
 		t.Fatalf("newManagerScheme() does not recognize %v", gvk)
+	}
+}
+
+func TestIsUnpinnedGatewayImage(t *testing.T) {
+	if sshgateway.DefaultGatewayImage != "ghcr.io/scclabs/sshgw:0.6.1" {
+		t.Fatalf("DefaultGatewayImage = %q, want ghcr.io/scclabs/sshgw:0.6.1", sshgateway.DefaultGatewayImage)
+	}
+	if isUnpinnedGatewayImage(sshgateway.DefaultGatewayImage) {
+		t.Fatalf("DefaultGatewayImage %q must be pinned", sshgateway.DefaultGatewayImage)
+	}
+
+	cases := []struct {
+		image string
+		want  bool
+	}{
+		{image: "ghcr.io/scclabs/sshgw:0.6.1", want: false},
+		{image: "localhost:5000/scclabs/sshgw:v1.2.3", want: false},
+		{image: "ghcr.io/scclabs/sshgw@sha256:abcdef0123456789", want: false},
+		{image: "ghcr.io/scclabs/sshgw:latest", want: true},
+		{image: "ghcr.io/scclabs/sshgw", want: true},
+		{image: "localhost:5000/scclabs/sshgw", want: true},
+		{image: "ghcr.io/scclabs/sshgw:", want: true},
+		{image: "ghcr.io/scclabs/sshgw:latest@sha256:abcdef", want: true},
+		{image: "", want: true},
+	}
+	for _, tc := range cases {
+		if got := isUnpinnedGatewayImage(tc.image); got != tc.want {
+			t.Errorf("isUnpinnedGatewayImage(%q) = %v, want %v", tc.image, got, tc.want)
+		}
 	}
 }
