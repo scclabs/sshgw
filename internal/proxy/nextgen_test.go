@@ -1162,3 +1162,111 @@ func TestCLI_SnapshotPubKeyParsingFormats(t *testing.T) {
 		t.Fatalf("raw file parseSnapshotVerifyPubKey = (%x, %v)", got, pErr)
 	}
 }
+
+func TestSnapshotClient_DefaultWritableCacheDir(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+	env := newTestEnv(t)
+	aliceKey := genEd25519Key(t)
+	backendHost := genEd25519Key(t)
+	backend := startMockBackend(t, env.identity.pub, backendHost.signer)
+
+	roCfgDir := filepath.Join(t.TempDir(), "ro-config")
+	if err := os.MkdirAll(roCfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roCfgDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roCfgDir, 0o700) })
+
+	t.Setenv("TMPDIR", t.TempDir())
+
+	rawShard, err := sshgateway.MarshalBinaryShard(0, 1, 1, sshgateway.ShardOptions{}, []sshgateway.RouteEntry{{
+		Usernames:         []string{testUserAlice},
+		Backend:           backend.Addr(),
+		BackendUser:       testBackendUser,
+		WireKeysB64:       []string{aliceKey.wireB64},
+		HostKeyLine:       backendHost.pubLine,
+		ResolvedClusterIP: true,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	man, err := sshgateway.NewSnapshotManifest(
+		1, time.Now().Unix(), 0, 1, 1,
+		[]sshgateway.ShardDigestEntry{sshgateway.BuildShardDigestEntry(0, rawShard, 1)},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := man.Sign(priv); err != nil {
+		t.Fatal(err)
+	}
+	manBytes, err := sshgateway.EncodeSnapshotManifest(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srvHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/gateways/gw/manifest":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(manBytes)
+		case "/v1/gateways/gw/shards/0":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(rawShard)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srvHTTP.Close()
+
+	manURL := srvHTTP.URL + "/v1/gateways/gw/manifest"
+	cliCfg, _, err := ParseCLIArgs([]string{
+		"--config-dir", roCfgDir,
+		"--snapshot-url", manURL,
+		"--snapshot-verify-pubkey", pubB64,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ParseCLIArgs: %v", err)
+	}
+	wantDir := DefaultSnapshotCacheDir()
+	if cliCfg.SnapshotCacheDir != wantDir {
+		t.Fatalf("SnapshotCacheDir = %q, want %q", cliCfg.SnapshotCacheDir, wantDir)
+	}
+	if cliCfg.SnapshotCacheDir == roCfgDir {
+		t.Fatal("SnapshotCacheDir must not fall back to read-only ConfigDir")
+	}
+
+	srv := startTestProxy(t, env, func(c *ServerConfig) {
+		c.ConfigDir = roCfgDir
+		c.SnapshotURL = manURL
+		c.SnapshotVerifyPubKey = pubB64
+		c.SnapshotCacheDir = ""
+		c.SnapshotPollInterval = 5 * time.Second
+	})
+	if srv.cfg.SnapshotCacheDir != wantDir || srv.store.cfg.ConfigDir != wantDir {
+		t.Fatalf("expected SnapshotCacheDir and Store ConfigDir defaulted to %q, got cache=%q store=%q",
+			wantDir, srv.cfg.SnapshotCacheDir, srv.store.cfg.ConfigDir)
+	}
+	if ready, reason := srv.Ready(); !ready {
+		t.Fatalf("expected server ready from writable SnapshotCacheDir with read-only ConfigDir: %s", reason)
+	}
+	entries, err := os.ReadDir(roCfgDir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("read-only ConfigDir was modified or unreadable: entries=%v err=%v", entries, err)
+	}
+
+	cli, err := dialProxyClient(t, srv.Addr(), testUserAlice, env.gwHostKey.pub, ssh.PublicKeys(aliceKey.signer))
+	if err != nil {
+		t.Fatalf("dial snapshot proxy: %v", err)
+	}
+	if got := runExecOutput(t, cli, "ro-cfg-ok"); got != "ok:ro-cfg-ok\n" {
+		t.Fatalf("exec output = %q", got)
+	}
+	_ = cli.Close()
+}

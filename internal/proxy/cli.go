@@ -11,6 +11,7 @@ import (
 	neturl "net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -354,6 +355,12 @@ func parseNetworkCLIFlags(
 	return ppPrefixes, ftbIgnore, blockedPrefixes, nil
 }
 
+// DefaultSnapshotCacheDir returns the writable temporary directory used when
+// --snapshot-url is configured without an explicit --snapshot-cache-dir.
+func DefaultSnapshotCacheDir() string {
+	return filepath.Join(os.TempDir(), "sshgw-snapshot")
+}
+
 func parseSnapshotCLIFlags(
 	snapshotURL, snapshotVerifyPubKey, snapshotCacheDir string,
 ) (trimmedURL, trimmedPubKey, trimmedCacheDir string, err error) {
@@ -369,6 +376,9 @@ func parseSnapshotCLIFlags(
 	}
 	if trimmedPubKey == "" {
 		return "", "", "", errors.New("--snapshot-verify-pubkey is required when --snapshot-url is set")
+	}
+	if trimmedCacheDir == "" {
+		trimmedCacheDir = DefaultSnapshotCacheDir()
 	}
 	return trimmedURL, trimmedPubKey, trimmedCacheDir, nil
 }

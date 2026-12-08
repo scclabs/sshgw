@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -344,7 +345,18 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	effectiveConfigDir := cfg.ConfigDir
-	if cfg.SnapshotCacheDir != "" {
+	if cfg.SnapshotURL != "" {
+		if cfg.SnapshotCacheDir == "" {
+			cfg.SnapshotCacheDir = DefaultSnapshotCacheDir()
+		}
+		if mkErr := os.MkdirAll(cfg.SnapshotCacheDir, 0o700); mkErr != nil {
+			if auditMgr != nil {
+				_ = auditMgr.Close()
+			}
+			return nil, fmt.Errorf("create snapshot cache directory %q: %w", cfg.SnapshotCacheDir, mkErr)
+		}
+		effectiveConfigDir = cfg.SnapshotCacheDir
+	} else if cfg.SnapshotCacheDir != "" {
 		effectiveConfigDir = cfg.SnapshotCacheDir
 	}
 
@@ -390,14 +402,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	var snapClient *SnapshotClient
 	if cfg.SnapshotURL != "" {
-		snapCache := cfg.SnapshotCacheDir
-		if snapCache == "" {
-			snapCache = effectiveConfigDir
-		}
 		snapClient, err = NewSnapshotClient(SnapshotClientConfig{
 			ManifestURL:  cfg.SnapshotURL,
 			VerifyPubKey: cfg.SnapshotVerifyPubKey,
-			CacheDir:     snapCache,
+			CacheDir:     cfg.SnapshotCacheDir,
 			PollInterval: cfg.SnapshotPollInterval,
 			Logger:       cfg.Logger,
 			OnSync: func(uint64) {
