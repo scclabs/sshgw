@@ -291,9 +291,14 @@ func TestParseAuthorizedKeySet(t *testing.T) {
 }
 
 const (
-	testAllowCIDR  = "10.0.0.0/8"
-	testAllowCIDR2 = "172.16.0.0/12"
-	testIPv4       = "10.0.0.1"
+	testAllowCIDR   = "10.0.0.0/8"
+	testAllowCIDR2  = "172.16.0.0/12"
+	testIPv4        = "10.0.0.1"
+	testIPv6        = "2001:db8::1"
+	testIPv6CIDR    = "2001:db8::/32"
+	testIPv6SubCIDR = "2001:db8:1::/48"
+	testClientIPv4  = "10.10.1.5"
+	testProbeIPv4   = "10.1.2.3"
 )
 
 func TestParseCIDRList(t *testing.T) {
@@ -301,7 +306,7 @@ func TestParseCIDRList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseCIDRList() error = %v", err)
 	}
-	want := []string{testAllowCIDR, "192.168.1.0/24", "2001:db8::/32"}
+	want := []string{testAllowCIDR, "192.168.1.0/24", testIPv6CIDR}
 	if !slices.Equal(got, want) {
 		t.Fatalf("ParseCIDRList() = %v, want %v", got, want)
 	}
@@ -348,7 +353,7 @@ func TestParseIPOrCIDRList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseIPOrCIDRList() error = %v", err)
 	}
-	want := []string{testIPv4, "2001:db8::1", "192.168.2.0/24", testAllowCIDR, "2001:db8:1::/48"}
+	want := []string{testIPv4, testIPv6, "192.168.2.0/24", testAllowCIDR, testIPv6SubCIDR}
 	if !slices.Equal(got, want) {
 		t.Fatalf("ParseIPOrCIDRList() = %v, want %v", got, want)
 	}

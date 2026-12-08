@@ -292,7 +292,7 @@ func (e RouteValidationError) Error() string {
 
 // Problem converts the validation error into a Problem value.
 func (e RouteValidationError) Problem() Problem {
-	return Problem{Reason: e.Reason, Message: e.Message}
+	return Problem(e)
 }
 
 // RouteInputs holds raw or pre-resolved rule inputs validated uniformly by
@@ -342,21 +342,21 @@ func ValidateRouteInputs(in RouteInputs) error {
 		var keyBad bool
 		_, _, wireBytes, keyProb, keyBad = prepareRuleAuthorizedKeys(in.AuthorizedKeys, in.AuthorizedKeySets)
 		if keyBad {
-			return RouteValidationError{Reason: keyProb.Reason, Message: keyProb.Message}
+			return RouteValidationError(keyProb)
 		}
 	}
 	cleanAllowed, cleanDenied, _, policyKeys, prob, bad := validateRuleUsernamesAndACLs(
 		in.Usernames, in.AllowedCIDRs, in.DeniedCIDRs, in.AccessPolicies, nil, nil, nil,
 	)
 	if bad {
-		return RouteValidationError{Reason: prob.Reason, Message: prob.Message}
+		return RouteValidationError(prob)
 	}
 	backend := net.JoinHostPort(in.Hostname, strconv.Itoa(in.Port))
 	if budgetProb, over := checkRuleBudget(
 		in.Usernames, backend, in.BackendUser, wireBytes, len(AuthorizedKeyLine(in.HostKey)),
 		cleanAllowed, cleanDenied, policyKeys,
 	); over {
-		return RouteValidationError{Reason: budgetProb.Reason, Message: budgetProb.Message}
+		return RouteValidationError(budgetProb)
 	}
 	return nil
 }
@@ -367,7 +367,7 @@ func ValidateRouteInputs(in RouteInputs) error {
 func ValidateRouteRule(rule Rule) error {
 	_, p, bad, _ := prepareRule(rule, nil, nil, nil)
 	if bad {
-		return RouteValidationError{Reason: p.Reason, Message: p.Message}
+		return RouteValidationError(p)
 	}
 	return nil
 }

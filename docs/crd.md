@@ -136,7 +136,7 @@ spec:
 | `spec.rateLimit.window` | `1m` | 限流统计窗口时长（整秒，`1s`–`1h`）。 |
 | `spec.rateLimit.maxTrackedIPs` | `8192` | 内存限流表最大追踪桶数上限（64–65536），超限时 O(K) 优先保留已限流桶并清理过期/低频项，防止随机 IP 洪水引发 OOM。 |
 | `spec.rateLimit.ignoreIPs` | 空 | 豁免限流的 IP/CIDR 列表（≤64，单项 ≤64 字符；不会自动豁免回环地址 `127.0.0.1/32`、`::1/128`，如需豁免请显式添加）。 |
-| `spec.extraHostKeySecretName` | 空 | 网关命名空间内附加主机密钥 `type: Opaque` Secret 名（DNS 子域名，≤253，不得为 `sshgw-identity`、主主机密钥 Secret 或其他 `SSHGateway` 持有的 `sshgw-*-hostkey` Secret，且**必须带有标签 `sshgw.scclabs.dev/host-key: "true"`**；缺失、无标签、跨网关归属或类型错误均返回统一错误以消除存在性/类型探测 Oracle）。支持标准非 Ed25519 键名 `ssh_host_ecdsa_key` 或 `ssh_host_rsa_key`（同时兼容旧键名 `ssh_host_ed25519_key`）。因 OpenSSH/Go `AddHostKey` 每种算法仅保留一把主机密钥，**必须使用与主 ed25519 密钥不同的算法（ECDSA 或 RSA）**；传入 ed25519 会被拒绝。密钥变化时数据面自动热重载并同步更新 `sshgw.scclabs.dev/hostkey-hash`。 |
+| `spec.extraHostKeySecretName` | 空 | 网关命名空间内附加主机密钥 `type: Opaque` Secret 名（DNS 子域名，≤253，不得为 `sshgw-identity`、主主机密钥 Secret 或其他 `SSHGateway` 持有的 `sshgw-*-hostkey` Secret，且**必须带有标签 `sshgw.scclabs.dev/host-key: "true"`**；缺失、无标签、跨网关归属或类型错误均返回统一错误以消除存在性/类型探测 Oracle）。支持标准非 Ed25519 键名 `ssh_host_ecdsa_key`、`ssh_host_rsa_key` 或 `ssh_host_key`。因 OpenSSH/Go `AddHostKey` 每种算法仅保留一把主机密钥，**必须使用与主 ed25519 密钥不同的算法（ECDSA 或 RSA）**；传入 ed25519 会被拒绝。密钥变化时数据面自动热重载并同步更新 `sshgw.scclabs.dev/hostkey-hash`。 |
 | `spec.audit.enabled` | `false` | 是否启用会话录屏审计（按网关子目录隔离写入容器 `/var/log/sshgw/recordings/<gateway>`，通过 `--audit-gateway-subdir` 与 `os.Root` 沙箱隔离，同时采集 `stdout` 与 `stderr`，打开/写入失败或单会话录屏超过 `spec.audit.maxSessionSize`（默认 `64Mi`）时 fail-closed 拒绝/中止会话）。生产环境建议使用 PVC + `maxSessionSize`。 |
 | `spec.audit.format` | `asciicast` | 录屏格式：`asciicast`（v2 `.cast`，带时间戳与窗口缩放，可用 `asciinema play` 回放）或 `typescript`（纯终端输出文本记录，不含 timing 文件）。 |
 | `spec.audit.usernameAsSubdir` | `true` | 是否按客户端登录用户名创建子目录。 |

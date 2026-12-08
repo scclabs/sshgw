@@ -36,7 +36,7 @@ func FuzzBinaryShardArena(f *testing.F) {
 		f.Fatal(err)
 	}
 	raw, err := MarshalBinaryShard(0, 1, 1, ShardOptions{
-		GatewayAllowedCIDRs: []string{"10.0.0.0/8"},
+		GatewayAllowedCIDRs: []string{testAllowCIDR},
 		GatewayRateLimit:    &RateLimit{MaxConnections: 10, WindowSeconds: 10},
 	}, []RouteEntry{{
 		Usernames:    []string{testUserAlice},
@@ -44,7 +44,7 @@ func FuzzBinaryShardArena(f *testing.F) {
 		BackendUser:  testBackendUser,
 		WireKeysB64:  []string{pubB64},
 		HostKeyLine:  hkPubLine,
-		AllowedCIDRs: []string{"10.1.0.0/16"},
+		AllowedCIDRs: []string{testDenyCIDR16},
 	}})
 	if err != nil {
 		f.Fatal(err)
@@ -53,7 +53,7 @@ func FuzzBinaryShardArena(f *testing.F) {
 	f.Add(CompressShardEnvelope(raw))
 	f.Add([]byte("SSHGWB01short"))
 
-	ip := netip.MustParseAddr("10.1.2.3")
+	ip := netip.MustParseAddr(testProbeIPv4)
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if unpacked, err := DecompressShardEnvelope(data); err == nil {
 			_, _ = OpenBinaryShard(unpacked)
@@ -122,9 +122,9 @@ func FuzzAuthorizedKeyAndHostKey(f *testing.F) {
 }
 
 func FuzzCIDRIntersection(f *testing.F) {
-	f.Add("10.0.0.0/8", "10.1.0.0/16", "10.2.3.4")
-	f.Add("2001:db8::/32", "2001:db8:1::/48", "2001:db8:2::1")
-	f.Add("::/0", "", "10.0.0.1")
+	f.Add(testAllowCIDR, testDenyCIDR16, "10.2.3.4")
+	f.Add(testIPv6CIDR, testIPv6SubCIDR, "2001:db8:2::1")
+	f.Add("::/0", "", testIPv4)
 	f.Add("0.0.0.0/0", "192.0.2.0/24", "::ffff:192.0.2.5")
 
 	pubB64, wireKey := mustEd25519PubWireB64(f, 2)
@@ -175,13 +175,8 @@ func FuzzCIDRIntersection(f *testing.F) {
 			t.Fatal("failed lookup on fuzzed CIDR shard")
 		}
 
-		wantAllowed := true
-		if len(cleanDeny) > 0 && denySet.Contains(ip) {
-			wantAllowed = false
-		}
-		if len(cleanAllow) > 0 && !allowSet.Contains(ip) {
-			wantAllowed = false
-		}
+		wantAllowed := (len(cleanDeny) == 0 || !denySet.Contains(ip)) &&
+			(len(cleanAllow) == 0 || allowSet.Contains(ip))
 		gotAllowed, _ := bs.CheckACL(ref, ip, 100)
 		if gotAllowed != wantAllowed {
 			t.Fatalf("CIDR intersection mismatch for allow=%v deny=%v ip=%v: got=%v want=%v",
@@ -217,7 +212,7 @@ func makeBenchmarkEntries(b *testing.B, count int) ([]RouteEntry, [][]byte, [][]
 			BackendUser:  testBackendUser,
 			WireKeysB64:  []string{b64},
 			HostKeyLine:  hkLine,
-			AllowedCIDRs: []string{"10.0.0.0/8"},
+			AllowedCIDRs: []string{testAllowCIDR},
 		}
 	}
 	return entries, [][]byte{wireKey}, [][]byte{hkWire}
@@ -272,7 +267,7 @@ func BenchmarkDeltaBuilderEncodeShard_100000Routes(b *testing.B) {
 func BenchmarkBinaryShardLookup_100000Routes(b *testing.B) {
 	entries, clientWires, hostWires := makeBenchmarkEntries(b, 100000)
 	raw, err := MarshalBinaryShard(0, 1, 1, ShardOptions{
-		GatewayAllowedCIDRs: []string{"10.0.0.0/8"},
+		GatewayAllowedCIDRs: []string{testAllowCIDR},
 	}, entries)
 	if err != nil {
 		b.Fatal(err)
@@ -281,7 +276,7 @@ func BenchmarkBinaryShardLookup_100000Routes(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	ip := netip.MustParseAddr("10.1.2.3")
+	ip := netip.MustParseAddr(testProbeIPv4)
 	wireKey := clientWires[0]
 	hkWire := hostWires[0]
 

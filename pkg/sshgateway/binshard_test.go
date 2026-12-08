@@ -14,7 +14,17 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-func TestBinaryShardRoundTripAndLookups(t *testing.T) {
+type binaryShardTestFixture struct {
+	wire1   []byte
+	wire2   []byte
+	hkEd    ssh.PublicKey
+	hkRSA   ssh.PublicKey
+	opts    ShardOptions
+	entries []RouteEntry
+}
+
+func newBinaryShardTestFixture(t *testing.T) binaryShardTestFixture {
+	t.Helper()
 	_, cLine1, err := GenerateEd25519()
 	if err != nil {
 		t.Fatal(err)
@@ -44,7 +54,7 @@ func TestBinaryShardRoundTripAndLookups(t *testing.T) {
 	}
 
 	opts := ShardOptions{
-		GatewayAllowedCIDRs: []string{"10.0.0.0/8", "2001:db8::/32"},
+		GatewayAllowedCIDRs: []string{testAllowCIDR, testIPv6CIDR},
 		GatewayDeniedCIDRs:  []string{"10.99.0.0/16"},
 		GatewayRateLimit: &RateLimit{
 			MaxConnections: 50,
@@ -57,19 +67,19 @@ func TestBinaryShardRoundTripAndLookups(t *testing.T) {
 	entries := []RouteEntry{
 		{
 			Usernames:   []string{testUserAlice, testUserAliceRO},
-			Backend:     "10.96.1.10:22",
+			Backend:     testBackendIP,
 			BackendUser: testBackendUser,
 			WireKeysB64: []string{b64k1},
 			HostKeyLine: AuthorizedKeyLine(hkEd),
 			AllowedCIDRs: []string{
 				"10.10.0.0/16",
-				"2001:db8:1::/48",
+				testIPv6SubCIDR,
 			},
 			DeniedCIDRs: []string{"10.10.9.9/32"},
 			AccessPolicies: []AccessPolicy{
 				{
 					AllowListMode: true,
-					AllowedCIDRs:  []string{"10.10.1.0/24", "2001:db8:1::/48"},
+					AllowedCIDRs:  []string{"10.10.1.0/24", testIPv6SubCIDR},
 					DeniedCIDRs:   []string{"10.10.1.250/32"},
 				},
 			},
@@ -85,7 +95,20 @@ func TestBinaryShardRoundTripAndLookups(t *testing.T) {
 		},
 	}
 
-	raw, err := MarshalBinaryShard(0, 4, 42, opts, entries)
+	return binaryShardTestFixture{
+		wire1:   wire1,
+		wire2:   wire2,
+		hkEd:    hkEd,
+		hkRSA:   hkRSA,
+		opts:    opts,
+		entries: entries,
+	}
+}
+
+func TestBinaryShardRoundTripAndLookups(t *testing.T) {
+	fx := newBinaryShardTestFixture(t)
+
+	raw, err := MarshalBinaryShard(0, 4, 42, fx.opts, fx.entries)
 	if err != nil {
 		t.Fatalf("MarshalBinaryShard() error = %v", err)
 	}
@@ -97,6 +120,15 @@ func TestBinaryShardRoundTripAndLookups(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenBinaryShard() error = %v", err)
 	}
+
+	assertBinaryShardMeta(t, raw, bs)
+	assertBinaryShardAlice(t, bs, fx)
+	assertBinaryShardBob(t, bs, fx.wire2)
+	assertBinaryShardGlobalAndEmpty(t, bs, fx.wire1)
+}
+
+func assertBinaryShardMeta(t *testing.T, raw []byte, bs *BinaryShard) {
+	t.Helper()
 	if bs.Generation() != 42 || bs.ShardIndex() != 0 || bs.ShardCount() != 4 || bs.RouteCount() != 2 {
 		t.Fatalf("unexpected header metadata: gen=%d idx=%d cnt=%d routes=%d",
 			bs.Generation(), bs.ShardIndex(), bs.ShardCount(), bs.RouteCount())
@@ -105,7 +137,10 @@ func TestBinaryShardRoundTripAndLookups(t *testing.T) {
 	if bs.Digest() != wantSum || bs.DigestHex() != hex.EncodeToString(wantSum[:]) {
 		t.Fatal("binary shard digest helper mismatch")
 	}
+}
 
+func assertBinaryShardAlice(t *testing.T, bs *BinaryShard, fx binaryShardTestFixture) {
+	t.Helper()
 	refAlice, ok := bs.LookupUser(testUserAlice)
 	if !ok {
 		t.Fatal("LookupUser(alice) = false")
@@ -117,22 +152,26 @@ func TestBinaryShardRoundTripAndLookups(t *testing.T) {
 	if !bs.ResolvedClusterIP(refAlice) {
 		t.Fatal("expected ResolvedClusterIP=true for 10.96.1.10:22")
 	}
-	if bs.Backend(refAlice) != "10.96.1.10:22" || bs.BackendUser(refAlice) != testBackendUser {
+	if bs.Backend(refAlice) != testBackendIP || bs.BackendUser(refAlice) != testBackendUser {
 		t.Fatalf("alice backend mismatch: %q / %q", bs.Backend(refAlice), bs.BackendUser(refAlice))
 	}
 	if bs.ExpiresAtUnix(refAlice) != 2000 {
 		t.Fatalf("alice ExpiresAtUnix = %d, want 2000", bs.ExpiresAtUnix(refAlice))
 	}
-	if !bs.AuthorizeKey(refAlice, wire1) || bs.AuthorizeKey(refAlice, wire2) || bs.AuthorizeKey(refAlice, nil) {
+	if !bs.AuthorizeKey(refAlice, fx.wire1) || bs.AuthorizeKey(refAlice, fx.wire2) || bs.AuthorizeKey(refAlice, nil) {
 		t.Fatal("alice AuthorizeKey failed invariant")
 	}
-	if !bs.MatchHostKey(refAlice, hkEd.Marshal()) || bs.MatchHostKey(refAlice, hkRSA.Marshal()) {
+	if !bs.MatchHostKey(refAlice, fx.hkEd.Marshal()) || bs.MatchHostKey(refAlice, fx.hkRSA.Marshal()) {
 		t.Fatal("alice MatchHostKey failed invariant")
 	}
 	if algos := bs.HostKeyAlgorithms(refAlice); !slices.Equal(algos, []string{ssh.KeyAlgoED25519}) {
 		t.Fatalf("alice HostKeyAlgorithms = %v", algos)
 	}
+	assertBinaryShardAliceACL(t, bs, refAlice)
+}
 
+func assertBinaryShardAliceACL(t *testing.T, bs *BinaryShard, ref BinaryRouteRef) {
+	t.Helper()
 	// ACL 3-layer intersection + IPv4-mapped + expiration checks.
 	aclCases := []struct {
 		name string
@@ -140,10 +179,10 @@ func TestBinaryShardRoundTripAndLookups(t *testing.T) {
 		now  int64
 		want bool
 	}{
-		{"allowed v4", "10.10.1.5", 1999, true},
+		{"allowed v4", testClientIPv4, 1999, true},
 		{"allowed v4-mapped v6", "::ffff:10.10.1.5", 1999, true},
 		{"allowed v6", "2001:db8:1::1", 1999, true},
-		{"expired at exact timestamp", "10.10.1.5", 2000, false},
+		{"expired at exact timestamp", testClientIPv4, 2000, false},
 		{"denied by gateway", "10.99.0.1", 100, false},
 		{"denied by access policy", "10.10.1.250", 100, false},
 		{"denied by route", "10.10.9.9", 100, false},
@@ -151,12 +190,15 @@ func TestBinaryShardRoundTripAndLookups(t *testing.T) {
 		{"outside gateway allowlist", "192.0.2.5", 100, false},
 	}
 	for _, tc := range aclCases {
-		got, reason := bs.CheckACL(refAlice, netip.MustParseAddr(tc.ip), tc.now)
+		got, reason := bs.CheckACL(ref, netip.MustParseAddr(tc.ip), tc.now)
 		if got != tc.want {
 			t.Errorf("%s: CheckACL(%s, %d) = (%v, %q), want %v", tc.name, tc.ip, tc.now, got, reason, tc.want)
 		}
 	}
+}
 
+func assertBinaryShardBob(t *testing.T, bs *BinaryShard, wire2 []byte) {
+	t.Helper()
 	// Bob: hostname backend (not IP literal), RSA SHA2 algorithms, DenyAll policy.
 	refBob, ok := bs.LookupUser(testUserBob)
 	if !ok {
@@ -173,10 +215,13 @@ func TestBinaryShardRoundTripAndLookups(t *testing.T) {
 	) {
 		t.Fatalf("bob RSA HostKeyAlgorithms = %v", algos)
 	}
-	if okBob, _ := bs.CheckACL(refBob, netip.MustParseAddr("10.0.0.1"), 100); okBob {
+	if okBob, _ := bs.CheckACL(refBob, netip.MustParseAddr(testIPv4), 100); okBob {
 		t.Fatal("bob DenyAll policy must fail closed")
 	}
+}
 
+func assertBinaryShardGlobalAndEmpty(t *testing.T, bs *BinaryShard, wire1 []byte) {
+	t.Helper()
 	if _, found := bs.LookupUser("unknown-user"); found {
 		t.Fatal("LookupUser(unknown) unexpectedly succeeded")
 	}
@@ -221,7 +266,7 @@ func TestBinaryShardZeroAllocs(t *testing.T) {
 	hkWire := hk.Marshal()
 
 	opts := ShardOptions{
-		GatewayAllowedCIDRs: []string{"10.0.0.0/8"},
+		GatewayAllowedCIDRs: []string{testAllowCIDR},
 		GatewayRateLimit: &RateLimit{
 			MaxConnections: 10,
 			WindowSeconds:  10,
@@ -234,7 +279,7 @@ func TestBinaryShardZeroAllocs(t *testing.T) {
 		BackendUser:    testBackendUser,
 		WireKeysB64:    []string{base64.StdEncoding.EncodeToString(wireKey)},
 		HostKeyLine:    AuthorizedKeyLine(hk),
-		AllowedCIDRs:   []string{"10.1.0.0/16"},
+		AllowedCIDRs:   []string{testDenyCIDR16},
 		AccessPolicies: []AccessPolicy{{AllowListMode: true, AllowedCIDRs: []string{"10.1.2.0/24"}}},
 		ExpiresAtUnix:  9999999999,
 	}
@@ -250,7 +295,7 @@ func TestBinaryShardZeroAllocs(t *testing.T) {
 	if !ok {
 		t.Fatal("LookupUser(alice) failed")
 	}
-	ip := netip.MustParseAddr("10.1.2.3")
+	ip := netip.MustParseAddr(testProbeIPv4)
 
 	checkZeroAlloc := func(name string, fn func()) {
 		t.Helper()

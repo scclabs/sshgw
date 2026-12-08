@@ -60,13 +60,13 @@ func TestMarshalAndCompileShardRoundTrip(t *testing.T) {
 	b64k2 := base64.StdEncoding.EncodeToString(pub2.Marshal())
 
 	opts := ShardOptions{
-		GatewayAllowedCIDRs: []string{testOfficeCIDR, "2001:db8::/32"},
+		GatewayAllowedCIDRs: []string{testOfficeCIDR, testIPv6CIDR},
 		GatewayDeniedCIDRs:  []string{"203.0.113.250/32"},
 		GatewayRateLimit: &RateLimit{
 			MaxConnections: 20,
 			WindowSeconds:  60,
 			MaxTrackedIPs:  8192,
-			IgnoreCIDRs:    []string{"10.0.0.1", "10.1.0.0/16"},
+			IgnoreCIDRs:    []string{testIPv4, testDenyCIDR16},
 		},
 	}
 	sharedPol := AccessPolicy{
@@ -170,7 +170,7 @@ func assertCompiledShardRoundTrip(t *testing.T, compiled *CompiledShard, rev str
 		!bytes.Equal(crAlice.HostKeyWire, hk.Marshal()) ||
 		!slices.Equal(crAlice.HostKeyAlgos, HostKeyAlgorithmsFor(hk.Type())) ||
 		!crAlice.AllowCIDRs.Contains(netip.MustParseAddr("10.2.3.4")) ||
-		!crAlice.DenyCIDRs.Contains(netip.MustParseAddr("10.1.2.3")) ||
+		!crAlice.DenyCIDRs.Contains(netip.MustParseAddr(testProbeIPv4)) ||
 		crAlice.DenyAll {
 		t.Fatalf("compiled alice route mismatch: %+v", crAlice)
 	}
@@ -201,7 +201,7 @@ func TestCompileShardRejectsCorruptionAndTampering(t *testing.T) {
 	}
 
 	// Corrupt body without updating SHA-256 revision -> must fail.
-	tampered := bytes.Replace(valid, []byte("alice"), []byte("mallory"), 1)
+	tampered := bytes.Replace(valid, []byte(testUserAlice), []byte("mallory"), 1)
 	if _, err := CompileShard(tampered, 0); err == nil {
 		t.Fatal("CompileShard accepted tampered body, want digest error")
 	}
@@ -397,7 +397,7 @@ func TestParseIPOrCIDRToCIDRList(t *testing.T) {
 		"203.0.113.10/32",
 		"::ffff:203.0.113.10",
 		"10.0.1.5/16",
-		"2001:db8::1",
+		testIPv6,
 		"2001:db8:0:0::1/128",
 	})
 	if err != nil {

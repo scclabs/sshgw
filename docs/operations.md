@@ -49,8 +49,8 @@ kubectl -n sshgw-system get events --field-selector reportingComponent=sshgw --s
 在默认 `Standard` 模式下，分片 0（`sshgw-<gateway>`）与后续分片（`sshgw-<gateway>-shard-1..N-1`）承载 `SSHGWBIN v1`（`SSHGWLZ4` 压缩）零拷贝二进制分片或紧凑路由分片。所有分片槽位已通过 `optional: true` 预投影到 Deployment 卷中，独立 `sshgw-proxy` 通过原生 `inotify`/`kqueue` 监听 `..data` 符号链接原子切换事件执行零轮询无锁增量热重载（空闲时 `0 syscalls/s`，带 90s 多分片同步漂移 LKG 宽限窗），分片数扩缩与路由变更均**不会重启 Pod**。在 `Hyperscale` 模式下，数据面通过 Ed25519 签名二进制增量快照流配合 `spec.partition` 分区裁剪加载所属分区快照。
 
 ```bash
-# 查看主分片紧凑路由与 CIDR 数据表（routes-00.dat）
-kubectl -n sshgw-system get configmap sshgw-main -o jsonpath='{.data.routes-00\.dat}'
+# 查看主分片 SSHGWBIN v1 二进制路由表（routes-00.dat，位于 binaryData）
+kubectl -n sshgw-system get configmap sshgw-main -o jsonpath='{.binaryData.routes-00\.dat}' | base64 -d | wc -c
 
 # 列出全部 ConfigMap 分片
 kubectl -n sshgw-system get configmap -l sshgw.scclabs.dev/ssh-gateway=main,sshgw.scclabs.dev/config-shard
@@ -76,7 +76,7 @@ kubectl -n sshgw-system get configmap -l sshgw.scclabs.dev/ssh-gateway=main,sshg
    kubectl -n sshgw-system annotate secret sshgw-identity \
      sshgw.scclabs.dev/rotate-identity=promote --overwrite
    ```
-   在 `Secret/sshgw-identity` 上确认 `IdentityKeyPromoted` 事件与 `identity-rotation-phase=promoted`；kubelet 同步挂载后，`sshgw-proxy` 每 2 秒自动热重载身份私钥（零 Pod 重启），新建立的 SSH 连接自动使用 K2 登录后端。
+   在 `Secret/sshgw-identity` 上确认 `IdentityKeyPromoted` 事件与 `identity-rotation-phase=promoted`；kubelet 同步挂载后，`sshgw-proxy` 通过事件监听（inotify/kqueue）立即热重载身份私钥（零轮询、零 Pod 重启），新建立的 SSH 连接自动使用 K2 登录后端。
 
 3. **清理阶段（`finalize`）**：确认业务稳定后移除旧密钥 K1，结束轮换：
    ```bash
@@ -91,7 +91,7 @@ kubectl -n sshgw-system get configmap -l sshgw.scclabs.dev/ssh-gateway=main,sshg
 
 OpenSSH 与 Go `ssh.ServerConfig.AddHostKey` 为每种主机密钥算法仅保留一把密钥。由于主密钥 `sshgw-<gateway>-hostkey` 为 `ed25519`，`extraHostKeySecretName` **必须使用不同算法**（ECDSA 或 RSA；传入 `ed25519` 会被控制器拒绝以避免静默覆盖主密钥），作为零中断切换的过渡密钥：
 
-1. 在网关命名空间创建 `type: Opaque` 的附加主机密钥 Secret（例如使用 `ssh-keygen -t ecdsa -b 256` 生成 ECDSA 或 RSA 私钥，存入键名 `ssh_host_ecdsa_key` 或 `ssh_host_rsa_key`，亦兼容旧键名 `ssh_host_ed25519_key`；Secret 名称不得为 `sshgw-identity` 或 `sshgw-<gateway>-hostkey`），并为其打上标签 `sshgw.scclabs.dev/host-key=true`（缺失该标签会统一报未找到或未授权错误）。
+1. 在网关命名空间创建 `type: Opaque` 的附加主机密钥 Secret（例如使用 `ssh-keygen -t ecdsa -b 256` 生成 ECDSA 或 RSA 私钥，存入键名 `ssh_host_ecdsa_key`、`ssh_host_rsa_key` 或 `ssh_host_key`；Secret 名称不得为 `sshgw-identity` 或 `sshgw-<gateway>-hostkey`），并为其打上标签 `sshgw.scclabs.dev/host-key=true`（缺失该标签会统一报未找到或未授权错误）。
 2. 在 `SSHGateway.spec.extraHostKeySecretName` 中引用该 Secret：控制器将其与主密钥一并挂载至 `/etc/sshgw/hostkeys`，`sshgw-proxy` 同时对外提供主 `ed25519` 与附加 `ECDSA`/`RSA` 两把主机密钥并自动更新 `sshgw.scclabs.dev/hostkey-hash` 触发滚动生效，`status.extraHostKeyFingerprint` 公布附加密钥指纹，客户端可先将附加算法指纹加入 `known_hosts`。
 3. 如需轮换主 `ed25519` 密钥：待客户端完成附加算法指纹信任后，用新 `ed25519` 私钥替换 `sshgw-<gateway>-hostkey` 的 `ssh_host_ed25519_key`。数据面既支持热重载，控制器检测到指纹变化后也会自动更新 Pod 模板上的 `sshgw.scclabs.dev/hostkey-hash` 触发滚动更新（无需手工 `kubectl rollout restart`）；待客户端更新新 `ed25519` 指纹后，再清空 `spec.extraHostKeySecretName`。
 
