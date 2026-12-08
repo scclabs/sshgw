@@ -9,7 +9,6 @@ rules:
   resources:
   - configmaps
   - namespaces
-  - secrets
   - services
   verbs:
   - get
@@ -66,13 +65,6 @@ rules:
   - patch
   - update
   - watch
-- apiGroups:
-  - ""
-  resources:
-  - pods
-  verbs:
-  - list
-  - patch
 - apiGroups:
   - ""
   resources:
