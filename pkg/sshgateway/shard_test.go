@@ -217,7 +217,12 @@ func TestCompileShardRejectsCorruptionAndTampering(t *testing.T) {
 		return append([]byte(hex.EncodeToString(sum[:])+"\n"), body...)
 	}
 
-	cert := &ssh.Certificate{Key: kPub, CertType: ssh.UserCert, ValidBefore: ssh.CertTimeInfinity}
+	cert := &ssh.Certificate{
+		Key:             kPub,
+		CertType:        ssh.UserCert,
+		ValidPrincipals: []string{testUserAlice},
+		ValidBefore:     ssh.CertTimeInfinity,
+	}
 	if err := cert.SignCert(rand.Reader, mustSigner(t)); err != nil {
 		t.Fatal(err)
 	}

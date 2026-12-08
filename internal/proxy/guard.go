@@ -388,10 +388,13 @@ type FailToBanConfig struct {
 	IgnoreCIDRs   []netip.Prefix
 }
 
+const failToBanLogOnlyWarnInterval = time.Minute
+
 type banEntry struct {
-	expiresAtNano int64
-	failures      uint32
-	banned        bool
+	expiresAtNano       int64
+	lastLogOnlyWarnNano int64
+	failures            uint32
+	banned              bool
 }
 
 type banShard struct {
@@ -509,11 +512,19 @@ func (f *FailToBan) Allow(ip netip.Addr) bool {
 		return true
 	}
 	failures := e.failures
+	shouldWarn := false
+	if f.cfg.LogOnly && (e.lastLogOnlyWarnNano == 0 || nowNano-e.lastLogOnlyWarnNano >= failToBanLogOnlyWarnInterval.Nanoseconds()) {
+		e.lastLogOnlyWarnNano = nowNano
+		sh.entries[key] = e
+		shouldWarn = true
+	}
 	sh.mu.Unlock()
 
 	if f.cfg.LogOnly {
-		f.logger.Warn("FailToBan log-only would reject banned source",
-			"bucket", key.String(), "failures", failures)
+		if shouldWarn {
+			f.logger.Warn("FailToBan log-only would reject banned source",
+				"bucket", key.String(), "failures", failures)
+		}
 		return true
 	}
 	return false
@@ -538,7 +549,7 @@ func (f *FailToBan) RecordSuccess(ip netip.Addr) {
 	sh.mu.Unlock()
 }
 
-// RecordFailure records an authentication or handshake failure for ip.
+// RecordFailure records an authentication failure for ip.
 func (f *FailToBan) RecordFailure(ip netip.Addr) {
 	if !f.cfg.Enabled || !ip.IsValid() {
 		return
@@ -561,6 +572,7 @@ func (f *FailToBan) RecordFailure(ip netip.Addr) {
 		if nowNano >= e.expiresAtNano {
 			e.failures = 0
 			e.banned = false
+			e.lastLogOnlyWarnNano = 0
 		}
 		e.failures++
 		e.expiresAtNano = expNano

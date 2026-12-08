@@ -80,8 +80,8 @@ func readServerKexInit(t *testing.T, addr string) wireKexInit {
 	if err != nil {
 		t.Fatalf("read server banner: %v", err)
 	}
-	if !strings.HasPrefix(banner, "SSH-2.0-") {
-		t.Fatalf("unexpected SSH banner: %q", banner)
+	if strings.TrimRight(banner, "\r\n") != proxySSHVersion {
+		t.Fatalf("unexpected SSH banner: %q, want %q", banner, proxySSHVersion)
 	}
 	if _, err := conn.Write([]byte("SSH-2.0-probe\r\n")); err != nil {
 		t.Fatalf("write client banner: %v", err)
@@ -237,6 +237,12 @@ func TestHardenedCryptoConfig_ServerAndClient(t *testing.T) {
 		t.Fatal("expected non-nil hostKeysState")
 	}
 
+	if hkState.baseCfg.ServerVersion != proxySSHVersion {
+		t.Fatalf("ServerConfig.ServerVersion = %q, want %q", hkState.baseCfg.ServerVersion, proxySSHVersion)
+	}
+	if hkState.baseCfg.MaxAuthTries != defaultMaxAuthTries {
+		t.Fatalf("ServerConfig.MaxAuthTries = %d, want %d", hkState.baseCfg.MaxAuthTries, defaultMaxAuthTries)
+	}
 	if !slices.Equal(hkState.baseCfg.KeyExchanges, hardenedKeyExchanges) {
 		t.Fatalf("ServerConfig.KeyExchanges = %v, want %v", hkState.baseCfg.KeyExchanges, hardenedKeyExchanges)
 	}

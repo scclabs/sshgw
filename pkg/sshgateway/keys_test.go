@@ -56,7 +56,7 @@ func TestNormalizeAuthorizedKey(t *testing.T) {
 		{name: "not a key", in: "ssh-ed25519 AAAA", wantErr: "parse key"},
 		{name: "empty", in: "", wantErr: "parse key"},
 		{name: "rsa below minimum", in: weakRSALine, wantErr: "at least"},
-		{name: "rsa above maximum", in: overRSALine, wantErr: "rsa modulus too large"},
+		{name: "rsa above maximum", in: overRSALine, wantErr: "at most 8192 bits"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -103,7 +103,12 @@ func TestNormalizeAuthorizedKeyRejectsCertificates(t *testing.T) {
 		t.Fatal(err)
 	}
 	signerPriv := mustSigner(t)
-	cert := &ssh.Certificate{Key: pub, CertType: ssh.UserCert, ValidBefore: ssh.CertTimeInfinity}
+	cert := &ssh.Certificate{
+		Key:             pub,
+		CertType:        ssh.UserCert,
+		ValidPrincipals: []string{testUserAlice},
+		ValidBefore:     ssh.CertTimeInfinity,
+	}
 	if err := cert.SignCert(rand.Reader, signerPriv); err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +229,12 @@ func TestParseAuthorizedKeySet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cert := &ssh.Certificate{Key: pub1, CertType: ssh.UserCert, ValidBefore: ssh.CertTimeInfinity}
+	cert := &ssh.Certificate{
+		Key:             pub1,
+		CertType:        ssh.UserCert,
+		ValidPrincipals: []string{testUserAlice},
+		ValidBefore:     ssh.CertTimeInfinity,
+	}
 	if err := cert.SignCert(rand.Reader, mustSigner(t)); err != nil {
 		t.Fatal(err)
 	}
@@ -538,7 +548,12 @@ func TestKeyCacheCommentSharingBoundsAndWireValidation(t *testing.T) {
 		t.Fatalf("validateWireKeyCached(cached) error = %v", err)
 	}
 
-	cert := &ssh.Certificate{Key: pub, CertType: ssh.UserCert, ValidBefore: ssh.CertTimeInfinity}
+	cert := &ssh.Certificate{
+		Key:             pub,
+		CertType:        ssh.UserCert,
+		ValidPrincipals: []string{testUserAlice},
+		ValidBefore:     ssh.CertTimeInfinity,
+	}
 	if err := cert.SignCert(rand.Reader, mustSigner(t)); err != nil {
 		t.Fatal(err)
 	}

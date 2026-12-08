@@ -1121,6 +1121,39 @@ func TestRateLimiterAndFailToBan_BoundedMemoryAndIPv6Grouping(t *testing.T) {
 	})
 }
 
+func TestFailToBan_LogOnlyThrottledWarnings(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	clock := func() time.Time { return now }
+
+	var logBuf bytes.Buffer
+	logOnlyLogger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	fLogOnly := NewFailToBan(FailToBanConfig{
+		Enabled:     true,
+		MaxFailures: 1,
+		BanDuration: 5 * time.Minute,
+		LogOnly:     true,
+	}, logOnlyLogger, clock)
+
+	ip := netip.MustParseAddr("198.51.100.77")
+	fLogOnly.RecordFailure(ip)
+	for range 5 {
+		if !fLogOnly.Allow(ip) {
+			t.Fatal("LogOnly FailToBan must still allow connections")
+		}
+	}
+	if got := strings.Count(logBuf.String(), "FailToBan log-only would reject banned source"); got != 1 {
+		t.Fatalf("expected 1 throttled log-only warning, got %d:\n%s", got, logBuf.String())
+	}
+
+	now = now.Add(failToBanLogOnlyWarnInterval)
+	if !fLogOnly.Allow(ip) {
+		t.Fatal("LogOnly FailToBan must still allow connections after warn interval")
+	}
+	if got := strings.Count(logBuf.String(), "FailToBan log-only would reject banned source"); got != 2 {
+		t.Fatalf("expected 2 log-only warnings after interval, got %d:\n%s", got, logBuf.String())
+	}
+}
+
 func TestStoreHotReload_MultiShardGraceWindowAndKeyRotation(t *testing.T) {
 	env := newTestEnv(t)
 	backendHost := genEd25519Key(t)
@@ -1611,6 +1644,38 @@ func TestProxyEndToEnd_FailToBanAndHostKeyReload(t *testing.T) {
 	})
 
 	attackerHdr := []byte("PROXY TCP4 198.51.100.10 10.0.0.1 45000 2222\r\n")
+	attackerIP := netip.MustParseAddr("198.51.100.10")
+
+	// Handshake-only errors (e.g. port scans or client disconnects before auth)
+	// must NOT count toward FailToBan.
+	for range 3 {
+		raw, err := net.DialTimeout("tcp", srv.Addr(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial for handshake probe: %v", err)
+		}
+		_, _ = raw.Write(attackerHdr)
+		_, _ = raw.Write([]byte("SSH-2.0-scanner\r\n"))
+		_ = raw.Close()
+	}
+	probeDeadline := time.Now().Add(2 * time.Second)
+	for {
+		resp, err := http.Get(fmt.Sprintf("http://%s/metrics", srv.MetricsAddr()))
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if strings.Contains(string(b), `sshgw_proxy_auth_total{result="handshake_error"} 3`) {
+				break
+			}
+		}
+		if time.Now().After(probeDeadline) {
+			t.Fatal("timed out waiting for handshake_error metrics")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !srv.failToBan.Allow(attackerIP) {
+		t.Fatal("handshake_error probes must not trigger FailToBan")
+	}
+
 	for range 2 {
 		cli, err := dialWithProxyHeader(srv.Addr(), testUserAlice, env.gwHostKey.pub, wrongKey.signer, attackerHdr)
 		if err == nil {
@@ -1620,7 +1685,6 @@ func TestProxyEndToEnd_FailToBanAndHostKeyReload(t *testing.T) {
 	}
 	// Under -race load, the client can see EOF before the server's post-handshake
 	// RecordFailure finishes on the 2nd connection; wait briefly for the ban.
-	attackerIP := netip.MustParseAddr("198.51.100.10")
 	banDeadline := time.Now().Add(2 * time.Second)
 	for srv.failToBan.Allow(attackerIP) {
 		if time.Now().After(banDeadline) {
