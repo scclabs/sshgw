@@ -42,6 +42,7 @@ func route(ns, name string, created time.Time, rules ...Rule) Route {
 
 const (
 	testBackend     = "app.demo.svc:22"
+	testBackendIP   = "10.96.1.10:22"
 	testBackendUser = "app"
 	testUserAlice   = "alice"
 	testUserAliceRO = "alice-ro"
@@ -50,6 +51,7 @@ const (
 	testShard0File  = "routes-00.dat"
 	testOfficeCIDR  = "203.0.113.0/24"
 	testBackendRef  = "ns/svc"
+	testNSDemo      = "demo"
 	testNSProd      = "prod"
 	testNSEvil      = "evil"
 	testNSA         = "ns-a"
@@ -71,7 +73,7 @@ func TestBuildPlanForRule(t *testing.T) {
 		BackendUser:    testBackendUser,
 		HostKey:        host,
 	}
-	plan := Build([]Route{route("demo", "app-ssh", time.Unix(1, 0), rule)})
+	plan := Build([]Route{route(testNSDemo, "app-ssh", time.Unix(1, 0), rule)})
 
 	if len(plan.Problems) != 0 {
 		t.Fatalf("Problems = %v, want none", plan.Problems)
@@ -125,7 +127,7 @@ func TestBuildWireKeyFidelityMultiAlgo(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan := Build([]Route{
-		route("demo", "r1", time.Unix(1, 0), Rule{
+		route(testNSDemo, "r1", time.Unix(1, 0), Rule{
 			Usernames:         []string{testUserAlice},
 			AuthorizedKeys:    []string{edLine + " comment"},
 			AuthorizedKeySets: []AuthorizedKeySet{ks},
@@ -364,7 +366,7 @@ func TestBuildWithAccessPolicies(t *testing.T) {
 	key := clientKey(t)
 	hk := hostKey(t)
 	plan := Build([]Route{
-		route("demo", "good", time.Unix(1, 0), Rule{
+		route(testNSDemo, "good", time.Unix(1, 0), Rule{
 			Usernames:      []string{testUserAlice},
 			AuthorizedKeys: []string{key},
 			Backend:        testBackend,
@@ -375,7 +377,7 @@ func TestBuildWithAccessPolicies(t *testing.T) {
 				{AllowListMode: true}, // empty allowlist -> fail-closed NONE
 			},
 		}),
-		route("demo", "bad-pol", time.Unix(2, 0), Rule{
+		route(testNSDemo, "bad-pol", time.Unix(2, 0), Rule{
 			Usernames:      []string{testUserBob},
 			AuthorizedKeys: []string{key},
 			Backend:        testBackend,
@@ -400,7 +402,7 @@ func TestBuildWithAccessPolicies(t *testing.T) {
 }
 
 func TestIsValidUsernameAndParsePort(t *testing.T) {
-	for _, good := range []string{"a", "alice", "_svc", "dev-01_test", strings.Repeat("a", 32)} {
+	for _, good := range []string{"a", testUserAlice, "_svc", "dev-01_test", strings.Repeat("a", 32)} {
 		if !IsValidUsername(good) {
 			t.Errorf("IsValidUsername(%q) = false, want true", good)
 		}
@@ -789,8 +791,8 @@ func TestIsValidHostname(t *testing.T) {
 		"app.demo.svc",
 		"app.demo.svc.cluster.local.",
 		"sshd-01",
-		"10.0.0.1",
-		"2001:db8::1",
+		testIPv4,
+		testIPv6,
 	} {
 		if !IsValidHostname(good) {
 			t.Errorf("IsValidHostname(%q) = false, want true", good)
@@ -863,7 +865,7 @@ func TestValidateRouteRuleAndInputs(t *testing.T) {
 		if wantSub != "" && !strings.Contains(ve.Error(), wantSub) {
 			t.Fatalf("ve.Error() = %q, want containing %q", ve.Error(), wantSub)
 		}
-		if ve.Problem() != (Problem{Reason: ve.Reason, Message: ve.Message}) {
+		if ve.Problem() != Problem(ve) {
 			t.Fatalf("ve.Problem() mismatch: %+v", ve.Problem())
 		}
 	}

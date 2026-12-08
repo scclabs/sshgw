@@ -234,8 +234,8 @@ func (b *BinaryShard) validateStructure() error {
 	return b.validateRouteRecords(ksCount, hkCount, cidrCount, polCount, polRefCount)
 }
 
-func (b *BinaryShard) validateArenaSlice(off, length, minLen, maxLen uint32) bool {
-	if length < minLen || length > maxLen || off < b.arenaOff {
+func (b *BinaryShard) validateArenaSlice(off, length, maxLen uint32) bool {
+	if length < 1 || length > maxLen || off < b.arenaOff {
 		return false
 	}
 	end := uint64(off) + uint64(length)
@@ -284,7 +284,7 @@ func (b *BinaryShard) validateHostKeyPool() (uint32, error) {
 		}
 		wireOff := binary.LittleEndian.Uint32(b.buf[off+4 : off+8])
 		wireLen := binary.LittleEndian.Uint32(b.buf[off+8 : off+12])
-		if !b.validateArenaSlice(wireOff, wireLen, 1, MaxPrivateKeyPEMBytes) {
+		if !b.validateArenaSlice(wireOff, wireLen, MaxPrivateKeyPEMBytes) {
 			return 0, errors.New("hostkey wire slice out of arena bounds")
 		}
 	}
@@ -403,7 +403,7 @@ func (b *BinaryShard) validateHashSlots(slotCount uint64) error {
 		}
 		userOff := binary.LittleEndian.Uint32(b.buf[off+12 : off+16])
 		userLen := binary.LittleEndian.Uint32(b.buf[off+16 : off+20])
-		if !b.validateArenaSlice(userOff, userLen, 1, 64) {
+		if !b.validateArenaSlice(userOff, userLen, 64) {
 			return errors.New("hash slot username slice out of bounds")
 		}
 	}
@@ -426,8 +426,8 @@ func (b *BinaryShard) validateRouteRecords(ksCount, hkCount, cidrCount, polCount
 		beLen := binary.LittleEndian.Uint32(b.buf[off+16 : off+20])
 		buOff := binary.LittleEndian.Uint32(b.buf[off+20 : off+24])
 		buLen := binary.LittleEndian.Uint32(b.buf[off+24 : off+28])
-		if !b.validateArenaSlice(beOff, beLen, 1, MaxRuleBytes) ||
-			!b.validateArenaSlice(buOff, buLen, 1, 64) {
+		if !b.validateArenaSlice(beOff, beLen, MaxRuleBytes) ||
+			!b.validateArenaSlice(buOff, buLen, 64) {
 			return errors.New("route arena string out of bounds")
 		}
 		allowIdx := binary.LittleEndian.Uint32(b.buf[off+28 : off+32])
@@ -1461,7 +1461,7 @@ func (e *binEncoder) encodeInto(
 		})
 	}
 
-	var gwAllowIdx, gwDenyIdx, rlIgnoreIdx uint32 = binInvalidIdx, binInvalidIdx, binInvalidIdx
+	var gwAllowIdx, gwDenyIdx, rlIgnoreIdx = binInvalidIdx, binInvalidIdx, binInvalidIdx
 	var headerFlags uint16
 	var rlMaxConn, rlWinSec, rlMaxIPs uint32
 	if shardIndex == 0 {
