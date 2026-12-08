@@ -487,7 +487,7 @@ func TestSnapshotClient_VerifyAndSyncAndRollbackRejection(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	defer srvHTTP.Close()
+	t.Cleanup(srvHTTP.Close)
 
 	cacheDir := filepath.Join(t.TempDir(), "snap-cache")
 	pubPath := filepath.Join(t.TempDir(), "snap.pub")
@@ -1223,7 +1223,7 @@ func TestSnapshotClient_DefaultWritableCacheDir(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	defer srvHTTP.Close()
+	t.Cleanup(srvHTTP.Close)
 
 	manURL := srvHTTP.URL + "/v1/gateways/gw/manifest"
 	cliCfg, _, err := ParseCLIArgs([]string{
