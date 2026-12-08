@@ -126,7 +126,7 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--gateway-namespace` | `sshgw-system` | `SSHGateway` 与 `sshgw-identity` 所在命名空间（不可为空，为空时启动即报错退出）。Chart 中由 `gateway.namespace` 渲染（默认 `.Release.Namespace`）。 |
-| `--gateway-image` | `SSHGW_GATEWAY_IMAGE` 或 `ghcr.io/scclabs/sshgw:0.6.1` | 网关数据面 `sshgw-proxy` 使用的镜像；Chart 中由 `gateway.image` 渲染（留空自动跟随 `manager.image`）。若传入 `:latest` 或未指定 tag/digest 会输出启动 Warning 日志。 |
+| `--gateway-image` | `SSHGW_GATEWAY_IMAGE` 或 `ghcr.io/scclabs/sshgw:0.6.4` | 网关数据面 `sshgw-proxy` 使用的镜像；Chart 中由 `gateway.image` 渲染（留空自动跟随 `manager.image`）。若传入 `:latest` 或未指定 tag/digest 会输出启动 Warning 日志。 |
 | `--watch-namespace` | `""`（集群范围） | 非空时启用单命名空间隔离模式：所有缓存与调谐限定在该命名空间及 `--gateway-namespace`，关闭 `SSHGatewayClass` 与 `Namespace` Watch；指向未监听命名空间的 `parentRefs`/`backendRefs` 直接返回 `NoMatchingParent`/`RefNotPermitted` 而不查询集群。**注意：此模式下 `SSHGateway` 必须省略 `spec.gatewayClassName`（指定非空类名将被忽略），且不支持 `allowedRoutes.namespaces.from: Selector`。** Chart 在 `rbac.namespaced=true` 时自动设为 `gateway.namespace`。 |
 | `--gateway-max-concurrent-reconciles` | `4` | `SSHGateway` 控制器最大并发调谐数（Chart 由 `manager.gatewayMaxConcurrentReconciles` 渲染）。 |
 | `--max-concurrent-reconciles` | `8` | `SSHRoute` 控制器最大并发调谐数（Chart 由 `manager.maxConcurrentReconciles` 渲染）。 |
