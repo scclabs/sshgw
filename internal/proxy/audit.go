@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -40,6 +41,10 @@ type AuditConfig struct {
 	// single user streaming bulk output cannot fill the audit volume (and get
 	// the pod evicted or every other session rejected). 0 disables the cap.
 	MaxSessionBytes int64
+	// MaxOpenFiles caps the global number of concurrently open audit recording
+	// file descriptors managed by this AuditManager. Values <= 0 default to
+	// DefaultAuditMaxOpenFiles.
+	MaxOpenFiles int
 }
 
 // SessionMetadata identifies the client and upstream target recorded into
@@ -80,8 +85,27 @@ func ValidateAuditGatewaySubdir(subdir string) error {
 // DefaultAuditMaxSessionBytes is the default per-session recording cap.
 const DefaultAuditMaxSessionBytes int64 = 64 << 20
 
+// DefaultAuditMaxOpenFiles is the default global cap on concurrently open
+// audit recording file descriptors.
+const DefaultAuditMaxOpenFiles = 4096
+
 // errAuditSessionLimit is returned once a recording reaches MaxSessionBytes.
 var errAuditSessionLimit = errors.New("session recording size limit reached")
+
+// auditSlotFile decrements the manager's atomic open-FD counter on Close.
+type auditSlotFile struct {
+	io.WriteCloser
+	openFiles *atomic.Int64
+	closed    atomic.Bool
+}
+
+func (f *auditSlotFile) Close() error {
+	err := f.WriteCloser.Close()
+	if f.closed.CompareAndSwap(false, true) && f.openFiles != nil {
+		f.openFiles.Add(-1)
+	}
+	return err
+}
 
 // limitedRecordingFile rejects writes that would grow a recording past max.
 // Rejected writes are never partially applied, keeping the recording valid.
@@ -102,8 +126,10 @@ func (f *limitedRecordingFile) Write(p []byte) (int, error) {
 
 // AuditManager manages an os.Root containment boundary for session recordings.
 type AuditManager struct {
-	cfg  AuditConfig
-	root *os.Root
+	cfg          AuditConfig
+	root         *os.Root
+	maxOpenFiles int64
+	openFiles    atomic.Int64
 }
 
 // NewAuditManager opens an os.Root on cfg.Dir so symlinks or path traversal can
@@ -114,6 +140,13 @@ func NewAuditManager(cfg AuditConfig) (*AuditManager, error) {
 	}
 	if cfg.Dir == "" {
 		return nil, errors.New("audit recording directory must not be empty")
+	}
+	if cfg.MaxOpenFiles < 0 {
+		return nil, errors.New("audit max open files must not be negative")
+	}
+	maxOpen := int64(cfg.MaxOpenFiles)
+	if maxOpen <= 0 {
+		maxOpen = DefaultAuditMaxOpenFiles
 	}
 	if err := ValidateAuditGatewaySubdir(cfg.GatewaySubdir); err != nil {
 		return nil, err
@@ -146,7 +179,27 @@ func NewAuditManager(cfg AuditConfig) (*AuditManager, error) {
 		}
 		_ = gwRoot.Close()
 	}
-	return &AuditManager{cfg: cfg, root: root}, nil
+	return &AuditManager{cfg: cfg, root: root, maxOpenFiles: maxOpen}, nil
+}
+
+// OpenFiles reports the current number of open audit recording file descriptors.
+func (m *AuditManager) OpenFiles() int64 {
+	if m == nil {
+		return 0
+	}
+	return m.openFiles.Load()
+}
+
+func (m *AuditManager) tryAcquireOpenFile() bool {
+	for {
+		cur := m.openFiles.Load()
+		if cur >= m.maxOpenFiles {
+			return false
+		}
+		if m.openFiles.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
 }
 
 // Close releases the underlying os.Root handle.
@@ -180,10 +233,6 @@ type SessionRecorder struct {
 	stderrTail  utf8StreamTail
 	encBuf      []byte
 	utf8Scratch []byte
-}
-
-func newSessionRecorder(format string, w io.WriteCloser, startedAt time.Time, onWriteErr func(error)) (*SessionRecorder, error) {
-	return newSessionRecorderWithMeta(format, w, startedAt, SessionMetadata{}, onWriteErr)
 }
 
 func newSessionRecorderWithMeta(
@@ -225,18 +274,6 @@ func newSessionRecorderWithMeta(
 		rec.headerDone = true
 	}
 	return rec, nil
-}
-
-// OpenSession creates a new recording file inside the contained os.Root.
-// Any failure returns an error so callers can fail closed.
-func (m *AuditManager) OpenSession(username string) (*SessionRecorder, error) {
-	return m.OpenSessionWithCallback(username, nil)
-}
-
-// OpenSessionWithCallback creates a new recording file inside the contained
-// os.Root and invokes onWriteErr (at most once) if a mid-session write fails.
-func (m *AuditManager) OpenSessionWithCallback(username string, onWriteErr func(error)) (*SessionRecorder, error) {
-	return m.OpenSessionWithMeta(SessionMetadata{User: username}, onWriteErr)
 }
 
 // OpenSessionWithMeta creates a new recording file inside the contained os.Root
@@ -282,13 +319,17 @@ func (m *AuditManager) OpenSessionWithMeta(meta SessionMetadata, onWriteErr func
 		relPath = id + ext
 	}
 
+	if !m.tryAcquireOpenFile() {
+		return nil, fmt.Errorf("audit open file limit reached (%d)", m.maxOpenFiles)
+	}
 	f, err := m.root.OpenFile(relPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
+		m.openFiles.Add(-1)
 		return nil, fmt.Errorf("create session recording file: %w", err)
 	}
-	var w io.WriteCloser = f
+	var w io.WriteCloser = &auditSlotFile{WriteCloser: f, openFiles: &m.openFiles}
 	if m.cfg.MaxSessionBytes > 0 {
-		w = &limitedRecordingFile{WriteCloser: f, max: m.cfg.MaxSessionBytes}
+		w = &limitedRecordingFile{WriteCloser: w, max: m.cfg.MaxSessionBytes}
 	}
 	return newSessionRecorderWithMeta(m.cfg.Format, w, now, meta, onWriteErr)
 }

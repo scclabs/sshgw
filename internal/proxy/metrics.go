@@ -1,10 +1,15 @@
 package proxy
 
 import (
+	"bufio"
+	"cmp"
+	"math"
 	"net/http"
-
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -36,150 +41,242 @@ const (
 	upstreamReasonAuthFailed      = "auth_failed"
 )
 
-// Metrics holds strictly low-cardinality Prometheus metrics for the native
-// sshgw proxy engine (never labeling by client IP or ephemeral port).
-type Metrics struct {
-	Registry *prometheus.Registry
+var handshakeBuckets = [11]float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
 
-	ActiveConnections  prometheus.Gauge
-	ActiveSessions     prometheus.Gauge
-	ConnectionsTotal   *prometheus.CounterVec
-	AuthTotal          *prometheus.CounterVec
-	UpstreamErrors     *prometheus.CounterVec
-	ConfigReady        prometheus.Gauge
-	ConfigRoutes       prometheus.Gauge
-	ConfigShards       prometheus.Gauge
-	ConfigReloadErrors prometheus.Counter
-	AuditWriteErrors   prometheus.Counter
-	IdleTimeouts       prometheus.Counter
-	RevokedSessions    prometheus.Counter
-	HandshakeDuration  prometheus.Histogram
-
-	// UpstreamPoolConnections tracks shared upstream SSH connections held by the
-	// optional upstream multiplexing pool.
-	UpstreamPoolConnections prometheus.Gauge
-	// UpstreamSessionOpens counts upstream session channel opens partitioned by
-	// whether they reused a pooled upstream connection or dialed a new one.
-	UpstreamSessionOpens *prometheus.CounterVec
-
-	upstreamOpenReused prometheus.Counter
-	upstreamOpenDialed prometheus.Counter
-
-	// Pre-bound Counter handles avoid CounterVec map/mutex lookups on the hot path.
-	connDraining           prometheus.Counter
-	connMaxConnections     prometheus.Counter
-	connMaxUnauth          prometheus.Counter
-	connMaxUnauthPerIP     prometheus.Counter
-	connProxyProtoRejected prometheus.Counter
-	connInvalidRemoteAddr  prometheus.Counter
-	connNotReady           prometheus.Counter
-	connGatewayCIDRDenied  prometheus.Counter
-	connFailToBanDenied    prometheus.Counter
-	connRateLimited        prometheus.Counter
-	connAccepted           prometheus.Counter
-
-	authSuccess           prometheus.Counter
-	authCertRejected      prometheus.Counter
-	authConfigNotReady    prometheus.Counter
-	authGatewayCIDRDenied prometheus.Counter
-	authRouteNotFound     prometheus.Counter
-	authPolicyDenied      prometheus.Counter
-	authRouteCIDRDenied   prometheus.Counter
-	authKeyMismatch       prometheus.Counter
-	authHandshakeError    prometheus.Counter
-
-	upstreamIdentityMissing prometheus.Counter
-	upstreamHostKeyMissing  prometheus.Counter
-	upstreamDialFailed      prometheus.Counter
-	upstreamHandshakeFailed prometheus.Counter
-	upstreamHostKeyMismatch prometheus.Counter
-	upstreamAuthFailed      prometheus.Counter
+// AtomicGauge is a lock-free atomic integer gauge.
+type AtomicGauge struct {
+	v atomic.Int64
 }
 
-// NewMetrics creates a standalone Prometheus registry and registers all proxy metrics.
-func NewMetrics() *Metrics {
-	reg := prometheus.NewRegistry()
-	m := &Metrics{
-		Registry: reg,
-		ActiveConnections: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "sshgw_proxy_active_connections",
-			Help: "Number of currently open downstream TCP connections.",
-		}),
-		ActiveSessions: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "sshgw_proxy_active_sessions",
-			Help: "Number of currently active authenticated SSH sessions.",
-		}),
-		ConnectionsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "sshgw_proxy_connections_total",
-			Help: "Total downstream TCP connections partitioned by admission result.",
-		}, []string{"result"}),
-		AuthTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "sshgw_proxy_auth_total",
-			Help: "Total SSH public-key authentication evaluations partitioned by result.",
-		}, []string{"result"}),
-		UpstreamErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "sshgw_proxy_upstream_errors_total",
-			Help: "Total upstream SSH backend errors partitioned by reason.",
-		}, []string{"reason"}),
-		ConfigReady: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "sshgw_proxy_config_ready",
-			Help: "Whether the proxy has valid routes, host keys, and identity key loaded (1) or not (0).",
-		}),
-		ConfigRoutes: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "sshgw_proxy_config_routes",
-			Help: "Number of compiled routes loaded in the active routing snapshot.",
-		}),
-		ConfigShards: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "sshgw_proxy_config_shards",
-			Help: "Number of route config shards in the active routing snapshot.",
-		}),
-		ConfigReloadErrors: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "sshgw_proxy_config_reload_errors_total",
-			Help: "Total route shard reload failures or transient sync skew detections.",
-		}),
-		AuditWriteErrors: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "sshgw_proxy_audit_write_errors_total",
-			Help: "Total session audit recording write errors triggering fail-closed termination.",
-		}),
-		IdleTimeouts: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "sshgw_proxy_idle_timeouts_total",
-			Help: "Total authenticated SSH connections terminated after exceeding idle timeout.",
-		}),
-		RevokedSessions: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "sshgw_proxy_revoked_sessions_total",
-			Help: "Total active SSH connections closed after authorization or route change.",
-		}),
-		HandshakeDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
-			Name:    "sshgw_proxy_handshake_duration_seconds",
-			Help:    "Duration in seconds of downstream SSH handshake and public-key authentication.",
-			Buckets: prometheus.DefBuckets,
-		}),
-		UpstreamPoolConnections: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "sshgw_proxy_upstream_pool_connections",
-			Help: "Number of shared upstream SSH connections held by the upstream multiplexing pool.",
-		}),
-		UpstreamSessionOpens: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "sshgw_proxy_upstream_session_opens_total",
-			Help: "Total upstream session channel opens partitioned by upstream connection mode (dialed, reused).",
-		}, []string{"mode"}),
+// Inc increments the gauge by 1.
+func (g *AtomicGauge) Inc() { g.v.Add(1) }
+
+// Dec decrements the gauge by 1.
+func (g *AtomicGauge) Dec() { g.v.Add(-1) }
+
+// Set sets the gauge value.
+func (g *AtomicGauge) Set(val float64) { g.v.Store(int64(val)) }
+
+// Value returns the current gauge value as float64.
+func (g *AtomicGauge) Value() float64 { return float64(g.v.Load()) }
+
+// AtomicCounter is a lock-free monotonic uint64 counter.
+type AtomicCounter struct {
+	v atomic.Uint64
+}
+
+// Inc increments the counter by 1.
+func (c *AtomicCounter) Inc() { c.v.Add(1) }
+
+// Add adds n to the counter.
+func (c *AtomicCounter) Add(n uint64) { c.v.Add(n) }
+
+// Value returns the current counter value as float64.
+func (c *AtomicCounter) Value() float64 { return float64(c.v.Load()) }
+
+// AtomicCounterVec holds a fixed low-cardinality set of labeled AtomicCounters.
+type AtomicCounterVec struct {
+	name    string
+	help    string
+	label   string
+	mu      sync.RWMutex
+	ordered []labeledCounter
+	index   map[string]*AtomicCounter
+}
+
+type labeledCounter struct {
+	val     string
+	counter *AtomicCounter
+}
+
+func newAtomicCounterVec(name, help, label string, preset ...string) *AtomicCounterVec {
+	v := &AtomicCounterVec{
+		name:    name,
+		help:    help,
+		label:   label,
+		ordered: make([]labeledCounter, 0, len(preset)),
+		index:   make(map[string]*AtomicCounter, len(preset)),
 	}
-	reg.MustRegister(
-		m.ActiveConnections,
-		m.ActiveSessions,
-		m.ConnectionsTotal,
-		m.AuthTotal,
-		m.UpstreamErrors,
-		m.ConfigReady,
-		m.ConfigRoutes,
-		m.ConfigShards,
-		m.ConfigReloadErrors,
-		m.AuditWriteErrors,
-		m.IdleTimeouts,
-		m.RevokedSessions,
-		m.HandshakeDuration,
-		m.UpstreamPoolConnections,
-		m.UpstreamSessionOpens,
-	)
+	for _, p := range preset {
+		c := &AtomicCounter{}
+		v.index[p] = c
+		v.ordered = append(v.ordered, labeledCounter{val: p, counter: c})
+	}
+	slices.SortFunc(v.ordered, func(a, b labeledCounter) int {
+		return cmp.Compare(a.val, b.val)
+	})
+	return v
+}
+
+// WithLabelValues returns the counter handle for labelVal, allocating on first
+// use only for non-prebound label values.
+func (v *AtomicCounterVec) WithLabelValues(labelVal string) *AtomicCounter {
+	v.mu.RLock()
+	c, ok := v.index[labelVal]
+	v.mu.RUnlock()
+	if ok {
+		return c
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if existing, exists := v.index[labelVal]; exists {
+		return existing
+	}
+	c = &AtomicCounter{}
+	v.index[labelVal] = c
+	v.ordered = append(v.ordered, labeledCounter{val: labelVal, counter: c})
+	slices.SortFunc(v.ordered, func(a, b labeledCounter) int {
+		return cmp.Compare(a.val, b.val)
+	})
+	return c
+}
+
+// AtomicHistogram is a lock-free fixed-bucket Prometheus histogram.
+type AtomicHistogram struct {
+	buckets [len(handshakeBuckets) + 1]atomic.Uint64
+	sumBits atomic.Uint64
+}
+
+// Observe records one duration observation in seconds.
+func (h *AtomicHistogram) Observe(val float64) {
+	if math.IsNaN(val) {
+		return
+	}
+	idx := len(handshakeBuckets)
+	for i, bound := range handshakeBuckets {
+		if val <= bound {
+			idx = i
+			break
+		}
+	}
+	h.buckets[idx].Add(1)
+	for {
+		oldBits := h.sumBits.Load()
+		nextBits := math.Float64bits(math.Float64frombits(oldBits) + val)
+		if h.sumBits.CompareAndSwap(oldBits, nextBits) {
+			return
+		}
+	}
+}
+
+// Metrics holds strictly low-cardinality Prometheus metrics for the native
+// sshgw proxy engine using pure Go stdlib atomic primitives and Prometheus
+// Text Exposition Format 0.0.4 (never labeling by client IP or ephemeral port).
+type Metrics struct {
+	ActiveConnections       *AtomicGauge
+	ActiveSessions          *AtomicGauge
+	ConnectionsTotal        *AtomicCounterVec
+	AuthTotal               *AtomicCounterVec
+	UpstreamErrors          *AtomicCounterVec
+	ConfigReady             *AtomicGauge
+	ConfigRoutes            *AtomicGauge
+	ConfigShards            *AtomicGauge
+	ConfigReloadErrors      *AtomicCounter
+	AuditWriteErrors        *AtomicCounter
+	IdleTimeouts            *AtomicCounter
+	RevokedSessions         *AtomicCounter
+	HandshakeDuration       *AtomicHistogram
+	UpstreamPoolConnections *AtomicGauge
+	UpstreamSessionOpens    *AtomicCounterVec
+
+	upstreamOpenReused *AtomicCounter
+	upstreamOpenDialed *AtomicCounter
+
+	// Pre-bound Counter handles avoid map/mutex lookups on the hot path.
+	connDraining           *AtomicCounter
+	connMaxConnections     *AtomicCounter
+	connMaxUnauth          *AtomicCounter
+	connMaxUnauthPerIP     *AtomicCounter
+	connProxyProtoRejected *AtomicCounter
+	connInvalidRemoteAddr  *AtomicCounter
+	connNotReady           *AtomicCounter
+	connGatewayCIDRDenied  *AtomicCounter
+	connFailToBanDenied    *AtomicCounter
+	connRateLimited        *AtomicCounter
+	connAccepted           *AtomicCounter
+
+	authSuccess           *AtomicCounter
+	authCertRejected      *AtomicCounter
+	authConfigNotReady    *AtomicCounter
+	authGatewayCIDRDenied *AtomicCounter
+	authRouteNotFound     *AtomicCounter
+	authPolicyDenied      *AtomicCounter
+	authRouteCIDRDenied   *AtomicCounter
+	authKeyMismatch       *AtomicCounter
+	authHandshakeError    *AtomicCounter
+
+	upstreamIdentityMissing *AtomicCounter
+	upstreamHostKeyMissing  *AtomicCounter
+	upstreamDialFailed      *AtomicCounter
+	upstreamHandshakeFailed *AtomicCounter
+	upstreamHostKeyMismatch *AtomicCounter
+	upstreamAuthFailed      *AtomicCounter
+}
+
+// NewMetrics creates a lock-free proxy metrics collector set.
+func NewMetrics() *Metrics {
+	m := &Metrics{
+		ActiveConnections: &AtomicGauge{},
+		ActiveSessions:    &AtomicGauge{},
+		ConnectionsTotal: newAtomicCounterVec(
+			"sshgw_proxy_connections_total",
+			"Total downstream TCP connections partitioned by admission result.",
+			"result",
+			connResultAccepted,
+			connResultDraining,
+			connResultFailToBanDenied,
+			connResultGatewayCIDRDenied,
+			connResultInvalidRemoteAddr,
+			connResultMaxConnections,
+			connResultMaxUnauth,
+			connResultMaxUnauthPerIP,
+			connResultNotReady,
+			connResultProxyProtoRejected,
+			connResultRateLimited,
+		),
+		AuthTotal: newAtomicCounterVec(
+			"sshgw_proxy_auth_total",
+			"Total SSH public-key authentication evaluations partitioned by result.",
+			"result",
+			authResultCertRejected,
+			authResultConfigNotReady,
+			authResultGatewayCIDRDenied,
+			authResultHandshakeError,
+			authResultKeyMismatch,
+			authResultPolicyDenied,
+			authResultRouteCIDRDenied,
+			authResultRouteNotFound,
+			authResultSuccess,
+		),
+		UpstreamErrors: newAtomicCounterVec(
+			"sshgw_proxy_upstream_errors_total",
+			"Total upstream SSH backend errors partitioned by reason.",
+			"reason",
+			upstreamReasonAuthFailed,
+			upstreamReasonDialFailed,
+			upstreamReasonHandshakeFailed,
+			upstreamReasonHostKeyMismatch,
+			upstreamReasonHostKeyMissing,
+			upstreamReasonIdentityMissing,
+		),
+		ConfigReady:             &AtomicGauge{},
+		ConfigRoutes:            &AtomicGauge{},
+		ConfigShards:            &AtomicGauge{},
+		ConfigReloadErrors:      &AtomicCounter{},
+		AuditWriteErrors:        &AtomicCounter{},
+		IdleTimeouts:            &AtomicCounter{},
+		RevokedSessions:         &AtomicCounter{},
+		HandshakeDuration:       &AtomicHistogram{},
+		UpstreamPoolConnections: &AtomicGauge{},
+		UpstreamSessionOpens: newAtomicCounterVec(
+			"sshgw_proxy_upstream_session_opens_total",
+			"Total upstream session channel opens partitioned by upstream connection mode (dialed, reused).",
+			"mode",
+			"dialed",
+			"reused",
+		),
+	}
+
 	m.upstreamOpenReused = m.UpstreamSessionOpens.WithLabelValues("reused")
 	m.upstreamOpenDialed = m.UpstreamSessionOpens.WithLabelValues("dialed")
 
@@ -259,9 +356,150 @@ func (m *Metrics) incUpstreamError(reason string) {
 	}
 }
 
-// Handler returns the HTTP handler serving /metrics.
+// Handler returns the HTTP handler serving /metrics in Prometheus Text Exposition Format 0.0.4.
 func (m *Metrics) Handler() http.Handler {
-	return promhttp.HandlerFor(m.Registry, promhttp.HandlerOpts{})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		bw := bufio.NewWriterSize(w, 4096)
+		m.writePrometheusText(bw)
+		_ = bw.Flush()
+	})
+}
+
+func (m *Metrics) writePrometheusText(bw *bufio.Writer) {
+	writeIntGauge(bw, "sshgw_proxy_active_connections",
+		"Number of currently open downstream TCP connections.", m.ActiveConnections.v.Load())
+	writeIntGauge(bw, "sshgw_proxy_active_sessions",
+		"Number of currently active authenticated SSH sessions.", m.ActiveSessions.v.Load())
+	writeUintCounter(bw, "sshgw_proxy_audit_write_errors_total",
+		"Total session audit recording write errors triggering fail-closed termination.", m.AuditWriteErrors.v.Load())
+	writeCounterVec(bw, m.AuthTotal)
+	writeIntGauge(bw, "sshgw_proxy_config_ready",
+		"Whether the proxy has valid routes, host keys, and identity key loaded (1) or not (0).",
+		m.ConfigReady.v.Load())
+	writeUintCounter(bw, "sshgw_proxy_config_reload_errors_total",
+		"Total route shard reload failures or transient sync skew detections.", m.ConfigReloadErrors.v.Load())
+	writeIntGauge(bw, "sshgw_proxy_config_routes",
+		"Number of compiled routes loaded in the active routing snapshot.", m.ConfigRoutes.v.Load())
+	writeIntGauge(bw, "sshgw_proxy_config_shards",
+		"Number of route config shards in the active routing snapshot.", m.ConfigShards.v.Load())
+	writeCounterVec(bw, m.ConnectionsTotal)
+	writeHistogram(bw, "sshgw_proxy_handshake_duration_seconds",
+		"Duration in seconds of downstream SSH handshake and public-key authentication.", m.HandshakeDuration)
+	writeUintCounter(bw, "sshgw_proxy_idle_timeouts_total",
+		"Total authenticated SSH connections terminated after exceeding idle timeout.", m.IdleTimeouts.v.Load())
+	writeUintCounter(bw, "sshgw_proxy_revoked_sessions_total",
+		"Total active SSH connections closed after authorization or route change.", m.RevokedSessions.v.Load())
+	writeCounterVec(bw, m.UpstreamErrors)
+	writeIntGauge(bw, "sshgw_proxy_upstream_pool_connections",
+		"Number of shared upstream SSH connections held by the upstream multiplexing pool.",
+		m.UpstreamPoolConnections.v.Load())
+	writeCounterVec(bw, m.UpstreamSessionOpens)
+}
+
+func writeMetricHeader(bw *bufio.Writer, name, help, typ string) {
+	_, _ = bw.WriteString("# HELP ")
+	_, _ = bw.WriteString(name)
+	_ = bw.WriteByte(' ')
+	_, _ = bw.WriteString(help)
+	_, _ = bw.WriteString("\n# TYPE ")
+	_, _ = bw.WriteString(name)
+	_ = bw.WriteByte(' ')
+	_, _ = bw.WriteString(typ)
+	_ = bw.WriteByte('\n')
+}
+
+func writeIntGauge(bw *bufio.Writer, name, help string, val int64) {
+	writeMetricHeader(bw, name, help, "gauge")
+	var num [32]byte
+	_, _ = bw.WriteString(name)
+	_ = bw.WriteByte(' ')
+	_, _ = bw.Write(strconv.AppendInt(num[:0], val, 10))
+	_ = bw.WriteByte('\n')
+}
+
+func writeUintCounter(bw *bufio.Writer, name, help string, val uint64) {
+	writeMetricHeader(bw, name, help, "counter")
+	var num [32]byte
+	_, _ = bw.WriteString(name)
+	_ = bw.WriteByte(' ')
+	_, _ = bw.Write(strconv.AppendUint(num[:0], val, 10))
+	_ = bw.WriteByte('\n')
+}
+
+func writeCounterVec(bw *bufio.Writer, vec *AtomicCounterVec) {
+	writeMetricHeader(bw, vec.name, vec.help, "counter")
+	vec.mu.RLock()
+	defer vec.mu.RUnlock()
+	var num [32]byte
+	for _, entry := range vec.ordered {
+		_, _ = bw.WriteString(vec.name)
+		_ = bw.WriteByte('{')
+		_, _ = bw.WriteString(vec.label)
+		_, _ = bw.WriteString(`="`)
+		writeEscapedLabelValue(bw, entry.val)
+		_, _ = bw.WriteString(`"} `)
+		_, _ = bw.Write(strconv.AppendUint(num[:0], entry.counter.v.Load(), 10))
+		_ = bw.WriteByte('\n')
+	}
+}
+
+func writeHistogram(bw *bufio.Writer, name, help string, h *AtomicHistogram) {
+	writeMetricHeader(bw, name, help, "histogram")
+	var num [32]byte
+	var cum uint64
+	for i, bound := range handshakeBuckets {
+		cum += h.buckets[i].Load()
+		_, _ = bw.WriteString(name)
+		_, _ = bw.WriteString(`_bucket{le="`)
+		_, _ = bw.Write(strconv.AppendFloat(num[:0], bound, 'g', -1, 64))
+		_, _ = bw.WriteString(`"} `)
+		_, _ = bw.Write(strconv.AppendUint(num[:0], cum, 10))
+		_ = bw.WriteByte('\n')
+	}
+	total := cum + h.buckets[len(handshakeBuckets)].Load()
+	_, _ = bw.WriteString(name)
+	_, _ = bw.WriteString(`_bucket{le="+Inf"} `)
+	_, _ = bw.Write(strconv.AppendUint(num[:0], total, 10))
+	_ = bw.WriteByte('\n')
+
+	sum := math.Float64frombits(h.sumBits.Load())
+	_, _ = bw.WriteString(name)
+	_, _ = bw.WriteString("_sum ")
+	_, _ = bw.Write(strconv.AppendFloat(num[:0], sum, 'g', -1, 64))
+	_ = bw.WriteByte('\n')
+
+	_, _ = bw.WriteString(name)
+	_, _ = bw.WriteString("_count ")
+	_, _ = bw.Write(strconv.AppendUint(num[:0], total, 10))
+	_ = bw.WriteByte('\n')
+}
+
+func writeEscapedLabelValue(bw *bufio.Writer, s string) {
+	if !strings.ContainsAny(s, "\\\"\n") {
+		_, _ = bw.WriteString(s)
+		return
+	}
+	for i := range len(s) {
+		switch s[i] {
+		case '\\':
+			_, _ = bw.WriteString(`\\`)
+		case '"':
+			_, _ = bw.WriteString(`\"`)
+		case '\n':
+			_, _ = bw.WriteString(`\n`)
+		default:
+			_ = bw.WriteByte(s[i])
+		}
+	}
 }
 
 func newProbeMux(readyFn func() (bool, string)) *http.ServeMux {

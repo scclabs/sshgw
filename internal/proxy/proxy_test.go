@@ -1135,11 +1135,11 @@ func TestStoreHotReload_MultiShardGraceWindowAndKeyRotation(t *testing.T) {
 		c.SecretPollInterval = time.Hour
 		c.ShardSyncGrace = 2 * time.Second
 	})
-	srv.Store().cfg.Now = func() time.Time {
+	srv.Store().SetNow(func() time.Time {
 		nowMu.Lock()
 		defer nowMu.Unlock()
 		return now
-	}
+	})
 
 	// Verify /healthz and /readyz return 200 initially.
 	resp, err := http.Get("http://" + srv.ProbeAddr() + "/readyz")
@@ -1919,7 +1919,7 @@ func TestProxyProtocol_StrictFailClosedAndPipelines(t *testing.T) {
 			Conn:       srv,
 			remoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321},
 		}
-		unwrapped, err := unwrapProxyProtocol(wrappedPeer, cfg)
+		unwrapped, err := unwrapProxyProtocolCompiled(wrappedPeer, compileProxyProtocol(cfg))
 		if err != nil {
 			_ = srv.Close()
 			close(release)
@@ -2105,11 +2105,11 @@ func TestSessionRecorder_FailClosedAndIndependentUTF8Tails(t *testing.T) {
 	// 1. Deterministic ENOSPC fail-closed recorder & auditFirstWriter unit check.
 	var errCount atomic.Int32
 	fw := &failingAuditWriter{failAfter: 1, err: errors.New("no space left on device")}
-	rec, err := newSessionRecorder(AuditFormatAsciicast, fw, time.Now(), func(error) {
+	rec, err := newSessionRecorderWithMeta(AuditFormatAsciicast, fw, time.Now(), SessionMetadata{}, func(error) {
 		errCount.Add(1)
 	})
 	if err != nil {
-		t.Fatalf("newSessionRecorder: %v", err)
+		t.Fatalf("newSessionRecorderWithMeta: %v", err)
 	}
 	rec.SetWindowSize(999999, 888888)
 	if rec.width != maxTermDim || rec.height != maxTermDim {
@@ -2129,9 +2129,9 @@ func TestSessionRecorder_FailClosedAndIndependentUTF8Tails(t *testing.T) {
 
 	// 2. Independent stdout/stderr UTF-8 pending tails must not splice interleaved split runes.
 	var utf8Buf bufWriteCloser
-	utf8Rec, err := newSessionRecorder(AuditFormatAsciicast, &utf8Buf, time.Now(), nil)
+	utf8Rec, err := newSessionRecorderWithMeta(AuditFormatAsciicast, &utf8Buf, time.Now(), SessionMetadata{}, nil)
 	if err != nil {
-		t.Fatalf("newSessionRecorder(utf8): %v", err)
+		t.Fatalf("newSessionRecorderWithMeta(utf8): %v", err)
 	}
 	ni := []byte("你")
 	hao := []byte("好")
@@ -2186,11 +2186,11 @@ func TestStoreHardening_PubSkipCrossShardDupSecretGraceAndReadyz(t *testing.T) {
 		c.ShardSyncGrace = 2 * time.Second
 		c.SecretSyncGrace = 2 * time.Second
 	})
-	srv.Store().cfg.Now = func() time.Time {
+	srv.Store().SetNow(func() time.Time {
 		nowMu.Lock()
 		defer nowMu.Unlock()
 		return now
-	}
+	})
 	srv.Store().ReloadHostKeys()
 	if ready, reason := srv.Ready(); !ready {
 		t.Fatalf("expected Ready=true with companion .pub file, got false: %s", reason)

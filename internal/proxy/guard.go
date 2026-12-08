@@ -18,6 +18,9 @@ import (
 
 const (
 	defaultFailToBanMaxTrackedIPs = 16384
+	defaultUnauthMaxTrackedIPs    = 65536
+	unauthShrinkResetThreshold    = 8
+	unauthShrinkMinPeak           = 16
 	guardShards                   = 64
 	minSlotsPerGuardShard         = 16
 	evictSampleSize               = 64
@@ -649,33 +652,186 @@ func evictBanShardLocked(sh *banShard, nowNano int64) {
 	}
 }
 
+type unauthSlot struct {
+	key   ipBucketKey
+	count int
+	prev  int
+	next  int
+}
+
 type unauthShard struct {
-	mu     sync.Mutex
-	counts map[ipBucketKey]int
+	mu      sync.Mutex
+	limit   int
+	peakLen int
+	head    int
+	tail    int
+	index   map[ipBucketKey]int
+	slots   []unauthSlot
+	free    []int
+}
+
+func newUnauthShard(limit int) unauthShard {
+	return unauthShard{
+		limit: limit,
+		head:  -1,
+		tail:  -1,
+		index: make(map[ipBucketKey]int, min(limit, 8)),
+	}
+}
+
+func (sh *unauthShard) unlinkLocked(idx int) {
+	p := sh.slots[idx].prev
+	n := sh.slots[idx].next
+	if p >= 0 {
+		sh.slots[p].next = n
+	} else {
+		sh.head = n
+	}
+	if n >= 0 {
+		sh.slots[n].prev = p
+	} else {
+		sh.tail = p
+	}
+	sh.slots[idx].prev = -1
+	sh.slots[idx].next = -1
+}
+
+func (sh *unauthShard) appendTailLocked(idx int) {
+	sh.slots[idx].prev = sh.tail
+	sh.slots[idx].next = -1
+	if sh.tail >= 0 {
+		sh.slots[sh.tail].next = idx
+	} else {
+		sh.head = idx
+	}
+	sh.tail = idx
+}
+
+func (sh *unauthShard) moveToTailLocked(idx int) {
+	if sh.tail == idx {
+		return
+	}
+	sh.unlinkLocked(idx)
+	sh.appendTailLocked(idx)
+}
+
+func (sh *unauthShard) evictHeadLocked() {
+	if sh.head < 0 {
+		return
+	}
+	victim := sh.head
+	key := sh.slots[victim].key
+	delete(sh.index, key)
+	sh.unlinkLocked(victim)
+	sh.slots[victim] = unauthSlot{prev: -1, next: -1}
+	sh.free = append(sh.free, victim)
+}
+
+func (sh *unauthShard) maybeShrinkLocked() {
+	n := len(sh.index)
+	if n == 0 {
+		if sh.peakLen >= unauthShrinkResetThreshold || len(sh.slots) >= unauthShrinkResetThreshold {
+			sh.index = make(map[ipBucketKey]int, 8)
+		}
+		sh.slots = nil
+		sh.free = nil
+		sh.head = -1
+		sh.tail = -1
+		sh.peakLen = 0
+		return
+	}
+	if sh.peakLen < unauthShrinkMinPeak || n > sh.peakLen/4 {
+		return
+	}
+	newSlots := make([]unauthSlot, 0, max(n*2, 8))
+	newIndex := make(map[ipBucketKey]int, max(n*2, 8))
+	for cur := sh.head; cur >= 0; cur = sh.slots[cur].next {
+		slot := sh.slots[cur]
+		newIdx := len(newSlots)
+		newSlots = append(newSlots, unauthSlot{
+			key:   slot.key,
+			count: slot.count,
+			prev:  newIdx - 1,
+			next:  -1,
+		})
+		if newIdx > 0 {
+			newSlots[newIdx-1].next = newIdx
+		}
+		newIndex[slot.key] = newIdx
+	}
+	sh.slots = newSlots
+	sh.index = newIndex
+	sh.free = nil
+	if len(newSlots) == 0 {
+		sh.head = -1
+		sh.tail = -1
+	} else {
+		sh.head = 0
+		sh.tail = len(newSlots) - 1
+	}
+	sh.peakLen = n
 }
 
 // UnauthLimiter bounds concurrent in-flight unauthenticated SSH handshakes
-// per source IP (/32 IPv4, /64 IPv6) so a single scanner cannot exhaust the
-// global MaxUnauthConnections semaphore when RateLimit is disabled.
+// per source IP (/32 IPv4, /64 IPv6) and caps total tracked buckets with
+// deterministic LRU eviction and map shrinking when pressure subsides.
 type UnauthLimiter struct {
-	maxPerIP  int
-	shardSeed uint64
-	shards    [guardShards]unauthShard
+	maxPerIP      int
+	maxTrackedIPs int
+	shardSeed     uint64
+	shardMask     uint64
+	shards        []unauthShard
 }
 
-// NewUnauthLimiter creates a sharded per-IP concurrent unauthenticated limiter.
-// When maxPerIP <= 0, per-IP limiting is disabled.
+// NewUnauthLimiter creates a sharded per-IP concurrent unauthenticated limiter
+// with the default tracked IP cap (65536). When maxPerIP <= 0, per-IP limiting
+// is disabled.
 func NewUnauthLimiter(maxPerIP int) *UnauthLimiter {
-	u := &UnauthLimiter{
-		maxPerIP:  maxPerIP,
-		shardSeed: randomHashSeed(),
+	return NewUnauthLimiterWithCap(maxPerIP, defaultUnauthMaxTrackedIPs)
+}
+
+// NewUnauthLimiterWithCap creates a sharded per-IP concurrent unauthenticated
+// limiter enforcing maxTrackedIPs across all shards.
+func NewUnauthLimiterWithCap(maxPerIP, maxTrackedIPs int) *UnauthLimiter {
+	if maxTrackedIPs <= 0 {
+		maxTrackedIPs = defaultUnauthMaxTrackedIPs
 	}
-	if maxPerIP > 0 {
-		for i := range u.shards {
-			u.shards[i].counts = make(map[ipBucketKey]int, 8)
+	u := &UnauthLimiter{
+		maxPerIP:      maxPerIP,
+		maxTrackedIPs: maxTrackedIPs,
+		shardSeed:     randomHashSeed(),
+	}
+	if maxPerIP <= 0 {
+		return u
+	}
+	numShards := guardShardCount(maxTrackedIPs)
+	baseCap := maxTrackedIPs / numShards
+	rem := maxTrackedIPs % numShards
+	u.shardMask = uint64(numShards - 1)
+	u.shards = make([]unauthShard, numShards)
+	for i := range u.shards {
+		c := baseCap
+		if i < rem {
+			c++
 		}
+		u.shards[i] = newUnauthShard(c)
 	}
 	return u
+}
+
+// Len returns the current number of tracked IP buckets across all shards.
+func (u *UnauthLimiter) Len() int {
+	if u == nil {
+		return 0
+	}
+	total := 0
+	for i := range u.shards {
+		sh := &u.shards[i]
+		sh.mu.Lock()
+		total += len(sh.index)
+		sh.mu.Unlock()
+	}
+	return total
 }
 
 // Acquire attempts to claim one concurrent unauthenticated handshake slot for ip.
@@ -687,15 +843,39 @@ func (u *UnauthLimiter) Acquire(ip netip.Addr) bool {
 		return false
 	}
 	key := makeIPBucketKey(ip)
-	sh := &u.shards[key.shardIndex(u.shardSeed, guardShards-1)]
+	sh := &u.shards[key.shardIndex(u.shardSeed, u.shardMask)]
 	sh.mu.Lock()
-	cur := sh.counts[key]
-	if cur >= u.maxPerIP {
-		sh.mu.Unlock()
+	defer sh.mu.Unlock()
+
+	if idx, ok := sh.index[key]; ok {
+		if sh.slots[idx].count >= u.maxPerIP {
+			return false
+		}
+		sh.slots[idx].count++
+		sh.moveToTailLocked(idx)
+		return true
+	}
+
+	if sh.limit <= 0 {
 		return false
 	}
-	sh.counts[key] = cur + 1
-	sh.mu.Unlock()
+	for len(sh.index) >= sh.limit {
+		sh.evictHeadLocked()
+	}
+	var idx int
+	if nFree := len(sh.free); nFree > 0 {
+		idx = sh.free[nFree-1]
+		sh.free = sh.free[:nFree-1]
+		sh.slots[idx] = unauthSlot{key: key, count: 1, prev: -1, next: -1}
+	} else {
+		idx = len(sh.slots)
+		sh.slots = append(sh.slots, unauthSlot{key: key, count: 1, prev: -1, next: -1})
+	}
+	sh.index[key] = idx
+	sh.appendTailLocked(idx)
+	if len(sh.index) > sh.peakLen {
+		sh.peakLen = len(sh.index)
+	}
 	return true
 }
 
@@ -705,12 +885,22 @@ func (u *UnauthLimiter) Release(ip netip.Addr) {
 		return
 	}
 	key := makeIPBucketKey(ip)
-	sh := &u.shards[key.shardIndex(u.shardSeed, guardShards-1)]
+	sh := &u.shards[key.shardIndex(u.shardSeed, u.shardMask)]
 	sh.mu.Lock()
-	if cur := sh.counts[key]; cur <= 1 {
-		delete(sh.counts, key)
-	} else {
-		sh.counts[key] = cur - 1
+	idx, ok := sh.index[key]
+	if !ok {
+		sh.mu.Unlock()
+		return
 	}
+	if sh.slots[idx].count > 1 {
+		sh.slots[idx].count--
+		sh.mu.Unlock()
+		return
+	}
+	delete(sh.index, key)
+	sh.unlinkLocked(idx)
+	sh.slots[idx] = unauthSlot{prev: -1, next: -1}
+	sh.free = append(sh.free, idx)
+	sh.maybeShrinkLocked()
 	sh.mu.Unlock()
 }

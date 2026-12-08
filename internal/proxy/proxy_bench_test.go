@@ -307,7 +307,7 @@ func (discardWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
 func (discardWriteCloser) Close() error                { return nil }
 
 func BenchmarkSessionRecorderWrite_Asciicast(b *testing.B) {
-	rec, err := newSessionRecorder(AuditFormatAsciicast, discardWriteCloser{}, time.Now(), nil)
+	rec, err := newSessionRecorderWithMeta(AuditFormatAsciicast, discardWriteCloser{}, time.Now(), SessionMetadata{}, nil)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -330,7 +330,7 @@ func BenchmarkCopyAdaptive_Bulk32K(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		r.Reset(payload)
-		if err := copyAdaptive(io.Discard, &r, mediumIOBufSize); err != nil {
+		if err := copyAdaptiveWithTouch(io.Discard, &r, mediumIOBufSize, nil); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -344,7 +344,7 @@ func BenchmarkCopyAdaptive_Interactive(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		r.Reset(payload)
-		if err := copyAdaptive(io.Discard, &r, smallIOBufSize); err != nil {
+		if err := copyAdaptiveWithTouch(io.Discard, &r, smallIOBufSize, nil); err != nil {
 			b.Fatal(err)
 		}
 	}

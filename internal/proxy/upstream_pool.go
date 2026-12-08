@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"net"
 	"sync"
@@ -43,11 +44,86 @@ func (c UpstreamMuxConfig) withDefaults() UpstreamMuxConfig {
 	return c
 }
 
+type resolvedRouteTarget struct {
+	backend           string
+	backendUser       string
+	hostKeyWire       []byte
+	hostKeyDigest     [32]byte
+	hostKeyAlgos      []string
+	resolvedClusterIP bool
+	expiresAtUnix     int64
+
+	binShard *sshgateway.BinaryShard
+	binRef   sshgateway.BinaryRouteRef
+}
+
+func (t resolvedRouteTarget) valid() bool {
+	return t.backend != "" && t.backendUser != "" && (len(t.hostKeyWire) > 0 || t.binShard != nil)
+}
+
+func (t resolvedRouteTarget) matchHostKey(wire []byte) bool {
+	if len(t.hostKeyWire) > 0 {
+		return subtle.ConstantTimeCompare(t.hostKeyWire, wire) == 1
+	}
+	if t.binShard != nil {
+		return t.binShard.MatchHostKey(t.binRef, wire)
+	}
+	return false
+}
+
+func (t resolvedRouteTarget) matches(other resolvedRouteTarget) bool {
+	if t.backend != other.backend || t.backendUser != other.backendUser {
+		return false
+	}
+	if t.hostKeyDigest != other.hostKeyDigest {
+		return false
+	}
+	if len(t.hostKeyWire) > 0 && len(other.hostKeyWire) > 0 {
+		return subtle.ConstantTimeCompare(t.hostKeyWire, other.hostKeyWire) == 1
+	}
+	return true
+}
+
+func targetFromCompiledRoute(r *sshgateway.CompiledRoute) resolvedRouteTarget {
+	if r == nil {
+		return resolvedRouteTarget{}
+	}
+	var dig [32]byte
+	if len(r.HostKeyWire) > 0 {
+		dig = sha256.Sum256(r.HostKeyWire)
+	}
+	return resolvedRouteTarget{
+		backend:       r.Backend,
+		backendUser:   r.BackendUser,
+		hostKeyWire:   r.HostKeyWire,
+		hostKeyDigest: dig,
+		hostKeyAlgos:  r.HostKeyAlgos,
+	}
+}
+
+func targetFromBinaryShard(sh *sshgateway.BinaryShard, ref sshgateway.BinaryRouteRef, username string) resolvedRouteTarget {
+	if sh == nil {
+		return resolvedRouteTarget{}
+	}
+	wire, dig, _ := binaryShardHostKeyWireForUser(sh, username)
+	return resolvedRouteTarget{
+		backend:           sh.Backend(ref),
+		backendUser:       sh.BackendUser(ref),
+		hostKeyWire:       wire,
+		hostKeyDigest:     dig,
+		hostKeyAlgos:      sh.HostKeyAlgorithms(ref),
+		resolvedClusterIP: sh.ResolvedClusterIP(ref),
+		expiresAtUnix:     sh.ExpiresAtUnix(ref),
+		binShard:          sh,
+		binRef:            ref,
+	}
+}
+
 // upstreamSessionOpener opens one upstream "session" channel on behalf of a
 // downstream session channel. release must be called exactly once after the
 // returned channel is no longer used.
 type upstreamSessionOpener interface {
-	openSession(route *sshgateway.CompiledRoute) (ssh.Channel, <-chan *ssh.Request, func(), error)
+	openSession(target resolvedRouteTarget) (ssh.Channel, <-chan *ssh.Request, func(), error)
 }
 
 // dedicatedUpstream is the default 1:1 downstream-to-upstream connection mode.
@@ -55,7 +131,7 @@ type dedicatedUpstream struct {
 	conn ssh.Conn
 }
 
-func (d dedicatedUpstream) openSession(_ *sshgateway.CompiledRoute) (ssh.Channel, <-chan *ssh.Request, func(), error) {
+func (d dedicatedUpstream) openSession(_ resolvedRouteTarget) (ssh.Channel, <-chan *ssh.Request, func(), error) {
 	ch, reqs, err := d.conn.OpenChannel(sshChannelSession, nil)
 	return ch, reqs, func() {}, err
 }
@@ -74,9 +150,11 @@ type pooledUpstream struct {
 	shardIdx uint64
 
 	// Guarded by upstreamPool.mu.
-	sessions  int
-	dead      bool
-	idleTimer *time.Timer
+	sessions      int
+	dead          bool
+	unlisted      bool
+	evictWhenIdle bool
+	idleTimer     *time.Timer
 }
 
 // upstreamPool holds shared authenticated upstream SSH connections. Upstream
@@ -97,39 +175,53 @@ func newUpstreamPool(s *Server, cfg UpstreamMuxConfig) *upstreamPool {
 }
 
 // routeOpener delegates session channel opens to the pool using the freshly
-// re-authorized CompiledRoute rather than a captured stale route.
+// re-authorized route target rather than a captured stale route.
 type routeOpener struct {
 	pool *upstreamPool
 }
 
-func (r routeOpener) openSession(route *sshgateway.CompiledRoute) (ssh.Channel, <-chan *ssh.Request, func(), error) {
-	if route == nil {
+func (r routeOpener) openSession(target resolvedRouteTarget) (ssh.Channel, <-chan *ssh.Request, func(), error) {
+	if !target.valid() {
 		return nil, nil, nil, errors.New("upstream route unavailable")
 	}
-	return r.pool.openSession(route)
+	return r.pool.openSession(target)
 }
 
-func (p *upstreamPool) keyFor(route *sshgateway.CompiledRoute) (upstreamKey, bool) {
-	identity := p.s.store.Identity()
-	if identity == nil {
+func (p *upstreamPool) keyFor(target resolvedRouteTarget) (upstreamKey, bool) {
+	pubDigest, ok := p.s.store.IdentityPublicDigest()
+	if !ok {
 		return upstreamKey{}, false
 	}
 	return upstreamKey{
-		backend:  route.Backend,
-		user:     route.BackendUser,
-		hostKey:  sha256.Sum256(route.HostKeyWire),
-		identity: sha256.Sum256(identity.PublicKey().Marshal()),
+		backend:  target.backend,
+		user:     target.backendUser,
+		hostKey:  target.hostKeyDigest,
+		identity: pubDigest,
 	}, true
 }
 
-func (p *upstreamPool) openSession(route *sshgateway.CompiledRoute) (ssh.Channel, <-chan *ssh.Request, func(), error) {
-	key, ok := p.keyFor(route)
+// Len returns the number of pooled upstream connections currently indexed in p.
+func (p *upstreamPool) Len() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	total := 0
+	for _, list := range p.conns {
+		total += len(list)
+	}
+	return total
+}
+
+func (p *upstreamPool) openSession(target resolvedRouteTarget) (ssh.Channel, <-chan *ssh.Request, func(), error) {
+	key, ok := p.keyFor(target)
 	if !ok {
 		p.s.metrics.incUpstreamError(upstreamReasonIdentityMissing)
 		return nil, nil, nil, errors.New("gateway identity key unavailable")
 	}
 	for attempt := 0; ; attempt++ {
-		pu, reused, err := p.acquire(key, route)
+		pu, reused, err := p.acquire(key, target)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -160,14 +252,14 @@ func (p *upstreamPool) openSession(route *sshgateway.CompiledRoute) (ssh.Channel
 
 // acquire reserves one session slot on a live pooled connection, dialing a new
 // upstream connection when none has spare capacity.
-func (p *upstreamPool) acquire(key upstreamKey, route *sshgateway.CompiledRoute) (*pooledUpstream, bool, error) {
+func (p *upstreamPool) acquire(key upstreamKey, target resolvedRouteTarget) (*pooledUpstream, bool, error) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return nil, false, errUpstreamPoolClosed
 	}
 	for _, pu := range p.conns[key] {
-		if !pu.dead && pu.sessions < p.cfg.MaxSessionsPerConn {
+		if !pu.dead && !pu.evictWhenIdle && pu.sessions < p.cfg.MaxSessionsPerConn {
 			pu.sessions++
 			if pu.idleTimer != nil {
 				pu.idleTimer.Stop()
@@ -180,7 +272,7 @@ func (p *upstreamPool) acquire(key upstreamKey, route *sshgateway.CompiledRoute)
 	p.mu.Unlock()
 
 	shardIdx := p.s.nextConnID.Add(1)
-	upConn, rawUpConn, upChans, upReqs, err := p.s.dialUpstream(route, shardIdx)
+	upConn, rawUpConn, upChans, upReqs, err := p.s.dialUpstream(target, shardIdx)
 	if err != nil {
 		return nil, false, err
 	}
@@ -188,11 +280,19 @@ func (p *upstreamPool) acquire(key upstreamKey, route *sshgateway.CompiledRoute)
 
 	p.mu.Lock()
 	if p.closed {
+		pu.dead = true
 		p.mu.Unlock()
 		p.closeConn(pu)
 		return nil, false, errUpstreamPoolClosed
 	}
-	p.conns[key] = append(p.conns[key], pu)
+	// If the identity rotated while dialing, tag this connection to close as
+	// soon as its in-flight session finishes rather than keeping it pooled.
+	if curPub, hasID := p.s.store.IdentityPublicDigest(); !hasID || curPub != key.identity {
+		pu.unlisted = true
+		pu.evictWhenIdle = true
+	} else {
+		p.conns[key] = append(p.conns[key], pu)
+	}
 	p.mu.Unlock()
 	p.s.metrics.UpstreamPoolConnections.Inc()
 
@@ -205,9 +305,17 @@ func (p *upstreamPool) acquire(key upstreamKey, route *sshgateway.CompiledRoute)
 
 func (p *upstreamPool) release(pu *pooledUpstream) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	pu.sessions--
 	if pu.sessions > 0 || pu.dead || p.closed {
+		p.mu.Unlock()
+		return
+	}
+	if pu.evictWhenIdle {
+		pu.dead = true
+		p.unlistLocked(pu)
+		p.mu.Unlock()
+		p.s.metrics.UpstreamPoolConnections.Dec()
+		p.closeConn(pu)
 		return
 	}
 	pu.idleTimer = time.AfterFunc(p.cfg.IdleTimeout, func() {
@@ -218,6 +326,26 @@ func (p *upstreamPool) release(pu *pooledUpstream) {
 			p.evict(pu)
 		}
 	})
+	p.mu.Unlock()
+}
+
+func (p *upstreamPool) unlistLocked(pu *pooledUpstream) {
+	if pu.unlisted {
+		return
+	}
+	pu.unlisted = true
+	list := p.conns[pu.key]
+	for i, c := range list {
+		if c == pu {
+			list = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(list) == 0 {
+		delete(p.conns, pu.key)
+	} else {
+		p.conns[pu.key] = list
+	}
 }
 
 // evict removes pu from the pool (idempotent) and closes its connection.
@@ -232,21 +360,104 @@ func (p *upstreamPool) evict(pu *pooledUpstream) {
 		pu.idleTimer.Stop()
 		pu.idleTimer = nil
 	}
-	list := p.conns[pu.key]
-	for i, c := range list {
-		if c == pu {
-			list = append(list[:i], list[i+1:]...)
-			break
-		}
-	}
-	if len(list) == 0 {
-		delete(p.conns, pu.key)
-	} else {
-		p.conns[pu.key] = list
-	}
+	p.unlistLocked(pu)
 	p.mu.Unlock()
 	p.s.metrics.UpstreamPoolConnections.Dec()
 	p.closeConn(pu)
+}
+
+// EvictMatching unlists every pooled connection satisfying match, immediately
+// closing idle connections and scheduling active connections to close once idle.
+func (p *upstreamPool) EvictMatching(match func(upstreamKey) bool) int {
+	if p == nil || match == nil {
+		return 0
+	}
+	p.mu.Lock()
+	var toClose []*pooledUpstream
+	affected := 0
+	for k, list := range p.conns {
+		if !match(k) {
+			continue
+		}
+		delete(p.conns, k)
+		for _, pu := range list {
+			if pu.dead {
+				continue
+			}
+			pu.unlisted = true
+			affected++
+			if pu.sessions <= 0 {
+				pu.dead = true
+				if pu.idleTimer != nil {
+					pu.idleTimer.Stop()
+					pu.idleTimer = nil
+				}
+				toClose = append(toClose, pu)
+			} else {
+				pu.evictWhenIdle = true
+			}
+		}
+	}
+	p.mu.Unlock()
+
+	for _, pu := range toClose {
+		p.s.metrics.UpstreamPoolConnections.Dec()
+		p.closeConn(pu)
+	}
+	return affected
+}
+
+// EvictByIdentity evicts pooled upstream connections whose identity key SHA-256
+// does not match pubDigest (or all connections when hasIdentity is false).
+func (p *upstreamPool) EvictByIdentity(pubDigest [32]byte, hasIdentity bool) int {
+	return p.EvictMatching(func(k upstreamKey) bool {
+		return !hasIdentity || k.identity != pubDigest
+	})
+}
+
+// EvictStaleRoutes evicts pooled upstream connections whose (backend, user, hostKey)
+// target is no longer referenced by snap.
+func (p *upstreamPool) EvictStaleRoutes(snap *RouteSnapshot) int {
+	if p == nil || p.Len() == 0 {
+		return 0
+	}
+	return p.EvictMatching(func(k upstreamKey) bool {
+		return !snapshotHasTarget(snap, k.backend, k.user, k.hostKey)
+	})
+}
+
+func snapshotHasTarget(snap *RouteSnapshot, backend, user string, hostKey [32]byte) bool {
+	if snap == nil {
+		return false
+	}
+	if snap.IsBinary() {
+		for _, sh := range snap.BinaryShards {
+			if binaryShardContainsTarget(sh, backend, user, hostKey) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, shardMap := range snap.ShardUsers {
+		for _, r := range shardMap {
+			if compiledRouteMatchesTarget(r, backend, user, hostKey) {
+				return true
+			}
+		}
+	}
+	for _, r := range snap.CrossShardUsers {
+		if compiledRouteMatchesTarget(r, backend, user, hostKey) {
+			return true
+		}
+	}
+	return false
+}
+
+func compiledRouteMatchesTarget(r *sshgateway.CompiledRoute, backend, user string, hostKey [32]byte) bool {
+	if r == nil || r.Backend != backend || r.BackendUser != user {
+		return false
+	}
+	return sha256.Sum256(r.HostKeyWire) == hostKey
 }
 
 func (p *upstreamPool) closeConn(pu *pooledUpstream) {
