@@ -289,7 +289,7 @@ Secret 缺失、键名不是 `ssh_host_ed25519_key` 或密钥格式非法时，�
 | `configSizeBytes` | 路由表配置总字节数。 |
 | `conditions` | `Accepted`、`Programmed`、`Ready`（`Ready=True` 表示至少 1 个可用副本）。 |
 
-`SSHGateway` 常见异常 reason：`NotGatewayNamespace`（不在网关命名空间）、`Invalid`（名称超长或配置项非法，如 `selector`、`externalHost`、`loadBalancerIP`、`loginGraceTime`、`bannerText`、`proxyProtocol`、`failToBan`、`extraHostKeySecretName` 等）、`InvalidCIDR`、`ConfigTooLarge`（分片编码意外超出 32 × 768 KiB 上限；此时网关保持 `Accepted=True` 以及当前在服的 `Ready`/`Addresses`/指纹，仅将 `Programmed` 置为 `False`。常规的分片桶溢出只会以 `ConfigTooLarge` 拒绝最新创建的路由）。已在服网关被拒（`Accepted=False`）时控制器会将其数据面 `Deployment` 缩容到 0（fail-closed），修复后自动恢复。若已有主主机密钥或 `sshgw-identity` 私钥损坏，控制器绝不自动重建，而是置 `Programmed=False` 并发出 Warning 事件。
+`SSHGateway` 常见异常 reason：`NotGatewayNamespace`（不在网关命名空间；若旧命名空间中遗留了曾创建的数据面 `Deployment`，也会被自动缩容到 0 以 fail-closed 停止服务）、`Invalid`（名称超长或配置项非法，如 `selector`、`externalHost`、`loadBalancerIP`、`loginGraceTime`、`bannerText`、`proxyProtocol`、`failToBan`、`extraHostKeySecretName` 等）、`InvalidCIDR`、`ConfigTooLarge`（分片编码意外超出 32 × 768 KiB 上限；此时网关保持 `Accepted=True` 以及当前在服的 `Ready`/`Addresses`/指纹，仅将 `Programmed` 置为 `False`。常规的分片桶溢出只会以 `ConfigTooLarge` 拒绝最新创建的路由）。已在服网关被拒（`Accepted=False`）时控制器会将其数据面 `Deployment` 缩容到 0（fail-closed），修复或回滚 `--gateway-namespace` 后自动恢复。若已有主主机密钥或 `sshgw-identity` 私钥损坏，控制器绝不自动重建，而是置 `Programmed=False` 并发出 Warning 事件。
 
 ### `SSHRoute.status`
 

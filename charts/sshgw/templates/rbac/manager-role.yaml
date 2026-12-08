@@ -96,6 +96,18 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+  - get
+- apiGroups:
+  - apps
+  resources:
+  - deployments/scale
+  verbs:
+  - update
 {{- end }}
 - apiGroups:
   - ""

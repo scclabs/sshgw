@@ -31,6 +31,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -1085,28 +1086,64 @@ func (r *SSHGatewayReconciler) replaceTamperedDeployment(
 }
 
 // suspendDataPlane scales the gateway Deployment to zero replicas so a gateway
-// that is no longer accepted stops serving its last routing table (fail closed:
-// route removals, key revocations and access-policy denies would otherwise stop
-// propagating while the old proxies keep accepting connections). The Service,
-// ConfigMaps and host key are preserved so a later re-acceptance restores the
-// same address and host identity.
+// that is no longer accepted (including one left in another namespace after
+// --gateway-namespace changes) stops serving its last routing table (fail
+// closed: route removals, key revocations and access-policy denies would
+// otherwise stop propagating while the old proxies keep accepting connections).
+// The Service, ConfigMaps and host key are preserved so a later re-acceptance
+// or rollback restores the same address and host identity.
 func (r *SSHGatewayReconciler) suspendDataPlane(ctx context.Context, gw *v1.SSHGateway) error {
+	if !isValidGatewayName(gw.Name) {
+		return nil
+	}
+	inGWNS := r.inGatewayNamespace(gw.Namespace)
+	reader := client.Reader(r.Client)
+	if !inGWNS {
+		// The Deployment informer is scoped strictly to GatewayNamespace, so
+		// out-of-namespace lookups must read live from the API server.
+		reader = r.liveReader()
+	}
 	deploy := &appsv1.Deployment{}
 	key := types.NamespacedName{Namespace: gw.Namespace, Name: naming.SSHGatewayName(gw.Name)}
-	if err := r.Get(ctx, key, deploy); err != nil {
+	if err := reader.Get(ctx, key, deploy); err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if !metav1.IsControlledBy(deploy, gw) || deploy.Labels[naming.LabelManagedBy] != naming.ManagedBy {
+	if !metav1.IsControlledBy(deploy, gw) ||
+		deploy.Labels[naming.LabelManagedBy] != naming.ManagedBy ||
+		deploy.Labels[naming.LabelSSHGateway] != gw.Name {
 		return nil
 	}
 	if deploy.Spec.Replicas != nil && *deploy.Spec.Replicas == 0 {
 		return nil
 	}
-	patch := client.MergeFrom(deploy.DeepCopy())
-	scaled := deploy.DeepCopy()
-	scaled.Spec.Replicas = ptr.To[int32](0)
-	if err := r.Patch(ctx, scaled, patch, fieldOwner); err != nil {
-		return client.IgnoreNotFound(err)
+	if inGWNS {
+		patch := client.MergeFrom(deploy.DeepCopy())
+		scaled := deploy.DeepCopy()
+		scaled.Spec.Replicas = ptr.To[int32](0)
+		if err := r.Patch(ctx, scaled, patch, fieldOwner); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+	} else {
+		// Outside GatewayNamespace the ClusterRole grants only deployments get and
+		// deployments/scale update so the controller can fail-closed suspend old
+		// gateways without cluster-wide Deployment write privileges.
+		scale := &autoscalingv1.Scale{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:       deploy.Namespace,
+				Name:            deploy.Name,
+				UID:             deploy.UID,
+				ResourceVersion: deploy.ResourceVersion,
+			},
+			Spec: autoscalingv1.ScaleSpec{Replicas: 0},
+		}
+		if err := r.SubResource("scale").Update(
+			ctx,
+			deploy.DeepCopy(),
+			client.WithSubResourceBody(scale),
+			fieldOwner,
+		); err != nil {
+			return client.IgnoreNotFound(err)
+		}
 	}
 	logf.FromContext(ctx).Info("Suspended rejected SSHGateway data plane",
 		"sshgateway", client.ObjectKeyFromObject(gw), "deployment", key)

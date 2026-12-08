@@ -1387,4 +1387,164 @@ var _ = Describe("SSH gateway features", Ordered, func() {
 			g.Expect(prog.Status).To(Equal(metav1.ConditionTrue))
 		}, timeout, interval).Should(Succeed())
 	})
+
+	It("suspends leftover owned Deployments outside GatewayNamespace via scale subresource without touching unowned ones", func() {
+		const (
+			oldNS        = "old-gw-ns"
+			foreignClass = "foreign-leftover-class"
+			leftoverName = "leftover"
+			unownedName  = "unowned"
+		)
+		ensureTestNamespace(oldNS)
+
+		leftoverGW := sshGatewayObject(leftoverName)
+		leftoverGW.Namespace = oldNS
+		leftoverGW.Spec.GatewayClassName = foreignClass
+		Expect(k8sClient.Create(ctx, leftoverGW)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, leftoverGW))).To(Succeed())
+		})
+
+		leftoverResName := naming.SSHGatewayName(leftoverName)
+		leftoverDep := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: oldNS,
+				Name:      leftoverResName,
+				Labels:    proxyLabels(leftoverGW),
+			},
+			Spec: appsv1.DeploymentSpec{
+				Replicas: new(int32(2)),
+				Selector: &metav1.LabelSelector{MatchLabels: proxyLabels(leftoverGW)},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: proxyLabels(leftoverGW)},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{
+							Name:  proxyContainerName,
+							Image: testGatewayImage,
+						}},
+					},
+				},
+			},
+		}
+		setControllerOwner(leftoverGW, leftoverDep)
+		Expect(k8sClient.Create(ctx, leftoverDep)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, leftoverDep))).To(Succeed())
+		})
+
+		leftoverSvc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: oldNS,
+				Name:      leftoverResName,
+				Labels:    proxyLabels(leftoverGW),
+			},
+			Spec: corev1.ServiceSpec{
+				Selector: proxyLabels(leftoverGW),
+				Ports: []corev1.ServicePort{{
+					Name: sshPortName, Port: 2222, TargetPort: intstr.FromInt32(2222), Protocol: corev1.ProtocolTCP,
+				}},
+			},
+		}
+		setControllerOwner(leftoverGW, leftoverSvc)
+		Expect(k8sClient.Create(ctx, leftoverSvc)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, leftoverSvc))).To(Succeed())
+		})
+
+		priv, _, err := sshgateway.GenerateEd25519()
+		Expect(err).NotTo(HaveOccurred())
+		leftoverSec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: oldNS,
+				Name:      naming.SSHHostKeySecret(leftoverResName),
+				Labels:    proxyLabels(leftoverGW),
+			},
+			Type: corev1.SecretTypeOpaque,
+			Data: map[string][]byte{sshgateway.SSHHostKeyKey: priv},
+		}
+		setControllerOwner(leftoverGW, leftoverSec)
+		Expect(k8sClient.Create(ctx, leftoverSec)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, leftoverSec))).To(Succeed())
+		})
+
+		unownedGW := sshGatewayObject(unownedName)
+		unownedGW.Namespace = oldNS
+		unownedGW.Spec.GatewayClassName = foreignClass
+		Expect(k8sClient.Create(ctx, unownedGW)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, unownedGW))).To(Succeed())
+		})
+
+		unownedResName := naming.SSHGatewayName(unownedName)
+		unownedLabels := map[string]string{testLabelApp: unownedResName}
+		unownedDep := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: oldNS,
+				Name:      unownedResName,
+				Labels:    unownedLabels,
+			},
+			Spec: appsv1.DeploymentSpec{
+				Replicas: new(int32(1)),
+				Selector: &metav1.LabelSelector{MatchLabels: unownedLabels},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: unownedLabels},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{
+							Name:  proxyContainerName,
+							Image: testGatewayImage,
+						}},
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, unownedDep)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, unownedDep))).To(Succeed())
+		})
+
+		for _, gwName := range []string{leftoverName, unownedName} {
+			Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				latest := &v1.SSHGateway{}
+				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: oldNS, Name: gwName}, latest); err != nil {
+					return err
+				}
+				latest.Spec.GatewayClassName = sshClassName
+				return k8sClient.Update(ctx, latest)
+			})).To(Succeed())
+		}
+
+		Eventually(func(g Gomega) {
+			gotGW := &v1.SSHGateway{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(leftoverGW), gotGW)).To(Succeed())
+			acc := meta.FindStatusCondition(gotGW.Status.Conditions, v1.SSHConditionAccepted)
+			g.Expect(acc).NotTo(BeNil())
+			g.Expect(acc.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(acc.Reason).To(Equal(v1.SSHReasonNotGatewayNamespace))
+			prog := meta.FindStatusCondition(gotGW.Status.Conditions, v1.SSHConditionProgrammed)
+			g.Expect(prog).NotTo(BeNil())
+			g.Expect(prog.Status).To(Equal(metav1.ConditionFalse))
+			ready := meta.FindStatusCondition(gotGW.Status.Conditions, v1.SSHConditionReady)
+			g.Expect(ready).NotTo(BeNil())
+			g.Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+
+			dep := &appsv1.Deployment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(leftoverDep), dep)).To(Succeed())
+			g.Expect(dep.Spec.Replicas).To(HaveValue(BeZero()))
+
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(leftoverSvc), &corev1.Service{})).To(Succeed())
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(leftoverSec), &corev1.Secret{})).To(Succeed())
+
+			gotUnownedGW := &v1.SSHGateway{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(unownedGW), gotUnownedGW)).To(Succeed())
+			uAcc := meta.FindStatusCondition(gotUnownedGW.Status.Conditions, v1.SSHConditionAccepted)
+			g.Expect(uAcc).NotTo(BeNil())
+			g.Expect(uAcc.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(uAcc.Reason).To(Equal(v1.SSHReasonNotGatewayNamespace))
+
+			uDep := &appsv1.Deployment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(unownedDep), uDep)).To(Succeed())
+			g.Expect(uDep.Spec.Replicas).To(HaveValue(Equal(int32(1))))
+		}, timeout, interval).Should(Succeed())
+	})
 })

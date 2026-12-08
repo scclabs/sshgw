@@ -171,7 +171,8 @@ gatewayClass:
 ##
 rbac:
   ## RBAC resource scope
-  ## - false (default): read-only ClusterRole + gateway.namespace Role for data-plane writes
+  ## - false (default): read-only ClusterRole (plus deployments get and deployments/scale update to suspend
+  ##   gateways left outside gateway.namespace) + gateway.namespace Role for data-plane writes
   ##   (Secrets grant create/get/list/patch/update/watch without delete)
   ## - true: single-namespace Role in gateway.namespace (passes --watch-namespace; disables
   ##   cluster-scoped SSHGatewayClass and Namespace watches; SSHGateways must omit

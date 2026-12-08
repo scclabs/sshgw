@@ -149,6 +149,8 @@ func (r *SSHGatewayReconciler) planShards(
 // +kubebuilder:rbac:groups="",resources=services;secrets;configmaps;namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get
+// +kubebuilder:rbac:groups=apps,resources=deployments/scale,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete,namespace=system
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete,namespace=system
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete,namespace=system
@@ -309,11 +311,11 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1.SSHGateway) (
 	if reason != "" {
 		if r.inGatewayNamespace(gw.Namespace) {
 			r.invalidateGatewayCache(gw.Name)
-			if err := r.suspendDataPlane(ctx, gw); err != nil {
-				return 0, err
-			}
 		}
 		r.reject(gw, reason, msg)
+		if err := r.suspendDataPlane(ctx, gw); err != nil {
+			return 0, err
+		}
 		return 0, nil
 	}
 

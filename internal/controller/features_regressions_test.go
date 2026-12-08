@@ -39,10 +39,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1 "github.com/scclabs/sshgw/api/v1alpha1"
@@ -1325,4 +1327,368 @@ func TestReg_ResourceReconcileErrorSurfacesProgrammedFalseStatus(t *testing.T) {
 	if evs := drainEvents(rec); !hasEvent(evs, corev1.EventTypeWarning, v1.SSHReasonInvalid) {
 		t.Fatalf("events = %v, want Warning Invalid", evs)
 	}
+}
+
+func assertDeploymentReplicas(t *testing.T, cl client.Reader, key types.NamespacedName, want int32) {
+	t.Helper()
+	dep := &appsv1.Deployment{}
+	if err := cl.Get(t.Context(), key, dep); err != nil {
+		t.Fatal(err)
+	}
+	if dep.Spec.Replicas == nil || *dep.Spec.Replicas != want {
+		t.Fatalf("Deployment %s replicas = %v, want %d", key, dep.Spec.Replicas, want)
+	}
+}
+
+func assertGatewayCond(t *testing.T, conds []metav1.Condition, condType string, status metav1.ConditionStatus, reason string) {
+	t.Helper()
+	cond := meta.FindStatusCondition(conds, condType)
+	if cond == nil || cond.Status != status || (reason != "" && cond.Reason != reason) {
+		t.Fatalf("condition %s = %+v, want %s/%s", condType, cond, status, reason)
+	}
+}
+
+func TestReg_GatewayNamespaceChangeSuspendsLeftoverGateway(t *testing.T) {
+	const (
+		oldNS  = "old-gw-ns"
+		newNS  = "new-gw-ns"
+		gwName = "shared-name-gw"
+	)
+	defer clearGatewayMetrics(gwName)
+
+	oldGW := makeUnitGateway(gwName)
+	oldGW.Namespace = oldNS
+	oldGW.UID = types.UID("uid-old-gw")
+	oldGW.Spec.GatewayClassName = sshClassName
+	oldGW.Spec.Replicas = new(int32(2))
+
+	newGW := makeUnitGateway(gwName)
+	newGW.Namespace = newNS
+	newGW.UID = types.UID("uid-new-gw")
+	newGW.Spec.GatewayClassName = sshClassName
+	newGW.Spec.Replicas = new(int32(1))
+
+	cl := newTestFakeClient(t,
+		&v1.SSHGatewayClass{
+			ObjectMeta: metav1.ObjectMeta{Name: sshClassName},
+			Spec:       v1.SSHGatewayClassSpec{ControllerName: v1.SSHGatewayControllerName},
+		},
+		oldGW, newGW,
+	)
+
+	// Step 1: Serve oldNS/gw when GatewayNamespace == oldNS.
+	oldReconciler := &SSHGatewayReconciler{
+		Client:           cl,
+		APIReader:        cl,
+		Scheme:           cl.Scheme(),
+		GatewayNamespace: oldNS,
+		GatewayImage:     testGatewayImage,
+	}
+	if _, err := oldReconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(oldGW)}); err != nil {
+		t.Fatalf("initial reconcile in oldNS error = %v", err)
+	}
+
+	resName := naming.SSHGatewayName(gwName)
+	oldDepKey := types.NamespacedName{Namespace: oldNS, Name: resName}
+	assertDeploymentReplicas(t, cl, oldDepKey, 2)
+	hostKeyKey := types.NamespacedName{Namespace: oldNS, Name: naming.SSHHostKeySecret(resName)}
+	origHostKeySec := &corev1.Secret{}
+	if err := cl.Get(t.Context(), hostKeyKey, origHostKeySec); err != nil {
+		t.Fatal(err)
+	}
+	origHostKeyPriv := slices.Clone(origHostKeySec.Data[sshgateway.SSHHostKeyKey])
+
+	// Step 2: Switch GatewayNamespace -> newNS, populate same-named StateCache & metrics.
+	stateCache := NewGatewayStateCache()
+	var scaleUpdates int
+	scopedClient := interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*appsv1.Deployment); ok && key.Namespace != newNS {
+				return fmt.Errorf("scoped Deployment cache does not watch namespace %q", key.Namespace)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if subResourceName == "scale" {
+				scaleUpdates++
+			}
+			return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+		},
+	})
+	newReconciler := &SSHGatewayReconciler{
+		Client:           scopedClient,
+		APIReader:        cl,
+		Scheme:           cl.Scheme(),
+		GatewayNamespace: newNS,
+		GatewayImage:     testGatewayImage,
+		StateCache:       stateCache,
+	}
+	if _, err := newReconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(newGW)}); err != nil {
+		t.Fatalf("reconcile newNS/gw error = %v", err)
+	}
+
+	// Reconciling oldNS/gw under newNS must scale its Deployment to 0 via APIReader + scale subresource,
+	// without evicting same-named newNS/gw StateCache or metrics, and preserving Service/ConfigMap/Secret.
+	if _, err := newReconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(oldGW)}); err != nil {
+		t.Fatalf("reconcile oldNS/gw under newNS error = %v", err)
+	}
+	if scaleUpdates != 1 {
+		t.Fatalf("scale subresource updates = %d, want 1", scaleUpdates)
+	}
+	assertDeploymentReplicas(t, cl, oldDepKey, 0)
+	for _, preserved := range []struct {
+		key types.NamespacedName
+		obj client.Object
+	}{
+		{oldDepKey, &corev1.Service{}},
+		{oldDepKey, &corev1.ConfigMap{}},
+		{hostKeyKey, &corev1.Secret{}},
+	} {
+		if err := cl.Get(t.Context(), preserved.key, preserved.obj); err != nil {
+			t.Fatalf("expected %T %s to be preserved: %v", preserved.obj, preserved.key, err)
+		}
+	}
+
+	gotOldGW := &v1.SSHGateway{}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(oldGW), gotOldGW); err != nil {
+		t.Fatal(err)
+	}
+	assertGatewayCond(t, gotOldGW.Status.Conditions, v1.SSHConditionAccepted, metav1.ConditionFalse, v1.SSHReasonNotGatewayNamespace)
+	assertGatewayCond(t, gotOldGW.Status.Conditions, v1.SSHConditionProgrammed, metav1.ConditionFalse, "")
+	assertGatewayCond(t, gotOldGW.Status.Conditions, v1.SSHConditionReady, metav1.ConditionFalse, "")
+	if len(gotOldGW.Status.Addresses) != 0 || gotOldGW.Status.HostKeyFingerprint != "" || gotOldGW.Status.ConfigShards != 0 {
+		t.Fatalf("expected cleared status fields on rejected oldGW, got %+v", gotOldGW.Status)
+	}
+
+	// Same-named serving gateway in newNS keeps its StateCache and Ready=1 metric.
+	stateCache.mu.Lock()
+	_, stillHasNewState := stateCache.gateways[gwName]
+	stateCache.mu.Unlock()
+	if !stillHasNewState {
+		t.Fatalf("out-of-namespace suspend evicted serving gateway %q from StateCache", gwName)
+	}
+	if v, ok := gatherGatewayGauge(testMetricReady, gwName, nil); !ok {
+		t.Fatalf("serving gateway metric %q was cleared by out-of-namespace suspend (v=%v, ok=%v)", testMetricReady, v, ok)
+	}
+
+	// Idempotent: re-reconciling an already scaled-to-zero gateway issues no extra scale update.
+	if _, err := newReconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(oldGW)}); err != nil {
+		t.Fatalf("second reconcile oldNS/gw error = %v", err)
+	}
+	if scaleUpdates != 1 {
+		t.Fatalf("scale subresource updates after idempotent reconcile = %d, want 1", scaleUpdates)
+	}
+
+	// Step 3: Rollback GatewayNamespace -> oldNS restores replicas=2 and keeps original host key.
+	if _, err := oldReconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(oldGW)}); err != nil {
+		t.Fatalf("rollback reconcile oldNS/gw error = %v", err)
+	}
+	assertDeploymentReplicas(t, cl, oldDepKey, 2)
+	restoredSec := &corev1.Secret{}
+	if err := cl.Get(t.Context(), hostKeyKey, restoredSec); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(restoredSec.Data[sshgateway.SSHHostKeyKey], origHostKeyPriv) {
+		t.Fatal("host key Secret changed after rollback")
+	}
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(oldGW), gotOldGW); err != nil {
+		t.Fatal(err)
+	}
+	assertGatewayCond(t, gotOldGW.Status.Conditions, v1.SSHConditionAccepted, metav1.ConditionTrue, "")
+	assertGatewayCond(t, gotOldGW.Status.Conditions, v1.SSHConditionProgrammed, metav1.ConditionTrue, "")
+}
+
+func TestReg_OutOfNamespaceSuspendEdgeCases(t *testing.T) {
+	const oldNS = "old-edge-ns"
+
+	t.Run("nil replicas scaled to zero", func(t *testing.T) {
+		gw := makeUnitGateway("nil-rep-gw")
+		gw.Namespace = oldNS
+		dep := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: oldNS,
+				Name:      naming.SSHGatewayName(gw.Name),
+				Labels:    proxyLabels(gw),
+			},
+		}
+		setControllerOwner(gw, dep)
+		cl := newTestFakeClient(t, gw, dep)
+		r := &SSHGatewayReconciler{
+			Client: cl, APIReader: cl, Scheme: cl.Scheme(), GatewayNamespace: configNamespace,
+		}
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gw)}); err != nil {
+			t.Fatal(err)
+		}
+		got := &appsv1.Deployment{}
+		if err := cl.Get(t.Context(), client.ObjectKeyFromObject(dep), got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Spec.Replicas == nil || *got.Spec.Replicas != 0 {
+			t.Fatalf("replicas = %v, want 0", got.Spec.Replicas)
+		}
+	})
+
+	t.Run("unowned or mismatched label deployments untouched", func(t *testing.T) {
+		gwNoOwner := makeUnitGateway("no-owner-gw")
+		gwNoOwner.Namespace = oldNS
+		depNoOwner := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: oldNS,
+				Name:      naming.SSHGatewayName(gwNoOwner.Name),
+				Labels:    proxyLabels(gwNoOwner),
+			},
+			Spec: appsv1.DeploymentSpec{Replicas: new(int32(2))},
+		}
+
+		gwWrongManaged := makeUnitGateway("wrong-managed-gw")
+		gwWrongManaged.Namespace = oldNS
+		lblWrongManaged := proxyLabels(gwWrongManaged)
+		lblWrongManaged[naming.LabelManagedBy] = "someone-else"
+		depWrongManaged := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: oldNS,
+				Name:      naming.SSHGatewayName(gwWrongManaged.Name),
+				Labels:    lblWrongManaged,
+			},
+			Spec: appsv1.DeploymentSpec{Replicas: new(int32(2))},
+		}
+		setControllerOwner(gwWrongManaged, depWrongManaged)
+
+		gwWrongNameLbl := makeUnitGateway("wrong-gwlbl-gw")
+		gwWrongNameLbl.Namespace = oldNS
+		lblWrongGW := proxyLabels(gwWrongNameLbl)
+		lblWrongGW[naming.LabelSSHGateway] = "other-gw"
+		depWrongGW := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: oldNS,
+				Name:      naming.SSHGatewayName(gwWrongNameLbl.Name),
+				Labels:    lblWrongGW,
+			},
+			Spec: appsv1.DeploymentSpec{Replicas: new(int32(2))},
+		}
+		setControllerOwner(gwWrongNameLbl, depWrongGW)
+
+		cl := newTestFakeClient(t,
+			gwNoOwner, depNoOwner,
+			gwWrongManaged, depWrongManaged,
+			gwWrongNameLbl, depWrongGW,
+		)
+		r := &SSHGatewayReconciler{
+			Client: cl, APIReader: cl, Scheme: cl.Scheme(), GatewayNamespace: configNamespace,
+		}
+		for _, tc := range []struct {
+			gw  *v1.SSHGateway
+			dep *appsv1.Deployment
+		}{
+			{gwNoOwner, depNoOwner},
+			{gwWrongManaged, depWrongManaged},
+			{gwWrongNameLbl, depWrongGW},
+		} {
+			if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tc.gw)}); err != nil {
+				t.Fatalf("%s reconcile error = %v", tc.gw.Name, err)
+			}
+			got := &appsv1.Deployment{}
+			if err := cl.Get(t.Context(), client.ObjectKeyFromObject(tc.dep), got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Spec.Replicas == nil || *got.Spec.Replicas != 2 {
+				t.Fatalf("%s deployment replicas = %v, want untouched 2", tc.gw.Name, got.Spec.Replicas)
+			}
+		}
+	})
+
+	t.Run("invalid gateway name skips deployment lookup", func(t *testing.T) {
+		longName := strings.Repeat("a", maxGatewayNameLength+1)
+		gw := makeUnitGateway(longName)
+		gw.Namespace = oldNS
+		cl := newTestFakeClient(t, gw)
+		var deployGets int
+		spyClient := interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*appsv1.Deployment); ok {
+					deployGets++
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		r := &SSHGatewayReconciler{
+			Client: spyClient, APIReader: spyClient, Scheme: cl.Scheme(), GatewayNamespace: configNamespace,
+		}
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gw)}); err != nil {
+			t.Fatal(err)
+		}
+		if deployGets != 0 {
+			t.Fatalf("expected 0 Deployment Gets for invalid gateway name, got %d", deployGets)
+		}
+		got := &v1.SSHGateway{}
+		if err := cl.Get(t.Context(), client.ObjectKeyFromObject(gw), got); err != nil {
+			t.Fatal(err)
+		}
+		if acc := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionAccepted); acc == nil ||
+			acc.Status != metav1.ConditionFalse || acc.Reason != v1.SSHReasonNotGatewayNamespace {
+			t.Fatalf("Accepted = %+v, want False/NotGatewayNamespace", acc)
+		}
+	})
+
+	t.Run("forbidden errors still patch status and return error for retry", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			failGet   bool
+			failScale bool
+			gwName    string
+		}{
+			{name: "APIReader Get 403", failGet: true, gwName: "forbid-get-gw"},
+			{name: "Scale Update 403", failScale: true, gwName: "forbid-scale-gw"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gw := makeUnitGateway(tc.gwName)
+				gw.Namespace = oldNS
+				dep := &appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: oldNS,
+						Name:      naming.SSHGatewayName(gw.Name),
+						Labels:    proxyLabels(gw),
+					},
+					Spec: appsv1.DeploymentSpec{Replicas: new(int32(1))},
+				}
+				setControllerOwner(gw, dep)
+				cl := newTestFakeClient(t, gw, dep)
+				forbiddenErr := apierrors.NewForbidden(
+					schema.GroupResource{Group: appsv1.GroupName, Resource: "deployments"},
+					dep.Name,
+					fmt.Errorf("rbac denied"),
+				)
+				wrapped := interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if tc.failGet {
+							if _, ok := obj.(*appsv1.Deployment); ok {
+								return forbiddenErr
+							}
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+					SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+						if tc.failScale && subResourceName == "scale" {
+							return forbiddenErr
+						}
+						return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+					},
+				})
+				r := &SSHGatewayReconciler{
+					Client: wrapped, APIReader: wrapped, Scheme: cl.Scheme(), GatewayNamespace: configNamespace,
+				}
+				if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gw)}); !apierrors.IsForbidden(err) {
+					t.Fatalf("Reconcile() error = %v, want Forbidden", err)
+				}
+				got := &v1.SSHGateway{}
+				if err := cl.Get(t.Context(), client.ObjectKeyFromObject(gw), got); err != nil {
+					t.Fatal(err)
+				}
+				if acc := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionAccepted); acc == nil ||
+					acc.Status != metav1.ConditionFalse || acc.Reason != v1.SSHReasonNotGatewayNamespace {
+					t.Fatalf("Accepted = %+v, want False/NotGatewayNamespace even when suspend returns error", acc)
+				}
+			})
+		}
+	})
 }

@@ -28,7 +28,7 @@ Deployment sshgw-<gateway>  (sshgw-proxy: 原生 Go SSH 代理引擎, 纯公钥�
 | 资源 | 作用域 | 简称 | 作用 |
 | --- | --- | --- | --- |
 | `SSHGatewayClass` | 集群级 | `sgc` | 声明由哪个控制器处理；`controllerName` 必须为 `sshgw.scclabs.dev/ssh-gateway`，其他值被忽略。 |
-| `SSHGateway` | 命名空间级 | `sgw` | 一个独立的原生 `sshgw proxy` 数据面实例（名称须为 ≤49 字符的 DNS 标签）。位于 `--gateway-namespace` 且归属本控制器的**所有 `SSHGateway` 均可并行独立服务**，互不共享主机密钥与路由表；不在网关命名空间的网关置为 `Accepted=False`（`NotGatewayNamespace`）。已在服网关若被拒（`Accepted=False`，如 `extraHostKeySecretName` 被删除或配置非法），控制器会把其数据面 `Deployment` 缩容到 0 以 fail-closed 停止使用旧路由表，保留 `Service`、分片 `ConfigMap` 与主机密钥，恢复 `Accepted=True` 后自动扩回。 |
+| `SSHGateway` | 命名空间级 | `sgw` | 一个独立的原生 `sshgw proxy` 数据面实例（名称须为 ≤49 字符的 DNS 标签）。位于 `--gateway-namespace` 且归属本控制器的**所有 `SSHGateway` 均可并行独立服务**，互不共享主机密钥与路由表；不在网关命名空间的网关置为 `Accepted=False`（`NotGatewayNamespace`）。已在服网关若被拒（`Accepted=False`，包括切换 `--gateway-namespace` 后遗留在旧命名空间的网关，或 `extraHostKeySecretName` 被删除/配置非法），控制器会把其数据面 `Deployment` 缩容到 0（跨命名空间时通过最小权限 `deployments/scale` 执行，fail-closed 停止使用旧路由表），同时保留 `Service`、分片 `ConfigMap` 与主机密钥，恢复 `Accepted=True` 或回滚 `--gateway-namespace` 后自动扩回。 |
 | `SSHRoute` | 命名空间级 | `sroute` | 一条或多条 用户名 → 后端 `sshd` 转发规则，可挂载到 1–8 个父网关，支持外部公钥源、来源 CIDR ACL、临时停用与定时过期。 |
 | `SSHReferenceGrant` | 命名空间级 | `srg` | 置于目标后端 `Service` 所在命名空间，显式授权指定来源命名空间的 `SSHRoute` 跨命名空间引用特定或全部 `Service`，并可选限定允许的后端 `usernames` 与 `ports`。 |
 | `SSHAccessPolicy` | 命名空间级 | `sap` | 置于目标后端 `Service` 所在命名空间，对访问本命名空间全部或指定 `Service` 的连接（含跨命名空间路由）强制叠加来源 IP 白/黑名单，支持单条 CIDR `expiresAt` 自动回收与 `AllowList` 空表/异常 fail-closed。 |
