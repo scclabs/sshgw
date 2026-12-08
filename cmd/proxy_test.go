@@ -14,10 +14,13 @@ import (
 )
 
 const (
-	testFlagProxyProtoAllowed = "--proxy-protocol-allowed"
-	testFlagFailToBanIgnore   = "--failtoban-ignore-cidrs"
-	testCIDR10                = "10.0.0.0/8"
-	testWantPositive          = "must be positive"
+	testFlagProxyProtoAllowed    = "--proxy-protocol-allowed"
+	testFlagFailToBanIgnore      = "--failtoban-ignore-cidrs"
+	testFlagIdleTimeout          = "--idle-timeout"
+	testFlagAuditMaxSessionBytes = "--audit-max-session-bytes"
+	testCIDR10                   = "10.0.0.0/8"
+	testWantPositive             = "must be positive"
+	testWantNonNegative          = "must be >= 0"
 )
 
 func TestParseProxyArgsDefaultsAndFlags(t *testing.T) {
@@ -102,6 +105,45 @@ func TestParseProxyArgsDefaultsAndFlags(t *testing.T) {
 	}
 }
 
+func TestParseProxyArgsIdleAndAuditCap(t *testing.T) {
+	defCfg, _, err := parseProxyArgs(nil, io.Discard)
+	if err != nil {
+		t.Fatalf("parseProxyArgs(nil) error = %v", err)
+	}
+	if defCfg.IdleTimeout != 0 {
+		t.Fatalf("IdleTimeout = %s, want 0", defCfg.IdleTimeout)
+	}
+	if defCfg.Audit.MaxSessionBytes != proxy.DefaultAuditMaxSessionBytes {
+		t.Fatalf("Audit.MaxSessionBytes = %d, want %d",
+			defCfg.Audit.MaxSessionBytes, proxy.DefaultAuditMaxSessionBytes)
+	}
+
+	cfg, _, err := parseProxyArgs([]string{
+		testFlagIdleTimeout, "15m",
+		testFlagAuditMaxSessionBytes, "1048576",
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseProxyArgs(idle+auditCap) error = %v", err)
+	}
+	if cfg.IdleTimeout != 15*time.Minute || cfg.Audit.MaxSessionBytes != 1048576 {
+		t.Fatalf("unexpected idle/auditCap: idle=%s auditMax=%d",
+			cfg.IdleTimeout, cfg.Audit.MaxSessionBytes)
+	}
+
+	// Explicit 0 disables idle timeout and per-session audit byte limit.
+	zeroCfg, _, err := parseProxyArgs([]string{
+		testFlagIdleTimeout, "0s",
+		testFlagAuditMaxSessionBytes, "0",
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseProxyArgs(zero limits) error = %v", err)
+	}
+	if zeroCfg.IdleTimeout != 0 || zeroCfg.Audit.MaxSessionBytes != 0 {
+		t.Fatalf("unexpected zero limits: idle=%s auditMax=%d",
+			zeroCfg.IdleTimeout, zeroCfg.Audit.MaxSessionBytes)
+	}
+}
+
 func TestParseProxyArgsRejectsInvalidInputs(t *testing.T) {
 	if _, _, err := parseProxyArgs([]string{"--help"}, io.Discard); !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("parseProxyArgs(--help) error = %v, want flag.ErrHelp", err)
@@ -130,6 +172,12 @@ func TestParseProxyArgsRejectsInvalidInputs(t *testing.T) {
 		{name: "huge mux sessions", args: []string{"--upstream-mux-max-sessions", "65"}, wantErr: "within"},
 		{name: "zero mux idle", args: []string{"--upstream-mux-idle-timeout", "0s"}, wantErr: testWantPositive},
 		{name: "zero ftb tracked ips", args: []string{"--failtoban-max-tracked-ips", "0"}, wantErr: testWantPositive},
+		{name: "negative idle timeout", args: []string{testFlagIdleTimeout, "-1s"}, wantErr: testWantNonNegative},
+		{
+			name:    "negative audit max session bytes",
+			args:    []string{testFlagAuditMaxSessionBytes, "-1"},
+			wantErr: testWantNonNegative,
+		},
 		{
 			name:    "explicit empty proxy protocol allowed",
 			args:    []string{testFlagProxyProtoAllowed, ""},

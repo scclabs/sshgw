@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"time"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -447,6 +449,98 @@ var _ = Describe("SSH gateway controller", Ordered, func() {
 			req := deploy.Spec.Template.Spec.Containers[0].Resources.Requests
 			g.Expect(req.Cpu().Cmp(customCPU)).To(Equal(0))
 			g.Expect(req.Memory().Cmp(customMem)).To(Equal(0))
+		}, timeout, interval).Should(Succeed())
+	})
+
+	It("reconciles spec.idleTimeout and spec.audit.maxSessionSize and rejects out-of-range idleTimeout", func() {
+		const optGWName = "options-gw"
+		ensureSSHGateway()
+
+		gw := sshGatewayObject(optGWName)
+		gw.Spec.Listeners[0].Port = 2224
+		gw.Spec.IdleTimeout = &metav1.Duration{Duration: 15 * time.Minute}
+		gw.Spec.Audit = &v1.SSHGatewayAuditSpec{
+			Enabled:  true,
+			EmptyDir: true,
+		}
+		Expect(k8sClient.Create(ctx, gw)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, gw))).To(Succeed())
+		})
+
+		resName := naming.SSHGatewayName(optGWName)
+		Eventually(func(g Gomega) {
+			got := &v1.SSHGateway{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), got)).To(Succeed())
+			acc := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionAccepted)
+			g.Expect(acc).NotTo(BeNil())
+			g.Expect(acc.Status).To(Equal(metav1.ConditionTrue))
+
+			deploy := &appsv1.Deployment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: resName}, deploy)).To(Succeed())
+			args := deploy.Spec.Template.Spec.Containers[0].Args
+			g.Expect(args).To(ContainElements(testFlagIdleTimeout, "15m0s", testFlagAuditMaxBytes, "67108864"))
+		}, timeout, interval).Should(Succeed())
+
+		customMax := resource.MustParse("12Mi")
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			latest := &v1.SSHGateway{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), latest); err != nil {
+				return err
+			}
+			latest.Spec.Audit.MaxSessionSize = &customMax
+			return k8sClient.Update(ctx, latest)
+		})).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			deploy := &appsv1.Deployment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: resName}, deploy)).To(Succeed())
+			args := deploy.Spec.Template.Spec.Containers[0].Args
+			g.Expect(args).To(ContainElements(testFlagAuditMaxBytes, "12582912"))
+		}, timeout, interval).Should(Succeed())
+
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			latest := &v1.SSHGateway{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), latest); err != nil {
+				return err
+			}
+			zeroMax := resource.MustParse("0")
+			latest.Spec.Audit.MaxSessionSize = &zeroMax
+			return k8sClient.Update(ctx, latest)
+		})).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			got := &v1.SSHGateway{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), got)).To(Succeed())
+			acc := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionAccepted)
+			g.Expect(acc).NotTo(BeNil())
+			g.Expect(acc.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(acc.Reason).To(Equal(v1.SSHReasonInvalid))
+			g.Expect(acc.Message).To(ContainSubstring(errMsgPositiveAudit))
+		}, timeout, interval).Should(Succeed())
+
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			latest := &v1.SSHGateway{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), latest); err != nil {
+				return err
+			}
+			latest.Spec.Audit.MaxSessionSize = &customMax
+			latest.Spec.IdleTimeout = &metav1.Duration{Duration: 5 * time.Second}
+			return k8sClient.Update(ctx, latest)
+		})).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			got := &v1.SSHGateway{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(gw), got)).To(Succeed())
+			acc := meta.FindStatusCondition(got.Status.Conditions, v1.SSHConditionAccepted)
+			g.Expect(acc).NotTo(BeNil())
+			g.Expect(acc.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(acc.Reason).To(Equal(v1.SSHReasonInvalid))
+			g.Expect(acc.Message).To(ContainSubstring(errMsgInvalidIdle))
+
+			deploy := &appsv1.Deployment{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: configNamespace, Name: resName}, deploy)).To(Succeed())
+			g.Expect(deploy.Spec.Replicas).To(HaveValue(BeEquivalentTo(0)))
 		}, timeout, interval).Should(Succeed())
 	})
 })

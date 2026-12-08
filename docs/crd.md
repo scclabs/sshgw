@@ -119,7 +119,8 @@ spec:
 | --- | --- | --- |
 | `spec.logLevel` | `info` | `sshgw-proxy` 日志级别：`debug` / `info` / `warn` / `error`。 |
 | `spec.loginGraceTime` | 默认 `30s` | SSH 登录握手宽限时长（`1s`–`10m`）。 |
-| `spec.bannerText` | 空 | 连接认证前展示的 SSH Banner 文本（≤4096 字节，禁止 NUL 字节；`$` 自动转义为 `$$` 防止 kubelet 环境变量展开）。 |
+| `spec.idleTimeout` | 空（不超时） | 认证后连接空闲超时时长（`10s`–`24h`）。基于会话开启、通道请求及实际载荷 I/O（`stdin`/`stdout`/`stderr`）刷新活跃时间，忽略被动 `keepalive@openssh.com` 心跳；超时自动断连并递增 `sshgw_proxy_idle_timeouts_total`。 |
+| `spec.bannerText` | 空 | 连接认证前展示的 SSH Banner 文本（≤4096 字节，禁止 NUL 字节；`$` 自动转义为 `$$` 防止 kubelet 环境变量展开）。**安全建议**：保持中性提示（如 `"Authorized access only.\n"`），避免泄露集群名、网关名或环境信息。 |
 | `spec.metrics.enabled` | `false` | 是否启用 `sshgw-proxy` 低基数 Prometheus 指标端点并创建内部 `ClusterIP` Service `sshgw-<gateway>-metrics`。 |
 | `spec.metrics.port` | `9000` | 指标监听端口（1–65535）；**CEL 校验**：启用时不得与 `listeners[0].port`（默认 `2222`）相同。 |
 | `spec.failToBan.enabled` | `false` | 是否启用内置 64 分片有界内存防爆破（按 IPv4 `/32`、IPv6 `/64` 聚合计数，自动忽略 `127.0.0.1/32` 与 `::1/128`；认证成功自动重置失败计数，且不将网关侧 `config_not_ready`/优雅退出计入失败；健康检查走独立 HTTP 探针端口）。 |
@@ -135,12 +136,13 @@ spec:
 | `spec.rateLimit.maxTrackedIPs` | `8192` | 内存限流表最大追踪桶数上限（64–65536），超限时 O(K) 优先保留已限流桶并清理过期/低频项，防止随机 IP 洪水引发 OOM。 |
 | `spec.rateLimit.ignoreIPs` | 空 | 额外豁免限流的 IP/CIDR（≤64，单项 ≤64 字符）。 |
 | `spec.extraHostKeySecretName` | 空 | 网关命名空间内附加主机密钥 `type: Opaque` Secret 名（DNS 子域名，≤253，不得为 `sshgw-identity`、主主机密钥 Secret 或其他 `SSHGateway` 持有的 `sshgw-*-hostkey` Secret）。支持标准非 Ed25519 键名 `ssh_host_ecdsa_key` 或 `ssh_host_rsa_key`（同时兼容旧键名 `ssh_host_ed25519_key`）。因 OpenSSH/Go `AddHostKey` 每种算法仅保留一把主机密钥，**必须使用与主 ed25519 密钥不同的算法（ECDSA 或 RSA）**；传入 ed25519 会被拒绝。密钥变化时数据面自动热重载并同步更新 `sshgw.scclabs.dev/hostkey-hash`。 |
-| `spec.audit.enabled` | `false` | 是否启用会话录屏审计（写入容器 `/var/log/sshgw/recordings`，基于 `os.Root` 沙箱隔离，同时采集 `stdout` 与 `stderr`，打开或写入失败、或单会话录屏超过 `64Mi`（数据面 `--audit-max-session-bytes`）时 fail-closed 拒绝/中止会话）。 |
+| `spec.audit.enabled` | `false` | 是否启用会话录屏审计（写入容器 `/var/log/sshgw/recordings`，基于 `os.Root` 沙箱隔离，同时采集 `stdout` 与 `stderr`，打开/写入失败或单会话录屏超过 `spec.audit.maxSessionSize`（默认 `64Mi`）时 fail-closed 拒绝/中止会话）。生产环境建议使用 PVC + `maxSessionSize`。 |
 | `spec.audit.format` | `asciicast` | 录屏格式：`asciicast`（v2 `.cast`，带时间戳与窗口缩放，可用 `asciinema play` 回放）或 `typescript`（纯终端输出文本记录，不含 timing 文件）。 |
 | `spec.audit.usernameAsSubdir` | `true` | 是否按客户端登录用户名创建子目录。 |
 | `spec.audit.persistentVolumeClaimName` | 空 | 持久化录屏的 PVC 名（DNS 子域名，≤253）；多副本需 `ReadWriteMany` PVC。**CEL 校验**：启用时与 `emptyDir` 必须二选一。 |
 | `spec.audit.emptyDir` | `false` | 使用节点磁盘 `emptyDir` 暂存录屏（适合配合日志采集或测试）。**CEL 校验**：启用时与 `persistentVolumeClaimName` 必须二选一。 |
 | `spec.audit.emptyDirSizeLimit` | `256Mi` | `emptyDir: true` 时的容量上限（`Quantity`，CRD 默认 `256Mi`）。 |
+| `spec.audit.maxSessionSize` | `64Mi` | 单会话录屏大小上限（`Quantity`，须为正整字节数且不超过 `int64` 上限，CRD 默认 `64Mi`，映射数据面 `--audit-max-session-bytes`）；超限时 fail-closed 中止会话并递增 `sshgw_proxy_audit_write_errors_total`。 |
 
 ### 容量与上游连接复用
 
@@ -271,7 +273,7 @@ stringData:
 
 Secret 缺失、键名不是 `ssh_host_ed25519_key` 或密钥格式非法时，路由报 `HostKeyNotFound`（`ResolvedRefs=False`）。
 
-> **多主机密钥算法后端支持**：原生 `sshgw-proxy` 在与后端 `sshd` 握手时，会根据该路由固定的 `hostKey` 公钥类型自动锁定 `HostKeyAlgorithms`（如 `ssh-ed25519` 或 `rsa-sha2-512,rsa-sha2-256,ssh-rsa`）。即使后端 `sshd` 同时配置了 ECDSA、RSA 与 Ed25519 多把主机密钥，网关也能精准协商匹配，不再发生算法错配。
+> **多主机密钥算法后端支持与密码学基线**：原生 `sshgw-proxy` 在与后端 `sshd` 握手时，会根据该路由固定的 `hostKey` 公钥类型自动锁定 `HostKeyAlgorithms`（如 `ssh-ed25519` 或 `rsa-sha2-512,rsa-sha2-256`，已移除 SHA-1 `ssh-rsa`）。即使后端 `sshd` 同时配置了 ECDSA、RSA 与 Ed25519 多把主机密钥，网关也能精准协商匹配，不再发生算法错配。上下游连接均仅允许 `mlkem768x25519-sha256`/`curve25519-sha256`/`curve25519-sha256@libssh.org` KEX、AEAD 加密（`chacha20-poly1305`/`aes256-gcm`/`aes128-gcm`）与 EtM SHA-2 MAC（`hmac-sha2-256-etm`/`hmac-sha2-512-etm`），入站公钥认证仅接受 Ed25519、SHA-2 RSA（`rsa-sha2-512`/`rsa-sha2-256`）、ECDSA 与 SK 算法（禁用 `diffie-hellman-group14-sha1`、`ecdh-sha2-nistp*`、`hmac-sha1*`、非 EtM MAC、`ssh-rsa` SHA-1 与 `ssh-dss`）。
 
 ## 状态、指纹与条件
 
@@ -289,7 +291,7 @@ Secret 缺失、键名不是 `ssh_host_ed25519_key` 或密钥格式非法时，�
 | `configSizeBytes` | 路由表配置总字节数。 |
 | `conditions` | `Accepted`、`Programmed`、`Ready`（`Ready=True` 表示至少 1 个可用副本）。 |
 
-`SSHGateway` 常见异常 reason：`NotGatewayNamespace`（不在网关命名空间；若旧命名空间中遗留了曾创建的数据面 `Deployment`，也会被自动缩容到 0 以 fail-closed 停止服务）、`Invalid`（名称超长或配置项非法，如 `selector`、`externalHost`、`loadBalancerIP`、`loginGraceTime`、`bannerText`、`proxyProtocol`、`failToBan`、`extraHostKeySecretName` 等）、`InvalidCIDR`、`ConfigTooLarge`（分片编码意外超出 32 × 768 KiB 上限；此时网关保持 `Accepted=True` 以及当前在服的 `Ready`/`Addresses`/指纹，仅将 `Programmed` 置为 `False`。常规的分片桶溢出只会以 `ConfigTooLarge` 拒绝最新创建的路由）。已在服网关被拒（`Accepted=False`）时控制器会将其数据面 `Deployment` 缩容到 0（fail-closed），修复或回滚 `--gateway-namespace` 后自动恢复。若已有主主机密钥或 `sshgw-identity` 私钥损坏，控制器绝不自动重建，而是置 `Programmed=False` 并发出 Warning 事件。
+`SSHGateway` 常见异常 reason：`NotGatewayNamespace`（不在网关命名空间；若旧命名空间中遗留了曾创建的数据面 `Deployment`，也会被自动缩容到 0 以 fail-closed 停止服务）、`Invalid`（名称超长或配置项非法，如 `selector`、`externalHost`、`loadBalancerIP`、`loginGraceTime`、`idleTimeout`、`bannerText`、`proxyProtocol`、`failToBan`、`audit.maxSessionSize`、`extraHostKeySecretName` 等）、`InvalidCIDR`、`ConfigTooLarge`（分片编码意外超出 32 × 768 KiB 上限；此时网关保持 `Accepted=True` 以及当前在服的 `Ready`/`Addresses`/指纹，仅将 `Programmed` 置为 `False`。常规的分片桶溢出只会以 `ConfigTooLarge` 拒绝最新创建的路由）。已在服网关被拒（`Accepted=False`）时控制器会将其数据面 `Deployment` 缩容到 0（fail-closed），修复或回滚 `--gateway-namespace` 后自动恢复。若已有主主机密钥或 `sshgw-identity` 私钥损坏，控制器绝不自动重建，而是置 `Programmed=False` 并发出 Warning 事件。
 
 ### `SSHRoute.status`
 

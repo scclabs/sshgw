@@ -326,6 +326,12 @@ type SSHGatewayAuditSpec struct {
 	// +kubebuilder:default="256Mi"
 	// +optional
 	EmptyDirSizeLimit *resource.Quantity `json:"emptyDirSizeLimit,omitempty"`
+	// maxSessionSize caps the on-disk size of a single session recording.
+	// Sessions exceeding this limit are terminated fail-closed to prevent a
+	// single session from exhausting the audit volume. Defaults to 64Mi.
+	// +kubebuilder:default="64Mi"
+	// +optional
+	MaxSessionSize *resource.Quantity `json:"maxSessionSize,omitempty"`
 }
 
 // SSHGatewaySpec defines the desired state of SSHGateway.
@@ -490,6 +496,11 @@ type SSHGatewaySpec struct {
 	// loginGraceTime bounds the SSH authentication handshake timeout (1s..10m).
 	// +optional
 	LoginGraceTime *metav1.Duration `json:"loginGraceTime,omitempty"`
+	// idleTimeout closes authenticated SSH connections after the specified
+	// duration without session activity (10s..24h). When omitted, idle
+	// connections are not timed out.
+	// +optional
+	IdleTimeout *metav1.Duration `json:"idleTimeout,omitempty"`
 	// logLevel sets the sshgw proxy log verbosity. Defaults to info.
 	// +kubebuilder:default=info
 	// +optional

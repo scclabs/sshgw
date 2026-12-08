@@ -3,6 +3,7 @@ package sshgateway
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -549,5 +550,66 @@ func TestShardDeduplicationLegacyCompatAndCrossShardUsers(t *testing.T) {
 	if mc.PrimaryUsers[primary0] == nil || mc.CrossShardUsers[alias1] == nil ||
 		mc.PrimaryUsers[primary0] != mc.CrossShardUsers[alias1] {
 		t.Fatalf("unexpected shard maps: primary=%v cross=%v", mc.PrimaryUsers, mc.CrossShardUsers)
+	}
+}
+
+func TestHostKeyAlgorithmsFor(t *testing.T) {
+	cases := []struct {
+		keyType string
+		want    []string
+	}{
+		{ssh.KeyAlgoRSA, []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256}},
+		{ssh.KeyAlgoED25519, []string{ssh.KeyAlgoED25519}},
+		{ssh.KeyAlgoECDSA256, []string{ssh.KeyAlgoECDSA256}},
+		{ssh.KeyAlgoECDSA384, []string{ssh.KeyAlgoECDSA384}},
+		{ssh.KeyAlgoECDSA521, []string{ssh.KeyAlgoECDSA521}},
+		{ssh.KeyAlgoSKED25519, []string{ssh.KeyAlgoSKED25519}},
+		{ssh.KeyAlgoSKECDSA256, []string{ssh.KeyAlgoSKECDSA256}},
+		{"custom-algo", []string{"custom-algo"}},
+	}
+	for _, tc := range cases {
+		got := HostKeyAlgorithmsFor(tc.keyType)
+		if !slices.Equal(got, tc.want) {
+			t.Fatalf("HostKeyAlgorithmsFor(%q) = %v, want %v", tc.keyType, got, tc.want)
+		}
+	}
+	if slices.Contains(HostKeyAlgorithmsFor(ssh.KeyAlgoRSA), ssh.KeyAlgoRSA) {
+		t.Fatal("HostKeyAlgorithmsFor(ssh-rsa) must not include SHA-1 ssh-rsa")
+	}
+
+	// Verify CompileShard wires RSA host keys without SHA-1 ssh-rsa.
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaPub, err := ssh.NewPublicKey(&rsaPriv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, kLine, err := GenerateEd25519()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kPub, err := ParsePublicKey(kLine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := MarshalShard(0, 1, ShardOptions{}, []RouteEntry{{
+		Usernames:   []string{testUserAlice},
+		Backend:     testBackend,
+		BackendUser: testBackendUser,
+		WireKeysB64: []string{base64.StdEncoding.EncodeToString(kPub.Marshal())},
+		HostKeyLine: AuthorizedKeyLine(rsaPub),
+	}})
+	if err != nil {
+		t.Fatalf("MarshalShard(rsa hostkey) error = %v", err)
+	}
+	compiled, err := CompileShard(raw, 0)
+	if err != nil {
+		t.Fatalf("CompileShard(rsa hostkey) error = %v", err)
+	}
+	wantRSA := []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256}
+	if got := compiled.PrimaryUsers[testUserAlice].HostKeyAlgos; !slices.Equal(got, wantRSA) {
+		t.Fatalf("compiled RSA HostKeyAlgos = %v, want %v", got, wantRSA)
 	}
 }

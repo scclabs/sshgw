@@ -39,6 +39,8 @@ const (
 	testUserAlice    = "alice"
 	testBackendUser  = "root"
 	testCmdEchoIO    = "echo-io"
+	testCmdSlowDrain = "slow-drain"
+	testOutDrainedOK = "drained-ok\n"
 )
 
 // --- Key generation helpers ---
@@ -271,13 +273,17 @@ func (b *mockSSHBackend) runExec(ch ssh.Channel, cmd string) {
 		_, _ = ch.Stderr().Write([]byte("fail\n"))
 		_ = ch.CloseWrite()
 		sendExitStatus(ch, 42)
-	case "slow-drain":
+	case testCmdSlowDrain:
 		select {
 		case b.slowStarted <- struct{}{}:
 		default:
 		}
 		<-b.slowRelease
-		_, _ = ch.Write([]byte("drained-ok\n"))
+		_, _ = ch.Write([]byte(testOutDrainedOK))
+		_ = ch.CloseWrite()
+		sendExitStatus(ch, 0)
+	case "echo-stream":
+		_, _ = io.Copy(ch, ch)
 		_ = ch.CloseWrite()
 		sendExitStatus(ch, 0)
 	default:
@@ -1217,7 +1223,7 @@ func TestProxyGracefulShutdownDrain(t *testing.T) {
 	}
 	var out bytes.Buffer
 	sess.Stdout = &out
-	if err := sess.Start("slow-drain"); err != nil {
+	if err := sess.Start(testCmdSlowDrain); err != nil {
 		t.Fatalf("Start slow-drain: %v", err)
 	}
 	select {
@@ -1262,7 +1268,7 @@ func TestProxyGracefulShutdownDrain(t *testing.T) {
 	if err := sess.Wait(); err != nil {
 		t.Fatalf("slow-drain session failed during drain: %v", err)
 	}
-	if out.String() != "drained-ok\n" {
+	if out.String() != testOutDrainedOK {
 		t.Fatalf("unexpected output from drained session: %q", out.String())
 	}
 	_ = client.Close()
@@ -1505,6 +1511,7 @@ func TestProxyMetrics_LowCardinality(t *testing.T) {
 		"sshgw_proxy_config_ready 1",
 		"sshgw_proxy_config_routes 1",
 		"sshgw_proxy_config_shards 1",
+		"sshgw_proxy_idle_timeouts_total",
 		"sshgw_proxy_handshake_duration_seconds",
 	} {
 		if !strings.Contains(text, metric) {
