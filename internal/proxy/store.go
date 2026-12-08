@@ -92,6 +92,10 @@ type StoreConfig struct {
 	Metrics            *Metrics
 	Logger             *slog.Logger
 	Now                func() time.Time
+	// OnSnapshotChange is invoked synchronously under reloadMu after each
+	// route snapshot swap (including nil on fail-closed). Callbacks must
+	// never re-enter Store reload methods/locks.
+	OnSnapshotChange func(*RouteSnapshot)
 }
 
 // Store continuously hot-reloads sharded route files ("routes-00..31.dat"),
@@ -353,6 +357,9 @@ func (s *Store) ReloadConfig() {
 	}
 	s.cfg.Logger.Info("Reloaded gateway route snapshot",
 		"shards", targetCount, "routes", totalRoutes, "users", totalUsers)
+	if s.cfg.OnSnapshotChange != nil {
+		s.cfg.OnSnapshotChange(snap)
+	}
 }
 
 func (s *Store) readOrReuseShard(idx int) (*sshgateway.CompiledShard, bool, error) {
@@ -468,6 +475,9 @@ func (s *Store) handleConfigFailure(err error, allowGrace bool) {
 	if s.cfg.Metrics != nil {
 		s.cfg.Metrics.ConfigRoutes.Set(0)
 		s.cfg.Metrics.ConfigShards.Set(0)
+	}
+	if s.cfg.OnSnapshotChange != nil {
+		s.cfg.OnSnapshotChange(nil)
 	}
 }
 

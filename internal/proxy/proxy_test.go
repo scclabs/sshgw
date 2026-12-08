@@ -364,19 +364,20 @@ func quietLogger() *slog.Logger {
 func startTestProxy(t *testing.T, env *testEnv, mutate func(*ServerConfig)) *Server {
 	t.Helper()
 	cfg := ServerConfig{
-		ListenAddr:           testListenAddr,
-		ProbeAddr:            testListenAddr,
-		MetricsAddr:          testListenAddr,
-		ConfigDir:            env.configDir,
-		HostKeyDir:           env.hostKeyDir,
-		IdentityKeyPath:      env.idKeyPath,
-		ConfigPollInterval:   50 * time.Millisecond,
-		SecretPollInterval:   50 * time.Millisecond,
-		ShardSyncGrace:       5 * time.Second,
-		LoginGraceTime:       5 * time.Second,
-		UpstreamDialTimeout:  5 * time.Second,
-		ShutdownDrainTimeout: 5 * time.Second,
-		Logger:               quietLogger(),
+		ListenAddr:            testListenAddr,
+		ProbeAddr:             testListenAddr,
+		MetricsAddr:           testListenAddr,
+		ConfigDir:             env.configDir,
+		HostKeyDir:            env.hostKeyDir,
+		IdentityKeyPath:       env.idKeyPath,
+		ConfigPollInterval:    50 * time.Millisecond,
+		SecretPollInterval:    50 * time.Millisecond,
+		ShardSyncGrace:        5 * time.Second,
+		LoginGraceTime:        5 * time.Second,
+		UpstreamDialTimeout:   5 * time.Second,
+		ShutdownDrainTimeout:  5 * time.Second,
+		AllowLoopbackUpstream: true,
+		Logger:                quietLogger(),
 	}
 	if mutate != nil {
 		mutate(&cfg)
@@ -959,13 +960,31 @@ func TestRateLimiterAndFailToBan_BoundedMemoryAndIPv6Grouping(t *testing.T) {
 			IgnoreCIDRs:    sshgateway.NewCIDRSet([]netip.Prefix{netip.MustParsePrefix("10.10.0.0/16")}),
 		})
 
-		// Loopback and IgnoreCIDRs always exempt.
+		// Only IgnoreCIDRs is exempt; loopback is rate-limited unless explicitly ignored.
 		for range 5 {
-			if !rl.Allow(netip.MustParseAddr(testLoopbackIP)) {
-				t.Fatal("loopback must be exempt")
-			}
 			if !rl.Allow(netip.MustParseAddr("10.10.5.5")) {
 				t.Fatal("ignored CIDR must be exempt")
+			}
+		}
+		loopAddr := netip.MustParseAddr(testLoopbackIP)
+		for range 2 {
+			if !rl.Allow(loopAddr) {
+				t.Fatal("first two loopback connections should be allowed")
+			}
+		}
+		if rl.Allow(loopAddr) {
+			t.Fatal("3rd loopback connection must be rate-limited when not in IgnoreCIDRs")
+		}
+		rlLoopIgnored := NewRateLimiter(clock)
+		rlLoopIgnored.Configure(&sshgateway.CompiledRateLimit{
+			MaxConnections: 1,
+			WindowSeconds:  60,
+			MaxTrackedIPs:  64,
+			IgnoreCIDRs:    sshgateway.NewCIDRSet([]netip.Prefix{netip.MustParsePrefix(testLoopbackCIDR)}),
+		})
+		for range 4 {
+			if !rlLoopIgnored.Allow(loopAddr) {
+				t.Fatal("loopback must be exempt when explicitly configured in IgnoreCIDRs")
 			}
 		}
 
@@ -1011,6 +1030,28 @@ func TestRateLimiterAndFailToBan_BoundedMemoryAndIPv6Grouping(t *testing.T) {
 		f.RecordFailure(ignored)
 		if !f.Allow(ignored) {
 			t.Fatal("ignored IP must not be banned")
+		}
+
+		// Loopback must be enforced by FailToBan unless explicitly listed in IgnoreCIDRs.
+		loopIP := netip.MustParseAddr(testLoopbackIP)
+		f.RecordFailure(loopIP)
+		f.RecordFailure(loopIP)
+		if f.Allow(loopIP) {
+			t.Fatal("loopback must be banned when not in IgnoreCIDRs")
+		}
+		f.RecordSuccess(loopIP)
+		if f.Allow(loopIP) {
+			t.Fatal("RecordSuccess must not unban loopback once banned")
+		}
+		fLoopIgnored := NewFailToBan(FailToBanConfig{
+			Enabled:     true,
+			MaxFailures: 1,
+			BanDuration: 10 * time.Minute,
+			IgnoreCIDRs: []netip.Prefix{netip.MustParsePrefix(testLoopbackCIDR)},
+		}, quietLogger(), clock)
+		fLoopIgnored.RecordFailure(loopIP)
+		if !fLoopIgnored.Allow(loopIP) {
+			t.Fatal("loopback must be exempt when explicitly listed in IgnoreCIDRs")
 		}
 
 		v6a := netip.MustParseAddr("2001:db8:9:1::1")
@@ -1512,6 +1553,7 @@ func TestProxyMetrics_LowCardinality(t *testing.T) {
 		"sshgw_proxy_config_routes 1",
 		"sshgw_proxy_config_shards 1",
 		"sshgw_proxy_idle_timeouts_total",
+		"sshgw_proxy_revoked_sessions_total",
 		"sshgw_proxy_handshake_duration_seconds",
 	} {
 		if !strings.Contains(text, metric) {
@@ -1814,11 +1856,27 @@ func TestGuards_SaturatedRateLimitEvictionAndUnauthPerIP(t *testing.T) {
 	v6A := netip.MustParseAddr("2001:db8:42:1::1")
 	v6B := netip.MustParseAddr("2001:db8:42:1::99")
 	loop := netip.MustParseAddr(testLoopbackIP)
+	loopV6 := netip.MustParseAddr("::1")
 
-	for range 5 {
+	for range 2 {
 		if !ul.Acquire(loop) {
-			t.Fatal("loopback must be exempt from UnauthLimiter")
+			t.Fatal("first two loopback acquires should succeed")
 		}
+	}
+	if ul.Acquire(loop) {
+		t.Fatal("3rd concurrent loopback acquire must be rejected")
+	}
+	ul.Release(loop)
+	if !ul.Acquire(loop) {
+		t.Fatal("loopback acquire after Release should succeed")
+	}
+	for range 2 {
+		if !ul.Acquire(loopV6) {
+			t.Fatal("IPv6 loopback ::1 must allow up to limit in UnauthLimiter")
+		}
+	}
+	if ul.Acquire(loopV6) {
+		t.Fatal("IPv6 loopback ::1 must be enforced by UnauthLimiter")
 	}
 	if !ul.Acquire(ipA) {
 		t.Fatal("1st acquire for ipA should succeed")

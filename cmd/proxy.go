@@ -96,6 +96,7 @@ func parseProxyArgs(args []string, errOut io.Writer) (proxy.ServerConfig, *slog.
 		failToBanIgnoreCIDRs   string
 		auditDir               string
 		auditFormat            string
+		auditGatewaySubdir     string
 		auditUsernameSubdir    bool
 		auditMaxSessionBytes   int64
 	)
@@ -149,6 +150,8 @@ func parseProxyArgs(args []string, errOut io.Writer) (proxy.ServerConfig, *slog.
 	fs.StringVar(&auditDir, "audit-dir", "", "Directory for session screen recordings (enables audit when set).")
 	fs.StringVar(&auditFormat, "audit-format", proxy.AuditFormatAsciicast,
 		"Session recording format (asciicast, typescript).")
+	fs.StringVar(&auditGatewaySubdir, "audit-gateway-subdir", "",
+		"Optional gateway subdirectory under --audit-dir for multi-gateway isolation.")
 	fs.BoolVar(&auditUsernameSubdir, "audit-username-subdir", false,
 		"Store session recordings in per-username subdirectories.")
 	fs.Int64Var(&auditMaxSessionBytes, "audit-max-session-bytes", proxy.DefaultAuditMaxSessionBytes,
@@ -189,10 +192,19 @@ func parseProxyArgs(args []string, errOut io.Writer) (proxy.ServerConfig, *slog.
 	if err != nil {
 		return proxy.ServerConfig{}, logger, err
 	}
+	if err := proxy.ValidateAuditGatewaySubdir(auditGatewaySubdir); err != nil {
+		return proxy.ServerConfig{}, logger, fmt.Errorf("invalid --audit-gateway-subdir flag: %w", err)
+	}
 
 	ppPrefixes, err := parseCIDRCSVFlag(proxyProtoAllowed)
 	if err != nil {
 		return proxy.ServerConfig{}, logger, fmt.Errorf("invalid --proxy-protocol-allowed flag: %w", err)
+	}
+	for _, pfx := range ppPrefixes {
+		if pfx.Bits() == 0 {
+			return proxy.ServerConfig{}, logger,
+				fmt.Errorf("invalid --proxy-protocol-allowed flag: wildcard prefix %s is not permitted", pfx)
+		}
 	}
 	if isProxyProtoAllowedSet(fs) && len(ppPrefixes) == 0 {
 		return proxy.ServerConfig{}, logger,
@@ -242,6 +254,7 @@ func parseProxyArgs(args []string, errOut io.Writer) (proxy.ServerConfig, *slog.
 			Enabled:          trimmedAuditDir != "",
 			Dir:              trimmedAuditDir,
 			Format:           parsedAuditFormat,
+			GatewaySubdir:    auditGatewaySubdir,
 			UsernameAsSubdir: auditUsernameSubdir,
 			MaxSessionBytes:  auditMaxSessionBytes,
 		},

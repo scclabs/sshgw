@@ -2,7 +2,9 @@ package proxy
 
 import (
 	"cmp"
+	"crypto/rand"
 	"encoding/binary"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -57,8 +59,14 @@ func extractRemoteAddrIP(addr net.Addr) (netip.Addr, bool) {
 	return parsed.WithZone("").Unmap(), true
 }
 
-func isLoopback(ip netip.Addr) bool {
-	return ip.IsValid() && ip.Unmap().IsLoopback()
+// randomHashSeed generates a per-instance cryptographic 64-bit hash seed so
+// attackers cannot predict bucket shard collisions across proxy restarts.
+func randomHashSeed() uint64 {
+	var buf [8]byte
+	if _, err := io.ReadFull(rand.Reader, buf[:]); err != nil {
+		return uint64(time.Now().UnixNano())
+	}
+	return binary.LittleEndian.Uint64(buf[:])
 }
 
 // ipBucketKey is a compact, pointer-free tracking key normalizing IPv4 to /32
@@ -86,17 +94,19 @@ func makeIPBucketKey(ip netip.Addr) ipBucketKey {
 	}
 }
 
-func (k ipBucketKey) shardIndex(mask uint64) uint64 {
+func (k ipBucketKey) shardIndex(seed, mask uint64) uint64 {
 	if mask == 0 {
 		return 0
 	}
-	x := k.prefix
+	x := k.prefix ^ seed
 	if k.isV6 {
 		x ^= 0x9e3779b97f4a7c15
 	}
 	x ^= x >> 30
 	x *= 0xbf58476d1ce4e5b9
 	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
 	return x & mask
 }
 
@@ -166,6 +176,7 @@ type rateLimitShard struct {
 type rateLimitState struct {
 	cfg        sshgateway.CompiledRateLimit
 	windowNano int64
+	shardSeed  uint64
 	shardMask  uint64
 	shards     []rateLimitShard
 }
@@ -222,6 +233,7 @@ func (r *RateLimiter) Configure(cfg *sshgateway.CompiledRateLimit) {
 	st := &rateLimitState{
 		cfg:        *cfg,
 		windowNano: int64(cfg.WindowSeconds) * int64(time.Second),
+		shardSeed:  randomHashSeed(),
 		shardMask:  uint64(numShards - 1),
 		shards:     shards,
 	}
@@ -255,7 +267,7 @@ func compiledRateLimitsEqual(a, b *sshgateway.CompiledRateLimit) bool {
 }
 
 // Allow reports whether a new connection from ip is permitted under the active
-// rate limit. Loopback addresses and configured IgnoreCIDRs are always exempt.
+// rate limit. Configured IgnoreCIDRs are always exempt.
 func (r *RateLimiter) Allow(ip netip.Addr) bool {
 	st := r.state.Load()
 	if st == nil {
@@ -264,13 +276,13 @@ func (r *RateLimiter) Allow(ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return false
 	}
-	if isLoopback(ip) || (!st.cfg.IgnoreCIDRs.Empty() && st.cfg.IgnoreCIDRs.Contains(ip)) {
+	if !st.cfg.IgnoreCIDRs.Empty() && st.cfg.IgnoreCIDRs.Contains(ip) {
 		return true
 	}
 
 	nowNano := r.now().UnixNano()
 	key := makeIPBucketKey(ip)
-	sh := &st.shards[key.shardIndex(st.shardMask)]
+	sh := &st.shards[key.shardIndex(st.shardSeed, st.shardMask)]
 	maxConn := uint32(st.cfg.MaxConnections)
 
 	sh.mu.Lock()
@@ -393,6 +405,7 @@ type FailToBan struct {
 	banDurNano int64
 	now        func() time.Time
 	logger     *slog.Logger
+	shardSeed  uint64
 	shardMask  uint64
 	shards     []banShard
 }
@@ -421,6 +434,7 @@ func NewFailToBan(cfg FailToBanConfig, logger *slog.Logger, now func() time.Time
 		banDurNano: cfg.BanDuration.Nanoseconds(),
 		now:        now,
 		logger:     logger,
+		shardSeed:  randomHashSeed(),
 	}
 	if !cfg.Enabled {
 		return f
@@ -468,12 +482,12 @@ func (f *FailToBan) Allow(ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return false
 	}
-	if isLoopback(ip) || (!f.ignoreSet.Empty() && f.ignoreSet.Contains(ip)) {
+	if !f.ignoreSet.Empty() && f.ignoreSet.Contains(ip) {
 		return true
 	}
 
 	key := makeIPBucketKey(ip)
-	sh := &f.shards[key.shardIndex(f.shardMask)]
+	sh := &f.shards[key.shardIndex(f.shardSeed, f.shardMask)]
 	nowNano := f.now().UnixNano()
 
 	sh.mu.Lock()
@@ -509,11 +523,11 @@ func (f *FailToBan) RecordSuccess(ip netip.Addr) {
 	if !f.cfg.Enabled || !ip.IsValid() {
 		return
 	}
-	if isLoopback(ip) || (!f.ignoreSet.Empty() && f.ignoreSet.Contains(ip)) {
+	if !f.ignoreSet.Empty() && f.ignoreSet.Contains(ip) {
 		return
 	}
 	key := makeIPBucketKey(ip)
-	sh := &f.shards[key.shardIndex(f.shardMask)]
+	sh := &f.shards[key.shardIndex(f.shardSeed, f.shardMask)]
 	sh.mu.Lock()
 	if e, ok := sh.entries[key]; ok && !e.banned {
 		delete(sh.entries, key)
@@ -526,7 +540,7 @@ func (f *FailToBan) RecordFailure(ip netip.Addr) {
 	if !f.cfg.Enabled || !ip.IsValid() {
 		return
 	}
-	if isLoopback(ip) || (!f.ignoreSet.Empty() && f.ignoreSet.Contains(ip)) {
+	if !f.ignoreSet.Empty() && f.ignoreSet.Contains(ip) {
 		return
 	}
 
@@ -534,7 +548,7 @@ func (f *FailToBan) RecordFailure(ip netip.Addr) {
 	expNano := nowNano + f.banDurNano
 	maxFail := uint32(f.cfg.MaxFailures)
 	key := makeIPBucketKey(ip)
-	sh := &f.shards[key.shardIndex(f.shardMask)]
+	sh := &f.shards[key.shardIndex(f.shardSeed, f.shardMask)]
 
 	justBanned := false
 	var failures uint32
@@ -644,14 +658,18 @@ type unauthShard struct {
 // per source IP (/32 IPv4, /64 IPv6) so a single scanner cannot exhaust the
 // global MaxUnauthConnections semaphore when RateLimit is disabled.
 type UnauthLimiter struct {
-	maxPerIP int
-	shards   [guardShards]unauthShard
+	maxPerIP  int
+	shardSeed uint64
+	shards    [guardShards]unauthShard
 }
 
 // NewUnauthLimiter creates a sharded per-IP concurrent unauthenticated limiter.
 // When maxPerIP <= 0, per-IP limiting is disabled.
 func NewUnauthLimiter(maxPerIP int) *UnauthLimiter {
-	u := &UnauthLimiter{maxPerIP: maxPerIP}
+	u := &UnauthLimiter{
+		maxPerIP:  maxPerIP,
+		shardSeed: randomHashSeed(),
+	}
 	if maxPerIP > 0 {
 		for i := range u.shards {
 			u.shards[i].counts = make(map[ipBucketKey]int, 8)
@@ -661,7 +679,6 @@ func NewUnauthLimiter(maxPerIP int) *UnauthLimiter {
 }
 
 // Acquire attempts to claim one concurrent unauthenticated handshake slot for ip.
-// Loopback addresses are exempt.
 func (u *UnauthLimiter) Acquire(ip netip.Addr) bool {
 	if u == nil || u.maxPerIP <= 0 {
 		return true
@@ -669,11 +686,8 @@ func (u *UnauthLimiter) Acquire(ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return false
 	}
-	if isLoopback(ip) {
-		return true
-	}
 	key := makeIPBucketKey(ip)
-	sh := &u.shards[key.shardIndex(guardShards-1)]
+	sh := &u.shards[key.shardIndex(u.shardSeed, guardShards-1)]
 	sh.mu.Lock()
 	cur := sh.counts[key]
 	if cur >= u.maxPerIP {
@@ -687,11 +701,11 @@ func (u *UnauthLimiter) Acquire(ip netip.Addr) bool {
 
 // Release frees one concurrent unauthenticated handshake slot previously claimed for ip.
 func (u *UnauthLimiter) Release(ip netip.Addr) {
-	if u == nil || u.maxPerIP <= 0 || !ip.IsValid() || isLoopback(ip) {
+	if u == nil || u.maxPerIP <= 0 || !ip.IsValid() {
 		return
 	}
 	key := makeIPBucketKey(ip)
-	sh := &u.shards[key.shardIndex(guardShards-1)]
+	sh := &u.shards[key.shardIndex(u.shardSeed, guardShards-1)]
 	sh.mu.Lock()
 	if cur := sh.counts[key]; cur <= 1 {
 		delete(sh.counts, key)

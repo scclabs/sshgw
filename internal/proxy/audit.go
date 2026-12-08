@@ -20,9 +20,12 @@ const (
 	AuditFormatAsciicast  = "asciicast"
 	AuditFormatTypescript = "typescript"
 
-	defaultTermCols = 80
-	defaultTermRows = 24
-	maxTermDim      = 65535
+	defaultTermCols          = 80
+	defaultTermRows          = 24
+	maxTermDim               = 65535
+	maxAuditGatewaySubdirLen = 63
+	maxAuditEventBytes       = 4096
+	maxAuditMetaFieldBytes   = 256
 )
 
 // AuditConfig configures session screen recording contained under Dir via os.Root.
@@ -30,12 +33,48 @@ type AuditConfig struct {
 	Enabled          bool
 	Dir              string
 	Format           string
+	GatewaySubdir    string
 	UsernameAsSubdir bool
 	// MaxSessionBytes caps the on-disk size of one session recording. A
 	// session whose recording would exceed it is terminated fail-closed, so a
 	// single user streaming bulk output cannot fill the audit volume (and get
 	// the pod evicted or every other session rejected). 0 disables the cap.
 	MaxSessionBytes int64
+}
+
+// SessionMetadata identifies the client and upstream target recorded into
+// session audit headers.
+type SessionMetadata struct {
+	User        string
+	ClientIP    string
+	Backend     string
+	BackendUser string
+}
+
+// ValidateAuditGatewaySubdir verifies that subdir is empty or a single strict
+// DNS-1123 label ([a-z0-9]([-a-z0-9]*[a-z0-9])?) suitable for a confined
+// gateway subdirectory inside AuditManager's os.Root.
+func ValidateAuditGatewaySubdir(subdir string) error {
+	if subdir == "" {
+		return nil
+	}
+	if len(subdir) > maxAuditGatewaySubdirLen {
+		return fmt.Errorf("audit gateway subdir %q exceeds %d characters", subdir, maxAuditGatewaySubdirLen)
+	}
+	for i := range len(subdir) {
+		c := subdir[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if i == 0 || i == len(subdir)-1 {
+			if !isAlnum {
+				return fmt.Errorf("invalid audit gateway subdir %q", subdir)
+			}
+			continue
+		}
+		if !isAlnum && c != '-' {
+			return fmt.Errorf("invalid audit gateway subdir %q", subdir)
+		}
+	}
+	return nil
 }
 
 // DefaultAuditMaxSessionBytes is the default per-session recording cap.
@@ -76,6 +115,9 @@ func NewAuditManager(cfg AuditConfig) (*AuditManager, error) {
 	if cfg.Dir == "" {
 		return nil, errors.New("audit recording directory must not be empty")
 	}
+	if err := ValidateAuditGatewaySubdir(cfg.GatewaySubdir); err != nil {
+		return nil, err
+	}
 	format := cfg.Format
 	if format == "" {
 		format = AuditFormatAsciicast
@@ -91,6 +133,18 @@ func NewAuditManager(cfg AuditConfig) (*AuditManager, error) {
 	root, err := os.OpenRoot(cfg.Dir)
 	if err != nil {
 		return nil, fmt.Errorf("open audit recording root: %w", err)
+	}
+	if cfg.GatewaySubdir != "" {
+		if err := root.MkdirAll(cfg.GatewaySubdir, 0o700); err != nil {
+			_ = root.Close()
+			return nil, fmt.Errorf("create gateway audit subdir: %w", err)
+		}
+		gwRoot, openErr := root.OpenRoot(cfg.GatewaySubdir)
+		if openErr != nil {
+			_ = root.Close()
+			return nil, fmt.Errorf("open gateway audit subdir: %w", openErr)
+		}
+		_ = gwRoot.Close()
 	}
 	return &AuditManager{cfg: cfg, root: root}, nil
 }
@@ -115,6 +169,7 @@ type SessionRecorder struct {
 	format      string
 	file        io.WriteCloser
 	startedAt   time.Time // monotonic clock preserved (never .UTC() stripped)
+	meta        SessionMetadata
 	headerDone  bool
 	width       int
 	height      int
@@ -128,19 +183,41 @@ type SessionRecorder struct {
 }
 
 func newSessionRecorder(format string, w io.WriteCloser, startedAt time.Time, onWriteErr func(error)) (*SessionRecorder, error) {
+	return newSessionRecorderWithMeta(format, w, startedAt, SessionMetadata{}, onWriteErr)
+}
+
+func newSessionRecorderWithMeta(
+	format string,
+	w io.WriteCloser,
+	startedAt time.Time,
+	meta SessionMetadata,
+	onWriteErr func(error),
+) (*SessionRecorder, error) {
 	rec := &SessionRecorder{
 		format:     format,
 		file:       w,
 		startedAt:  startedAt,
+		meta:       meta,
 		width:      defaultTermCols,
 		height:     defaultTermRows,
 		onWriteErr: onWriteErr,
 		encBuf:     make([]byte, 0, 256),
 	}
 	if format == AuditFormatTypescript {
-		rec.encBuf = append(rec.encBuf[:0], "Script started on "...)
-		rec.encBuf = startedAt.UTC().AppendFormat(rec.encBuf, time.RFC3339)
-		rec.encBuf = append(rec.encBuf, '\n')
+		b := rec.encBuf[:0]
+		b = append(b, "Script started on "...)
+		b = startedAt.UTC().AppendFormat(b, time.RFC3339)
+		b = append(b, '\n')
+		b = append(b, "[sshgw session user="...)
+		b = appendSanitizedAuditText(b, meta.User, maxAuditMetaFieldBytes)
+		b = append(b, " client_ip="...)
+		b = appendSanitizedAuditText(b, meta.ClientIP, maxAuditMetaFieldBytes)
+		b = append(b, " backend="...)
+		b = appendSanitizedAuditText(b, meta.Backend, maxAuditMetaFieldBytes)
+		b = append(b, " backend_user="...)
+		b = appendSanitizedAuditText(b, meta.BackendUser, maxAuditMetaFieldBytes)
+		b = append(b, "]\n"...)
+		rec.encBuf = b
 		if _, err := w.Write(rec.encBuf); err != nil {
 			_ = w.Close()
 			return nil, fmt.Errorf("write typescript header: %w", err)
@@ -159,8 +236,18 @@ func (m *AuditManager) OpenSession(username string) (*SessionRecorder, error) {
 // OpenSessionWithCallback creates a new recording file inside the contained
 // os.Root and invokes onWriteErr (at most once) if a mid-session write fails.
 func (m *AuditManager) OpenSessionWithCallback(username string, onWriteErr func(error)) (*SessionRecorder, error) {
+	return m.OpenSessionWithMeta(SessionMetadata{User: username}, onWriteErr)
+}
+
+// OpenSessionWithMeta creates a new recording file inside the contained os.Root
+// with connection/routing metadata recorded in the header, nesting under
+// <GatewaySubdir>/[<username>/]<id>.<ext> when configured.
+func (m *AuditManager) OpenSessionWithMeta(meta SessionMetadata, onWriteErr func(error)) (*SessionRecorder, error) {
 	if m == nil || !m.cfg.Enabled {
 		return nil, nil
+	}
+	if err := ValidateAuditGatewaySubdir(m.cfg.GatewaySubdir); err != nil {
+		return nil, err
 	}
 	// Keep monotonic clock reading intact on startedAt so NTP steps cannot produce
 	// negative elapsed timestamps in asciicast recordings.
@@ -174,15 +261,23 @@ func (m *AuditManager) OpenSessionWithCallback(username string, onWriteErr func(
 		ext = ".typescript"
 	}
 
-	var relPath string
+	relDir := m.cfg.GatewaySubdir
 	if m.cfg.UsernameAsSubdir {
-		if !sshgateway.IsValidUsername(username) {
-			return nil, fmt.Errorf("invalid username %q for audit subdirectory", username)
+		if !sshgateway.IsValidUsername(meta.User) {
+			return nil, fmt.Errorf("invalid username %q for audit subdirectory", meta.User)
 		}
-		if err := m.root.MkdirAll(username, 0o700); err != nil {
-			return nil, fmt.Errorf("create user audit subdir: %w", err)
+		if relDir != "" {
+			relDir = filepath.Join(relDir, meta.User)
+		} else {
+			relDir = meta.User
 		}
-		relPath = filepath.Join(username, id+ext)
+	}
+	var relPath string
+	if relDir != "" {
+		if err := m.root.MkdirAll(relDir, 0o700); err != nil {
+			return nil, fmt.Errorf("create audit subdir: %w", err)
+		}
+		relPath = filepath.Join(relDir, id+ext)
 	} else {
 		relPath = id + ext
 	}
@@ -195,7 +290,7 @@ func (m *AuditManager) OpenSessionWithCallback(username string, onWriteErr func(
 	if m.cfg.MaxSessionBytes > 0 {
 		w = &limitedRecordingFile{WriteCloser: f, max: m.cfg.MaxSessionBytes}
 	}
-	return newSessionRecorder(m.cfg.Format, w, now, onWriteErr)
+	return newSessionRecorderWithMeta(m.cfg.Format, w, now, meta, onWriteErr)
 }
 
 func clampTermDim(v int) int {
@@ -255,6 +350,64 @@ func (r *SessionRecorder) SetWindowSize(cols, rows int) {
 	if failedErr != nil && cb != nil {
 		cb(failedErr)
 	}
+}
+
+// RecordEvent writes a structured audit marker/line for a non-interactive or
+// lifecycle channel request (such as exec, subsystem, shell, or env name),
+// bounded to 4096 bytes and failing closed via onWriteErr on write errors.
+func (r *SessionRecorder) RecordEvent(kind, detail string) error {
+	if r == nil {
+		return nil
+	}
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	if r.writeErr != nil {
+		err := r.writeErr
+		r.mu.Unlock()
+		return err
+	}
+
+	var err error
+	if r.format == AuditFormatTypescript {
+		b := r.encBuf[:0]
+		b = append(b, "[sshgw "...)
+		b = appendSanitizedAuditText(b, kind, 64)
+		if detail != "" {
+			b = append(b, ": "...)
+			budget := maxAuditEventBytes - len(b) - len("]\n")
+			b = appendSanitizedAuditText(b, detail, max(budget, 0))
+		}
+		b = append(b, "]\n"...)
+		r.encBuf = b
+		_, err = r.file.Write(b)
+	} else {
+		if !r.headerDone {
+			err = r.writeAsciicastHeaderLocked()
+		}
+		if err == nil {
+			elapsed := max(time.Since(r.startedAt).Seconds(), 0)
+			b := r.encBuf[:0]
+			b = append(b, '[')
+			b = strconv.AppendFloat(b, elapsed, 'f', 6, 64)
+			b = append(b, `,"m",`...)
+			budget := maxAuditEventBytes - len(b) - len("]\n")
+			b = appendJSONAuditEventString(b, kind, detail, max(budget, 2))
+			b = append(b, "]\n"...)
+			r.encBuf = b
+			_, err = r.file.Write(b)
+		}
+	}
+	cb, failedErr := r.recordWriteErrLocked(err)
+	r.mu.Unlock()
+
+	if failedErr != nil && cb != nil {
+		cb(failedErr)
+	}
+	return err
 }
 
 // Write records downstream-bound stdout bytes. On underlying write failure it
@@ -390,7 +543,15 @@ func (r *SessionRecorder) writeAsciicastHeaderLocked() error {
 	b = strconv.AppendInt(b, int64(r.height), 10)
 	b = append(b, `,"timestamp":`...)
 	b = strconv.AppendInt(b, r.startedAt.UTC().Unix(), 10)
-	b = append(b, "}\n"...)
+	b = append(b, `,"env":{"SSHGW_USER":`...)
+	b = appendJSONStringBytes(b, []byte(r.meta.User))
+	b = append(b, `,"SSHGW_CLIENT_IP":`...)
+	b = appendJSONStringBytes(b, []byte(r.meta.ClientIP))
+	b = append(b, `,"SSHGW_BACKEND":`...)
+	b = appendJSONStringBytes(b, []byte(r.meta.Backend))
+	b = append(b, `,"SSHGW_BACKEND_USER":`...)
+	b = appendJSONStringBytes(b, []byte(r.meta.BackendUser))
+	b = append(b, "}}\n"...)
 	r.encBuf = b
 	if _, err := r.file.Write(b); err != nil {
 		return err
@@ -489,6 +650,172 @@ func appendJSONStringBytes(dst, src []byte) []byte {
 	}
 	if start < len(src) {
 		dst = append(dst, src[start:]...)
+	}
+	return append(dst, '"')
+}
+
+func appendSanitizedAuditText(dst []byte, s string, maxOutBytes int) []byte {
+	if maxOutBytes <= 0 || s == "" {
+		return dst
+	}
+	startLen := len(dst)
+	safeTruncLen := startLen
+	truncated := false
+
+	for i := 0; i < len(s); {
+		var token [6]byte
+		var tokLen int
+		b := s[i]
+		if b < utf8.RuneSelf {
+			switch {
+			case b == '\\':
+				token[0], token[1] = '\\', '\\'
+				tokLen = 2
+			case b == '\n':
+				token[0], token[1] = '\\', 'n'
+				tokLen = 2
+			case b == '\r':
+				token[0], token[1] = '\\', 'r'
+				tokLen = 2
+			case b == '\t':
+				token[0], token[1] = '\\', 't'
+				tokLen = 2
+			case b < 0x20 || b == 0x7f:
+				token[0], token[1] = '\\', 'x'
+				token[2], token[3] = lowerHexDigits[b>>4], lowerHexDigits[b&0x0F]
+				tokLen = 4
+			default:
+				token[0] = b
+				tokLen = 1
+			}
+			i++
+		} else {
+			rn, size := utf8.DecodeRuneInString(s[i:])
+			if rn == utf8.RuneError && size == 1 {
+				token[0] = '?'
+				tokLen = 1
+			} else if rn >= 0x80 && rn <= 0x9f {
+				token[0], token[1], token[2], token[3] = '\\', 'x', lowerHexDigits[rn>>4], lowerHexDigits[rn&0x0F]
+				tokLen = 4
+			} else {
+				if len(dst)-startLen+size > maxOutBytes {
+					truncated = true
+					break
+				}
+				dst = append(dst, s[i:i+size]...)
+				if len(dst)-startLen <= maxOutBytes-3 {
+					safeTruncLen = len(dst)
+				}
+				i += size
+				continue
+			}
+			i += size
+		}
+
+		if len(dst)-startLen+tokLen > maxOutBytes {
+			truncated = true
+			break
+		}
+		dst = append(dst, token[:tokLen]...)
+		if len(dst)-startLen <= maxOutBytes-3 {
+			safeTruncLen = len(dst)
+		}
+	}
+
+	if truncated {
+		dst = dst[:safeTruncLen]
+		if maxOutBytes >= 3 {
+			dst = append(dst, "..."...)
+		}
+	}
+	return dst
+}
+
+func appendJSONAuditEventString(dst []byte, kind, detail string, maxJSONBytes int) []byte {
+	msg := kind
+	if detail != "" {
+		msg = kind + ": " + detail
+	}
+	if maxJSONBytes < 2 {
+		return append(dst, `""`...)
+	}
+	startLen := len(dst)
+	dst = append(dst, '"')
+	maxContent := maxJSONBytes - 2
+	safeTruncLen := len(dst)
+	truncated := false
+
+	for i := 0; i < len(msg); {
+		var esc [6]byte
+		var escLen int
+		b := msg[i]
+		if b < utf8.RuneSelf {
+			switch {
+			case b >= 0x20 && b != '"' && b != '\\':
+				esc[0] = b
+				escLen = 1
+			case b == '"':
+				esc[0], esc[1] = '\\', '"'
+				escLen = 2
+			case b == '\\':
+				esc[0], esc[1] = '\\', '\\'
+				escLen = 2
+			case b == '\b':
+				esc[0], esc[1] = '\\', 'b'
+				escLen = 2
+			case b == '\f':
+				esc[0], esc[1] = '\\', 'f'
+				escLen = 2
+			case b == '\n':
+				esc[0], esc[1] = '\\', 'n'
+				escLen = 2
+			case b == '\r':
+				esc[0], esc[1] = '\\', 'r'
+				escLen = 2
+			case b == '\t':
+				esc[0], esc[1] = '\\', 't'
+				escLen = 2
+			default:
+				esc[0], esc[1], esc[2], esc[3] = '\\', 'u', '0', '0'
+				esc[4], esc[5] = lowerHexDigits[b>>4], lowerHexDigits[b&0x0F]
+				escLen = 6
+			}
+			i++
+		} else {
+			rn, size := utf8.DecodeRuneInString(msg[i:])
+			if rn == utf8.RuneError && size == 1 {
+				copy(esc[:], `\ufffd`)
+				escLen = 6
+				i++
+			} else {
+				if (len(dst)-(startLen+1))+size > maxContent {
+					truncated = true
+					break
+				}
+				dst = append(dst, msg[i:i+size]...)
+				if len(dst)-(startLen+1) <= maxContent-3 {
+					safeTruncLen = len(dst)
+				}
+				i += size
+				continue
+			}
+		}
+
+		if (len(dst)-(startLen+1))+escLen > maxContent {
+			truncated = true
+			break
+		}
+		dst = append(dst, esc[:escLen]...)
+		if len(dst)-(startLen+1) <= maxContent-3 {
+			safeTruncLen = len(dst)
+		}
+	}
+
+	if truncated {
+		dst = dst[:safeTruncLen]
+		if maxContent >= 3 {
+			dst = append(dst, "..."...)
+		}
 	}
 	return append(dst, '"')
 }

@@ -47,7 +47,7 @@ func (c UpstreamMuxConfig) withDefaults() UpstreamMuxConfig {
 // downstream session channel. release must be called exactly once after the
 // returned channel is no longer used.
 type upstreamSessionOpener interface {
-	openSession() (ssh.Channel, <-chan *ssh.Request, func(), error)
+	openSession(route *sshgateway.CompiledRoute) (ssh.Channel, <-chan *ssh.Request, func(), error)
 }
 
 // dedicatedUpstream is the default 1:1 downstream-to-upstream connection mode.
@@ -55,7 +55,7 @@ type dedicatedUpstream struct {
 	conn ssh.Conn
 }
 
-func (d dedicatedUpstream) openSession() (ssh.Channel, <-chan *ssh.Request, func(), error) {
+func (d dedicatedUpstream) openSession(_ *sshgateway.CompiledRoute) (ssh.Channel, <-chan *ssh.Request, func(), error) {
 	ch, reqs, err := d.conn.OpenChannel(sshChannelSession, nil)
 	return ch, reqs, func() {}, err
 }
@@ -96,14 +96,17 @@ func newUpstreamPool(s *Server, cfg UpstreamMuxConfig) *upstreamPool {
 	return &upstreamPool{s: s, cfg: cfg.withDefaults(), conns: make(map[upstreamKey][]*pooledUpstream)}
 }
 
-// routeOpener binds a resolved route to the pool so it satisfies upstreamSessionOpener.
+// routeOpener delegates session channel opens to the pool using the freshly
+// re-authorized CompiledRoute rather than a captured stale route.
 type routeOpener struct {
-	pool  *upstreamPool
-	route *sshgateway.CompiledRoute
+	pool *upstreamPool
 }
 
-func (r routeOpener) openSession() (ssh.Channel, <-chan *ssh.Request, func(), error) {
-	return r.pool.openSession(r.route)
+func (r routeOpener) openSession(route *sshgateway.CompiledRoute) (ssh.Channel, <-chan *ssh.Request, func(), error) {
+	if route == nil {
+		return nil, nil, nil, errors.New("upstream route unavailable")
+	}
+	return r.pool.openSession(route)
 }
 
 func (p *upstreamPool) keyFor(route *sshgateway.CompiledRoute) (upstreamKey, bool) {
