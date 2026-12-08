@@ -1,7 +1,7 @@
 # Image URL to use all building/pushing image targets
 IMG ?= ghcr.io/scclabs/sshgw:latest
 # Default data-plane proxy image injected into DefaultGatewayImage via -ldflags
-GATEWAY_IMG ?= ghcr.io/scclabs/sshgw:0.6.1
+GATEWAY_IMG ?= ghcr.io/scclabs/sshgw:0.6.4
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 

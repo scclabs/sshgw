@@ -16,7 +16,7 @@ make helm-lint                                         # helm lint + 覆盖默�
 make build                                             # 编译 bin/manager 与独立 bin/sshgw-proxy（注入 DefaultGatewayImage）
 make docker-build IMG=... BASE_IMAGE=... RUNTIME_IMAGE=... GATEWAY_IMG=...  # 构建完整镜像（含 --target proxy 极简数据面目标）
 make install KUBECONTEXT=<ctx>                         # 可通过 KUBECONTEXT 显式指定目标集群上下文
-make helm-package CHART_VERSION=0.6.1
+make helm-package CHART_VERSION=0.6.4
 ```
 
 ## 目录结构

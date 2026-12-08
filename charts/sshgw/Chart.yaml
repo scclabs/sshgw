@@ -3,8 +3,8 @@ name: sshgw
 description: Kubernetes SSH 网关算子，基于自研原生 Go SSH 代理引擎为后端 Service 提供统一的多租户 SSH 公钥接入路由
 type: application
 
-version: 0.6.1
-appVersion: "0.6.1"
+version: 0.6.4
+appVersion: "0.6.4"
 
 home: https://github.com/scclabs/sshgw
 sources:
