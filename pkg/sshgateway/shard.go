@@ -125,14 +125,15 @@ type shardPolicyRow struct {
 }
 
 type shardRouteRow struct {
-	usernamesCSV string
-	backend      string
-	backendUser  string
-	keysetID     int
-	hostKeyID    int
-	allowCSV     string
-	denyCSV      string
-	policyIDsCSV string
+	usernamesCSV       string
+	backend            string
+	backendUser        string
+	keysetID           int
+	hostKeyID          int
+	allowCSV           string
+	denyCSV            string
+	policyIDsCSV       string
+	requireHardwareKey bool
 }
 
 type preparedShardTables struct {
@@ -271,9 +272,12 @@ func appendShardTables(out []byte, t *preparedShardTables) []byte {
 		out = append(out, r.allowCSV...)
 		out = append(out, '\t')
 		out = append(out, r.denyCSV...)
-		if r.policyIDsCSV != "" {
+		if r.policyIDsCSV != "" || r.requireHardwareKey {
 			out = append(out, '\t')
 			out = append(out, r.policyIDsCSV...)
+		}
+		if r.requireHardwareKey {
+			out = append(out, "\thw"...)
 		}
 		out = append(out, '\n')
 	}
@@ -383,14 +387,15 @@ func prepareShardRecords(entries []RouteEntry) (preparedShardTables, error) {
 			}
 		}
 		tables.rows = append(tables.rows, shardRouteRow{
-			usernamesCSV: usersCSV,
-			backend:      e.Backend,
-			backendUser:  e.BackendUser,
-			keysetID:     kid,
-			hostKeyID:    hid,
-			allowCSV:     allowCSV,
-			denyCSV:      denyCSV,
-			policyIDsCSV: policyIDsCSV,
+			usernamesCSV:       usersCSV,
+			backend:            e.Backend,
+			backendUser:        e.BackendUser,
+			keysetID:           kid,
+			hostKeyID:          hid,
+			allowCSV:           allowCSV,
+			denyCSV:            denyCSV,
+			policyIDsCSV:       policyIDsCSV,
+			requireHardwareKey: e.RequireHardwareKey,
 		})
 	}
 
@@ -938,15 +943,16 @@ type CompiledRateLimit struct {
 // CompiledRoute is the minimal-RAM, GC-friendly compiled route representation
 // used by the sshgw data-plane proxy hot path.
 type CompiledRoute struct {
-	Backend        string
-	BackendUser    string
-	Keys           KeySet
-	HostKeyWire    []byte
-	HostKeyAlgos   []string
-	AllowCIDRs     CIDRSet
-	DenyCIDRs      CIDRSet
-	AccessPolicies []*CompiledAccessPolicy
-	DenyAll        bool
+	Backend            string
+	BackendUser        string
+	Keys               KeySet
+	HostKeyWire        []byte
+	HostKeyAlgos       []string
+	AllowCIDRs         CIDRSet
+	DenyCIDRs          CIDRSet
+	AccessPolicies     []*CompiledAccessPolicy
+	DenyAll            bool
+	RequireHardwareKey bool
 }
 
 // CompiledShard is the validated, zero-retention compiled form of one
@@ -1441,7 +1447,7 @@ func (p *shardParser) consumeUsersCol(col []byte) string {
 }
 
 func (p *shardParser) parseRouteRecord(cols [][]byte) error {
-	if (len(cols) != 8 && len(cols) != 9) || len(cols[1]) == 0 || len(cols[2]) == 0 || len(cols[3]) == 0 {
+	if (len(cols) < 8 || len(cols) > 10) || len(cols[1]) == 0 || len(cols[2]) == 0 || len(cols[3]) == 0 {
 		return errors.New("malformed route line")
 	}
 	backend, err := p.resolveBackendCol(cols[2])
@@ -1474,7 +1480,7 @@ func (p *shardParser) parseCompactRouteRecord(cols [][]byte, backend, backendUse
 	}
 	var pols []*CompiledAccessPolicy
 	denyAll := false
-	if len(cols) == 9 {
+	if len(cols) >= 9 && len(cols[8]) > 0 {
 		pols, err = resolvePolicyIDs(cols[8], p.compiledPols)
 		if err != nil {
 			return err
@@ -1486,6 +1492,14 @@ func (p *shardParser) parseCompactRouteRecord(cols [][]byte, backend, backendUse
 			}
 		}
 	}
+	requireHW := false
+	if len(cols) == 10 && len(cols[9]) > 0 {
+		if string(cols[9]) == "hw" {
+			requireHW = true
+		} else {
+			return fmt.Errorf("unknown route flag %q", string(cols[9]))
+		}
+	}
 
 	var routePtr *CompiledRoute
 	if p.routeSlabIndex < len(p.compiledSlab) {
@@ -1495,15 +1509,16 @@ func (p *shardParser) parseCompactRouteRecord(cols [][]byte, backend, backendUse
 		routePtr = &CompiledRoute{}
 	}
 	*routePtr = CompiledRoute{
-		Backend:        backend,
-		BackendUser:    backendUser,
-		Keys:           ks,
-		HostKeyWire:    hk.wire,
-		HostKeyAlgos:   hk.algos,
-		AllowCIDRs:     allow,
-		DenyCIDRs:      deny,
-		AccessPolicies: pols,
-		DenyAll:        denyAll,
+		Backend:            backend,
+		BackendUser:        backendUser,
+		Keys:               ks,
+		HostKeyWire:        hk.wire,
+		HostKeyAlgos:       hk.algos,
+		AllowCIDRs:         allow,
+		DenyCIDRs:          deny,
+		AccessPolicies:     pols,
+		DenyAll:            denyAll,
+		RequireHardwareKey: requireHW,
 	}
 
 	uStr := p.consumeUsersCol(cols[1])

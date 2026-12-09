@@ -370,7 +370,7 @@ func (r *SSHGatewayReconciler) program(ctx context.Context, gw *v1.SSHGateway) (
 		}
 		return 0, err
 	}
-	if err := r.publishGatewaySnapshot(gw, &cfg, shards, partIdx, partCount); err != nil {
+	if err := r.publishGatewaySnapshot(ctx, gw, &cfg, shards, partIdx, partCount); err != nil {
 		return 0, err
 	}
 	var totalConfigBytes int64
@@ -474,6 +474,7 @@ func applyGatewayPartition(
 }
 
 func (r *SSHGatewayReconciler) publishGatewaySnapshot(
+	ctx context.Context,
 	gw *v1.SSHGateway,
 	cfg *validatedGatewayConfig,
 	shards []plannedShard,
@@ -486,6 +487,9 @@ func (r *SSHGatewayReconciler) publishGatewaySnapshot(
 		r.SnapshotServer.Delete(gw.Name)
 		return nil
 	}
+	if err := r.SnapshotServer.EnsureSigningKey(ctx); err != nil {
+		return err
+	}
 	payloads := make(map[int][]byte, len(shards))
 	counts := make(map[int]int, len(shards))
 	for i := range shards {
@@ -496,7 +500,7 @@ func (r *SSHGatewayReconciler) publishGatewaySnapshot(
 		payloads[shards[i].Index] = data
 		counts[shards[i].Index] = shards[i].RouteCount
 	}
-	snapGen := uint64(max(gw.Generation, 1))
+	snapGen := r.SnapshotServer.NextGeneration(gw.Name)
 	if _, pubErr := r.SnapshotServer.Publish(
 		gw.Name, snapGen, partIdx, partCount, len(shards), payloads, counts,
 	); pubErr != nil {

@@ -70,6 +70,10 @@ type managerConfig struct {
 	metricsCertKey                 string
 	probeAddr                      string
 	snapshotBindAddr               string
+	snapshotTLSCertFile            string
+	snapshotTLSKeyFile             string
+	snapshotAuthTokenFile          string
+	snapshotTokenReviewAuth        bool
 	gatewayNamespace               string
 	gatewayImage                   string
 	watchNamespace                 string
@@ -136,7 +140,15 @@ func parseManagerFlags() (managerConfig, error) {
 		"If set, allows reading labeled cross-namespace Secrets for authorized_keys and legacy <service>-hostkey Secrets. "+
 			"Disabled by default so Secrets are strictly watched inside --gateway-namespace.")
 	flag.StringVar(&cfg.snapshotBindAddr, "snapshot-bind-address", "",
-		"The address the Hyperscale snapshot HTTP server binds to (e.g. :9443). Disabled when empty.")
+		"The address the Hyperscale snapshot HTTP(S) server binds to (e.g. :9443). Disabled when empty.")
+	flag.StringVar(&cfg.snapshotTLSCertFile, "snapshot-tls-cert-file", "",
+		"Optional TLS certificate file for the Hyperscale snapshot server.")
+	flag.StringVar(&cfg.snapshotTLSKeyFile, "snapshot-tls-key-file", "",
+		"Optional TLS private key file for the Hyperscale snapshot server.")
+	flag.StringVar(&cfg.snapshotAuthTokenFile, "snapshot-auth-token-file", "",
+		"Optional file containing a static Bearer token required for /v1/gateways/* snapshot requests.")
+	flag.BoolVar(&cfg.snapshotTokenReviewAuth, "snapshot-token-review-auth", false,
+		"If set, authenticates /v1/gateways/* snapshot requests via Kubernetes TokenReview scoped to --gateway-namespace.")
 	flag.Float64Var(&cfg.kubeAPIQPS, "kube-api-qps", 50, "Kubernetes API client QPS limit.")
 	flag.IntVar(&cfg.kubeAPIBurst, "kube-api-burst", 100, "Kubernetes API client burst limit.")
 	flag.IntVar(&cfg.gatewayMaxConcurrentReconciles, "gateway-max-concurrent-reconciles", 4,
@@ -277,8 +289,30 @@ func registerControllers(mgr ctrl.Manager, cfg managerConfig) error {
 	stateCache := controller.NewGatewayStateCache()
 	var snapshotServer *controller.SnapshotServer
 	if cfg.snapshotBindAddr != "" {
+		var authToken string
+		if tokenPath := strings.TrimSpace(cfg.snapshotAuthTokenFile); tokenPath != "" {
+			raw, readErr := os.ReadFile(tokenPath)
+			if readErr != nil {
+				setupLog.Error(readErr, "Failed to read snapshot auth token file", "path", tokenPath)
+				return readErr
+			}
+			authToken = strings.TrimSpace(string(raw))
+		}
+		var reviewer controller.SnapshotTokenReviewer
+		if cfg.snapshotTokenReviewAuth {
+			reviewer = controller.NewTokenReviewAuthenticator(mgr.GetClient(), cfg.gatewayNamespace)
+		}
 		var err error
-		snapshotServer, err = controller.NewSnapshotServer(cfg.snapshotBindAddr, nil)
+		snapshotServer, err = controller.NewSnapshotServerWithOptions(controller.SnapshotServerOptions{
+			BindAddr:      cfg.snapshotBindAddr,
+			Client:        mgr.GetClient(),
+			APIReader:     mgr.GetAPIReader(),
+			Namespace:     cfg.gatewayNamespace,
+			AuthToken:     authToken,
+			TokenReviewer: reviewer,
+			TLSCertFile:   cfg.snapshotTLSCertFile,
+			TLSKeyFile:    cfg.snapshotTLSKeyFile,
+		})
 		if err != nil {
 			setupLog.Error(err, "Failed to create snapshot server", "bindAddress", cfg.snapshotBindAddr)
 			return err

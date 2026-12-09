@@ -1,0 +1,22 @@
+{{- if and (include "sshgw.managerEnabled" .) .Values.snapshot .Values.snapshot.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "sshgw.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: controller-manager
+  name: {{ include "sshgw.resourceName" (dict "suffix" "controller-manager-snapshot" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  ports:
+  - name: {{ if .Values.snapshot.tlsSecretName }}https{{ else }}http{{ end }}
+    port: {{ .Values.snapshot.port | default 9443 }}
+    protocol: TCP
+    targetPort: snapshot
+  selector:
+    app.kubernetes.io/name: {{ include "sshgw.name" . }}
+    control-plane: controller-manager
+{{- end }}

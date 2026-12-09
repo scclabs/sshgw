@@ -107,6 +107,19 @@ spec:
         {{- if and .Values.rbac .Values.rbac.legacyClusterSecretRead }}
         - --legacy-cluster-secret-read
         {{- end }}
+        {{- if and .Values.snapshot .Values.snapshot.enabled }}
+        - --snapshot-bind-address=:{{ .Values.snapshot.port | default 9443 }}
+        {{- if .Values.snapshot.tlsSecretName }}
+        - --snapshot-tls-cert-file=/tmp/sshgw-snapshot-tls/tls.crt
+        - --snapshot-tls-key-file=/tmp/sshgw-snapshot-tls/tls.key
+        {{- end }}
+        {{- if .Values.snapshot.authTokenSecretName }}
+        - --snapshot-auth-token-file=/tmp/sshgw-snapshot-auth/token
+        {{- end }}
+        {{- if .Values.snapshot.tokenReviewAuth }}
+        - --snapshot-token-review-auth
+        {{- end }}
+        {{- end }}
         {{- if not (has "--leader-elect=false" .Values.manager.args) }}
         - --leader-elect
         {{- end }}
@@ -135,6 +148,11 @@ spec:
           name: {{ if .Values.metrics.secure }}https{{ else }}http{{ end }}
           protocol: TCP
         {{- end }}
+        {{- if and .Values.snapshot .Values.snapshot.enabled }}
+        - containerPort: {{ .Values.snapshot.port | default 9443 }}
+          name: snapshot
+          protocol: TCP
+        {{- end }}
         readinessProbe:
           httpGet:
             path: /readyz
@@ -155,10 +173,22 @@ spec:
           {{- end }}
         volumeMounts:
           {{- $hasMetricsTLS := and .Values.metrics.enabled .Values.metrics.secure .Values.metrics.tlsSecretName }}
-          {{- if or $hasMetricsTLS .Values.manager.extraVolumeMounts }}
+          {{- $hasSnapshotTLS := and .Values.snapshot .Values.snapshot.enabled .Values.snapshot.tlsSecretName }}
+          {{- $hasSnapshotAuth := and .Values.snapshot .Values.snapshot.enabled .Values.snapshot.authTokenSecretName }}
+          {{- if or $hasMetricsTLS $hasSnapshotTLS $hasSnapshotAuth .Values.manager.extraVolumeMounts }}
           {{- if $hasMetricsTLS }}
           - mountPath: /tmp/k8s-metrics-server/metrics-certs
             name: metrics-certs
+            readOnly: true
+          {{- end }}
+          {{- if $hasSnapshotTLS }}
+          - mountPath: /tmp/sshgw-snapshot-tls
+            name: snapshot-tls
+            readOnly: true
+          {{- end }}
+          {{- if $hasSnapshotAuth }}
+          - mountPath: /tmp/sshgw-snapshot-auth
+            name: snapshot-auth
             readOnly: true
           {{- end }}
           {{- with .Values.manager.extraVolumeMounts }}
@@ -179,11 +209,25 @@ spec:
       {{- end }}
       volumes:
         {{- $hasMetricsTLS := and .Values.metrics.enabled .Values.metrics.secure .Values.metrics.tlsSecretName }}
-        {{- if or $hasMetricsTLS .Values.manager.extraVolumes }}
+        {{- $hasSnapshotTLS := and .Values.snapshot .Values.snapshot.enabled .Values.snapshot.tlsSecretName }}
+        {{- $hasSnapshotAuth := and .Values.snapshot .Values.snapshot.enabled .Values.snapshot.authTokenSecretName }}
+        {{- if or $hasMetricsTLS $hasSnapshotTLS $hasSnapshotAuth .Values.manager.extraVolumes }}
         {{- if $hasMetricsTLS }}
         - name: metrics-certs
           secret:
             secretName: {{ .Values.metrics.tlsSecretName | quote }}
+            optional: false
+        {{- end }}
+        {{- if $hasSnapshotTLS }}
+        - name: snapshot-tls
+          secret:
+            secretName: {{ .Values.snapshot.tlsSecretName | quote }}
+            optional: false
+        {{- end }}
+        {{- if $hasSnapshotAuth }}
+        - name: snapshot-auth
+          secret:
+            secretName: {{ .Values.snapshot.authTokenSecretName | quote }}
             optional: false
         {{- end }}
         {{- with .Values.manager.extraVolumes }}

@@ -60,11 +60,25 @@ const (
 	// AnnotationIdentityRotationPhase tracks the active rotation phase ("prepared"
 	// or "promoted") on the sshgw-identity Secret.
 	AnnotationIdentityRotationPhase = "sshgw.scclabs.dev/identity-rotation-phase"
+	// AnnotationIdentityPreparedAt records the RFC3339 UTC timestamp when the
+	// identity rotation entered the "prepared" phase so promote can enforce a
+	// minimum propagation window before switching the active signing key.
+	AnnotationIdentityPreparedAt = "sshgw.scclabs.dev/identity-prepared-at"
 )
 
 // SSHIdentitySecretName is the Secret in the gateway namespace that holds the
 // key the gateway uses to log in to backends. The operator creates it on first use.
 const SSHIdentitySecretName = "sshgw-identity"
+
+// SSHIdentityTrustedKeysConfigMapName is the read-only ConfigMap in the gateway
+// namespace into which sshgw projects ssh-publickey and authorized-publickeys
+// so external workloads (such as DevBox) can discover gateway public keys without
+// holding RBAC to read the private-key Secret.
+const SSHIdentityTrustedKeysConfigMapName = "sshgw-trusted-keys"
+
+// SnapshotSigningSecretName is the Secret in the gateway namespace that persists
+// the Hyperscale SnapshotServer Ed25519 signing keypair and monotonic epoch.
+const SnapshotSigningSecretName = "sshgw-snapshot-signing-key"
 
 // SSHHostKeySecret is the Secret of an SSH Service that holds the host key of
 // the sshd behind it. The gateway pins that key from it.

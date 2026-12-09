@@ -291,6 +291,12 @@ prometheus:
 snapshot:
   enabled: false
   port: 9443
+  # Optional TLS Secret (containing tls.crt and tls.key) to serve snapshots over HTTPS.
+  tlsSecretName: ""
+  # Optional Secret (containing key "token") for static Bearer token auth on /v1/gateways/*.
+  authTokenSecretName: ""
+  # Authenticate /v1/gateways/* requests via Kubernetes TokenReview scoped to gateway.namespace.
+  tokenReviewAuth: false
 
 ## Network policies for controlling traffic flow.
 ## Enable to restrict controller manager Ingress (health probe, optional metrics
