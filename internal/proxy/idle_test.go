@@ -376,12 +376,28 @@ func TestProxyRateLimit_PreHandshakeEnforcement(t *testing.T) {
 		t.Fatal("expected 3rd connection to be rate-limited pre-handshake")
 	}
 
-	metricsText := scrapeProxyMetrics(t, srv.MetricsAddr())
-	for _, want := range []string{
+	wants := []string{
 		`sshgw_proxy_connections_total{result="accepted"} 2`,
 		`sshgw_proxy_connections_total{result="rate_limited"} 1`,
 		`sshgw_proxy_auth_total{result="success"} 2`,
-	} {
+	}
+	var metricsText string
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		metricsText = scrapeProxyMetrics(t, srv.MetricsAddr())
+		allPresent := true
+		for _, want := range wants {
+			if !strings.Contains(metricsText, want) {
+				allPresent = false
+				break
+			}
+		}
+		if allPresent || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, want := range wants {
 		if !strings.Contains(metricsText, want) {
 			t.Fatalf("expected %q in metrics:\n%s", want, metricsText)
 		}

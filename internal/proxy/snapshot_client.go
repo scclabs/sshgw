@@ -32,6 +32,8 @@ const (
 	maxManifestHTTPBytes = 16 * 1024 * 1024
 	maxVerifyPubKeyBytes = 64 * 1024
 	defaultHTTPTimeout   = 15 * time.Second
+	schemeHTTP           = "http"
+	schemeHTTPS          = "https"
 )
 
 // SnapshotClientConfig configures the unprivileged signed snapshot pull client.
@@ -39,6 +41,7 @@ type SnapshotClientConfig struct {
 	ManifestURL  string
 	VerifyPubKey string
 	CacheDir     string
+	AuthToken    string
 	PollInterval time.Duration
 	HTTPClient   *http.Client
 	Logger       *slog.Logger
@@ -54,6 +57,7 @@ type SnapshotClient struct {
 	baseURL      string
 	pubKey       ed25519.PublicKey
 	cacheDir     string
+	authToken    string
 	pollInterval time.Duration
 	httpClient   *http.Client
 	logger       *slog.Logger
@@ -74,7 +78,7 @@ func NewSnapshotClient(cfg SnapshotClientConfig) (*SnapshotClient, error) {
 		return nil, errors.New("snapshot client: manifest URL must not be empty")
 	}
 	parsed, err := neturl.Parse(trimmedURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+	if err != nil || (parsed.Scheme != schemeHTTP && parsed.Scheme != schemeHTTPS) || parsed.Host == "" {
 		return nil, fmt.Errorf("snapshot client: invalid manifest URL %q", cfg.ManifestURL)
 	}
 	pub, err := parseSnapshotVerifyPubKey(cfg.VerifyPubKey)
@@ -111,6 +115,7 @@ func NewSnapshotClient(cfg SnapshotClientConfig) (*SnapshotClient, error) {
 		baseURL:      baseURL,
 		pubKey:       pub,
 		cacheDir:     cacheDir,
+		authToken:    strings.TrimSpace(cfg.AuthToken),
 		pollInterval: poll,
 		httpClient:   client,
 		logger:       logger,
@@ -454,6 +459,9 @@ func (c *SnapshotClient) fetchBytesWithStatus(
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, 0, err
+	}
+	if c.authToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.authToken)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

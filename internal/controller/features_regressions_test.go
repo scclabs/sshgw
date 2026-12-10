@@ -664,12 +664,18 @@ func TestReg_IdentityRotationPreservesFinalizersExtraKeysAndRejectsDoublePromote
 		return got
 	}
 
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	origNow := identityNow
+	identityNow = func() time.Time { return now }
+	t.Cleanup(func() { identityNow = origNow })
+
 	annotateIdentitySecret(t, cl, rotateActionPrepare)
 	if _, err := ensureSSHIdentity(testCtx, cl, nil, configNamespace); err != nil {
 		t.Fatal(err)
 	}
 	assertPreserved("prepare")
 
+	now = now.Add(DefaultIdentityPromoteMinPreparedAge + time.Second)
 	annotateIdentitySecret(t, cl, rotateActionPromote)
 	if _, err := ensureSSHIdentity(testCtx, cl, nil, configNamespace); err != nil {
 		t.Fatal(err)

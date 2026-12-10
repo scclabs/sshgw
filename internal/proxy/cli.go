@@ -131,7 +131,12 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 		snapshotURL                  string
 		snapshotVerifyPubKey         string
 		snapshotCacheDir             string
+		snapshotAuthTokenFile        string
 		snapshotPollInterval         time.Duration
+		wakeEndpoint                 string
+		wakeAuthTokenFile            string
+		wakeTimeout                  time.Duration
+		wakeMaxConcurrent            int
 		blockedUpstreamIPs           string
 	)
 
@@ -202,8 +207,18 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 		"Ed25519 public key (file path, base64, hex, or ssh-ed25519) verifying pulled snapshot manifests.")
 	fs.StringVar(&snapshotCacheDir, "snapshot-cache-dir", "",
 		"Local cache directory (tmpfs LKG) for verified pulled binary shard snapshots.")
+	fs.StringVar(&snapshotAuthTokenFile, "snapshot-auth-token-file", "",
+		"Optional file containing a Bearer token for authenticating snapshot pull requests.")
 	fs.DurationVar(&snapshotPollInterval, "snapshot-poll-interval", DefaultSnapshotPollInterval,
 		"Polling interval for checking updated snapshot manifests.")
+	fs.StringVar(&wakeEndpoint, "wake-endpoint", "",
+		"Optional WakeServer base URL triggered strictly post-auth when an upstream backend is unreachable.")
+	fs.StringVar(&wakeAuthTokenFile, "wake-auth-token-file", "",
+		"Optional file containing a Bearer token for authenticating post-auth wake requests.")
+	fs.DurationVar(&wakeTimeout, "wake-timeout", 60*time.Second,
+		"HTTP timeout for post-auth wake requests.")
+	fs.IntVar(&wakeMaxConcurrent, "wake-max-concurrent", 32,
+		"Maximum concurrent post-auth wake requests.")
 	fs.StringVar(&blockedUpstreamIPs, "blocked-upstream-ips", "",
 		"Comma-separated upstream IP addresses or CIDRs blocked from proxy dialing.")
 
@@ -250,6 +265,30 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 	)
 	if err != nil {
 		return ServerConfig{}, logger, err
+	}
+
+	var snapshotAuthToken string
+	if p := strings.TrimSpace(snapshotAuthTokenFile); p != "" {
+		raw, readErr := os.ReadFile(p)
+		if readErr != nil {
+			return ServerConfig{}, logger, fmt.Errorf("invalid --snapshot-auth-token-file: %w", readErr)
+		}
+		snapshotAuthToken = strings.TrimSpace(string(raw))
+	}
+	var wakeAuthToken string
+	if p := strings.TrimSpace(wakeAuthTokenFile); p != "" {
+		raw, readErr := os.ReadFile(p)
+		if readErr != nil {
+			return ServerConfig{}, logger, fmt.Errorf("invalid --wake-auth-token-file: %w", readErr)
+		}
+		wakeAuthToken = strings.TrimSpace(string(raw))
+	}
+	trimmedWakeEndpoint := strings.TrimSpace(wakeEndpoint)
+	if trimmedWakeEndpoint != "" {
+		u, parseErr := neturl.Parse(trimmedWakeEndpoint)
+		if parseErr != nil || (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) || u.Host == "" {
+			return ServerConfig{}, logger, fmt.Errorf("invalid --wake-endpoint %q", wakeEndpoint)
+		}
 	}
 
 	trimmedAuditDir := strings.TrimSpace(auditDir)
@@ -301,7 +340,12 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 		SnapshotURL:          trimmedSnapshotURL,
 		SnapshotVerifyPubKey: trimmedSnapshotPubKey,
 		SnapshotCacheDir:     trimmedSnapshotCacheDir,
+		SnapshotAuthToken:    snapshotAuthToken,
 		SnapshotPollInterval: snapshotPollInterval,
+		WakeEndpoint:         trimmedWakeEndpoint,
+		WakeAuthToken:        wakeAuthToken,
+		WakeTimeout:          wakeTimeout,
+		WakeMaxConcurrent:    wakeMaxConcurrent,
 		BlockedUpstreamCIDRs: blockedPrefixes,
 		Logger:               logger,
 	}, logger, nil

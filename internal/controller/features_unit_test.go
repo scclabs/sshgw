@@ -1442,6 +1442,11 @@ func TestP2_IdentityRotationPreparePromoteFinalize(t *testing.T) {
 	cl := newTestFakeClient(t)
 	testCtx := t.Context()
 
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	origNow := identityNow
+	identityNow = func() time.Time { return now }
+	t.Cleanup(func() { identityNow = origNow })
+
 	res0, err := ensureSSHIdentity(testCtx, cl, nil, configNamespace)
 	if err != nil {
 		t.Fatal(err)
@@ -1465,7 +1470,8 @@ func TestP2_IdentityRotationPreparePromoteFinalize(t *testing.T) {
 		t.Fatalf("prepared state invalid: ann=%v", prep.Secret.Annotations)
 	}
 
-	// Step 2: promote activates K2 and moves K1 to previous.
+	// Step 2: promote activates K2 and moves K1 to previous after minimum propagation window.
+	now = now.Add(DefaultIdentityPromoteMinPreparedAge + time.Second)
 	annotateIdentitySecret(t, cl, rotateActionPromote)
 	prom, err := ensureSSHIdentity(testCtx, cl, nil, configNamespace)
 	if err != nil {

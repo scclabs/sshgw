@@ -20,6 +20,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -31,12 +33,24 @@ import (
 	"sync"
 	"time"
 
+	authenticationv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/scclabs/sshgw/internal/naming"
 	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
 
 const (
 	snapshotServiceHostEnv = "SSHGW_SNAPSHOT_SERVICE_HOST"
 	defaultSnapshotSvcName = "sshgw-controller-manager-snapshot"
+
+	snapshotSigningPrivKeyDataKey = "ed25519-private-key"
+	snapshotSigningPubKeyDataKey  = "ed25519-public-key"
+	snapshotSigningEpochDataKey   = "epoch"
 )
 
 type publishedGatewaySnapshot struct {
@@ -45,46 +59,266 @@ type publishedGatewaySnapshot struct {
 	shards       map[int][]byte
 }
 
+// SnapshotTokenReviewer validates a presented Bearer token for /v1/gateways/* requests.
+type SnapshotTokenReviewer func(ctx context.Context, token string) (bool, error)
+
+// SnapshotServerOptions configures SnapshotServer persistence, TLS, and authentication.
+type SnapshotServerOptions struct {
+	BindAddr      string
+	PrivateKey    ed25519.PrivateKey
+	Epoch         uint64
+	Client        client.Client
+	APIReader     client.Reader
+	Namespace     string
+	AuthToken     string
+	TokenReviewer SnapshotTokenReviewer
+	TLSCertFile   string
+	TLSKeyFile    string
+}
+
 // SnapshotServer serves Ed25519-signed Hyperscale SnapshotManifest catalogs
-// and compressed SSHGWBIN v1 shards over HTTP so data-plane proxy pods can
-// pull large routing tables without mounting a Kubernetes ServiceAccount token.
+// and compressed SSHGWBIN v1 shards over HTTP(S) so data-plane proxy pods can
+// pull large routing tables without direct Kubernetes API access.
 type SnapshotServer struct {
-	bindAddr string
-	priv     ed25519.PrivateKey
-	pub      ed25519.PublicKey
-	pubB64   string
+	bindAddr      string
+	client        client.Client
+	apiReader     client.Reader
+	namespace     string
+	authTokenHash [32]byte
+	hasAuthToken  bool
+	tokenReviewer SnapshotTokenReviewer
+	tlsCertFile   string
+	tlsKeyFile    string
+
+	keyMu     sync.Mutex
+	keyLoaded bool
+	priv      ed25519.PrivateKey
+	pub       ed25519.PublicKey
+	pubB64    string
+	epoch     uint64
 
 	mu       sync.RWMutex
+	revs     map[string]uint32
 	gateways map[string]*publishedGatewaySnapshot
 }
 
 // NewSnapshotServer constructs a SnapshotServer bound to bindAddr. When priv
 // is nil, an ephemeral Ed25519 signing keypair is generated for this process.
 func NewSnapshotServer(bindAddr string, priv ed25519.PrivateKey) (*SnapshotServer, error) {
-	bindAddr = strings.TrimSpace(bindAddr)
+	return NewSnapshotServerWithOptions(SnapshotServerOptions{
+		BindAddr:   bindAddr,
+		PrivateKey: priv,
+	})
+}
+
+// NewSnapshotServerWithOptions constructs a SnapshotServer with optional Secret
+// persistence, TLS serving, and Bearer/TokenReview authentication.
+func NewSnapshotServerWithOptions(opts SnapshotServerOptions) (*SnapshotServer, error) {
+	bindAddr := strings.TrimSpace(opts.BindAddr)
 	if bindAddr == "" {
 		return nil, errors.New("snapshot server: bind address must not be empty")
 	}
-	var pub ed25519.PublicKey
-	if len(priv) == 0 {
-		var err error
-		pub, priv, err = ed25519.GenerateKey(rand.Reader)
+	tlsCert := strings.TrimSpace(opts.TLSCertFile)
+	tlsKey := strings.TrimSpace(opts.TLSKeyFile)
+	if (tlsCert == "") != (tlsKey == "") {
+		return nil, errors.New("snapshot server: both TLS cert and key files must be provided together")
+	}
+
+	srv := &SnapshotServer{
+		bindAddr:      bindAddr,
+		client:        opts.Client,
+		apiReader:     opts.APIReader,
+		namespace:     strings.TrimSpace(opts.Namespace),
+		tokenReviewer: opts.TokenReviewer,
+		tlsCertFile:   tlsCert,
+		tlsKeyFile:    tlsKey,
+		epoch:         opts.Epoch,
+		revs:          make(map[string]uint32),
+		gateways:      make(map[string]*publishedGatewaySnapshot),
+	}
+	if tok := strings.TrimSpace(opts.AuthToken); tok != "" {
+		srv.authTokenHash = sha256.Sum256([]byte(tok))
+		srv.hasAuthToken = true
+	}
+
+	if len(opts.PrivateKey) > 0 {
+		if len(opts.PrivateKey) != ed25519.PrivateKeySize {
+			return nil, fmt.Errorf("snapshot server: invalid ed25519 private key length %d", len(opts.PrivateKey))
+		}
+		srv.priv = opts.PrivateKey
+		srv.pub = opts.PrivateKey.Public().(ed25519.PublicKey)
+		srv.pubB64 = base64.StdEncoding.EncodeToString(srv.pub)
+		srv.keyLoaded = true
+		if srv.epoch == 0 {
+			srv.epoch = 1
+		}
+	} else if srv.client == nil {
+		// Standalone/test mode without a Kubernetes client: generate an ephemeral keypair.
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
 			return nil, fmt.Errorf("snapshot server: generate ed25519 key: %w", err)
 		}
-	} else {
-		if len(priv) != ed25519.PrivateKeySize {
-			return nil, fmt.Errorf("snapshot server: invalid ed25519 private key length %d", len(priv))
+		srv.priv = priv
+		srv.pub = pub
+		srv.pubB64 = base64.StdEncoding.EncodeToString(pub)
+		srv.keyLoaded = true
+		if srv.epoch == 0 {
+			srv.epoch = 1
 		}
-		pub = priv.Public().(ed25519.PublicKey)
 	}
-	return &SnapshotServer{
-		bindAddr: bindAddr,
-		priv:     priv,
-		pub:      pub,
-		pubB64:   base64.StdEncoding.EncodeToString(pub),
-		gateways: make(map[string]*publishedGatewaySnapshot),
-	}, nil
+
+	return srv, nil
+}
+
+// NewTokenReviewAuthenticator returns a SnapshotTokenReviewer that validates
+// Bearer tokens using the Kubernetes authentication.k8s.io/v1 TokenReview API.
+// When allowedNamespace is non-empty, only ServiceAccounts in that namespace
+// are authorized.
+func NewTokenReviewAuthenticator(c client.Client, allowedNamespace string) SnapshotTokenReviewer {
+	prefix := ""
+	if ns := strings.TrimSpace(allowedNamespace); ns != "" {
+		prefix = "system:serviceaccount:" + ns + ":"
+	}
+	return func(ctx context.Context, token string) (bool, error) {
+		if c == nil || token == "" {
+			return false, nil
+		}
+		tr := &authenticationv1.TokenReview{
+			Spec: authenticationv1.TokenReviewSpec{Token: token},
+		}
+		if err := c.Create(ctx, tr); err != nil {
+			return false, err
+		}
+		if !tr.Status.Authenticated {
+			return false, nil
+		}
+		if prefix != "" && !strings.HasPrefix(tr.Status.User.Username, prefix) {
+			return false, nil
+		}
+		return true, nil
+	}
+}
+
+// EnsureSigningKey loads or creates the persisted Ed25519 signing keypair and
+// bumps the monotonic epoch in Secret/<namespace>/sshgw-snapshot-signing-key.
+// Subsequent calls are no-ops once loaded.
+func (s *SnapshotServer) EnsureSigningKey(ctx context.Context) error {
+	if s == nil {
+		return errors.New("snapshot server: nil server")
+	}
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
+	if s.keyLoaded {
+		return nil
+	}
+	if s.client == nil || s.namespace == "" {
+		return errors.New("snapshot server: client and namespace required for signing key persistence")
+	}
+
+	key := types.NamespacedName{Namespace: s.namespace, Name: naming.SnapshotSigningSecretName}
+	existing, found, err := fetchSecretWithFallback(ctx, s.client, s.apiReader, key)
+	if err != nil {
+		return fmt.Errorf("snapshot server: get signing secret: %w", err)
+	}
+
+	if !found {
+		pub, priv, genErr := ed25519.GenerateKey(rand.Reader)
+		if genErr != nil {
+			return fmt.Errorf("snapshot server: generate ed25519 key: %w", genErr)
+		}
+		pubB64 := base64.StdEncoding.EncodeToString(pub)
+		epoch := uint64(1)
+		sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: s.namespace,
+				Name:      naming.SnapshotSigningSecretName,
+				Labels: map[string]string{
+					naming.LabelManagedBy: naming.ManagedBy,
+					naming.LabelComponent: naming.ComponentSSHGateway,
+				},
+			},
+			Type: corev1.SecretTypeOpaque,
+			Data: map[string][]byte{
+				snapshotSigningPrivKeyDataKey: priv,
+				snapshotSigningPubKeyDataKey:  []byte(pubB64),
+				snapshotSigningEpochDataKey:   []byte(strconv.FormatUint(epoch, 10)),
+			},
+		}
+		if createErr := s.client.Create(ctx, sec); createErr != nil {
+			if !apierrors.IsAlreadyExists(createErr) {
+				return fmt.Errorf("snapshot server: create signing secret: %w", createErr)
+			}
+			existing, found, err = fetchSecretWithFallback(ctx, s.client, s.apiReader, key)
+			if err != nil || !found {
+				return fmt.Errorf("snapshot server: reload signing secret after conflict: %w", err)
+			}
+		} else {
+			s.priv = priv
+			s.pub = pub
+			s.pubB64 = pubB64
+			s.epoch = epoch
+			s.keyLoaded = true
+			return nil
+		}
+	}
+
+	privRaw := existing.Data[snapshotSigningPrivKeyDataKey]
+	if len(privRaw) != ed25519.PrivateKeySize {
+		return fmt.Errorf("snapshot server: persisted secret %q has invalid ed25519 private key length %d",
+			naming.SnapshotSigningSecretName, len(privRaw))
+	}
+	priv := make(ed25519.PrivateKey, ed25519.PrivateKeySize)
+	copy(priv, privRaw)
+	pub := priv.Public().(ed25519.PublicKey)
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+
+	var prevEpoch uint64
+	if rawEpoch := strings.TrimSpace(string(existing.Data[snapshotSigningEpochDataKey])); rawEpoch != "" {
+		parsed, parseErr := strconv.ParseUint(rawEpoch, 10, 64)
+		if parseErr == nil {
+			prevEpoch = parsed
+		}
+	}
+	nextEpoch := prevEpoch + 1
+
+	updated := existing.DeepCopy()
+	if updated.Data == nil {
+		updated.Data = map[string][]byte{}
+	}
+	updated.Data[snapshotSigningPubKeyDataKey] = []byte(pubB64)
+	updated.Data[snapshotSigningEpochDataKey] = []byte(strconv.FormatUint(nextEpoch, 10))
+	if patchErr := s.client.Patch(
+		ctx, updated, client.MergeFromWithOptions(existing, client.MergeFromWithOptimisticLock{}),
+	); patchErr != nil {
+		return fmt.Errorf("snapshot server: persist incremented epoch: %w", patchErr)
+	}
+
+	s.priv = priv
+	s.pub = pub
+	s.pubB64 = pubB64
+	s.epoch = nextEpoch
+	s.keyLoaded = true
+	return nil
+}
+
+// NextGeneration returns a strictly monotonically increasing snapshot generation
+// encoding (epoch << 32) | revision for gatewayName so route updates, controller
+// restarts, and SSHGateway recreations never regress generation numbers.
+func (s *SnapshotServer) NextGeneration(gatewayName string) uint64 {
+	if s == nil {
+		return 1
+	}
+	s.keyMu.Lock()
+	epoch := s.epoch
+	s.keyMu.Unlock()
+	if epoch == 0 {
+		epoch = 1
+	}
+	s.mu.Lock()
+	rev := s.revs[gatewayName] + 1
+	s.revs[gatewayName] = rev
+	s.mu.Unlock()
+	return (epoch << 32) | uint64(rev)
 }
 
 // BindAddress returns the configured listen address.
@@ -100,6 +334,8 @@ func (s *SnapshotServer) PublicKey() ed25519.PublicKey {
 	if s == nil {
 		return nil
 	}
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
 	return s.pub
 }
 
@@ -108,6 +344,8 @@ func (s *SnapshotServer) PublicKeyBase64() string {
 	if s == nil {
 		return ""
 	}
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
 	return s.pubB64
 }
 
@@ -130,7 +368,11 @@ func (s *SnapshotServer) AdvertiseURL(gwNS, gwName string) string {
 			host = defaultSnapshotSvcName
 		}
 	}
-	return fmt.Sprintf("http://%s/v1/gateways/%s/manifest", net.JoinHostPort(host, port), gwName)
+	scheme := "http"
+	if s.tlsCertFile != "" && s.tlsKeyFile != "" {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s/v1/gateways/%s/manifest", scheme, net.JoinHostPort(host, port), gwName)
 }
 
 // Publish builds, signs, and atomically publishes a gateway's shard snapshot.
@@ -144,6 +386,13 @@ func (s *SnapshotServer) Publish(
 	if s == nil {
 		return nil, errors.New("snapshot server: nil server")
 	}
+	s.keyMu.Lock()
+	priv := s.priv
+	s.keyMu.Unlock()
+	if len(priv) != ed25519.PrivateKeySize {
+		return nil, errors.New("snapshot server: signing key not initialized")
+	}
+
 	entries := make([]sshgateway.ShardDigestEntry, 0, len(shards))
 	copied := make(map[int][]byte, len(shards))
 	for idx, raw := range shards {
@@ -163,7 +412,7 @@ func (s *SnapshotServer) Publish(
 	if err != nil {
 		return nil, err
 	}
-	if err := manifest.Sign(s.priv); err != nil {
+	if err := manifest.Sign(priv); err != nil {
 		return nil, err
 	}
 	manifestJSON, err := sshgateway.EncodeSnapshotManifest(manifest)
@@ -206,9 +455,41 @@ func (s *SnapshotServer) Handler() http.Handler {
 	return mux
 }
 
+func (s *SnapshotServer) authenticateRequest(r *http.Request) (int, bool) {
+	if !s.hasAuthToken && s.tokenReviewer == nil {
+		return http.StatusOK, true
+	}
+	const prefix = "Bearer "
+	auth := r.Header.Get("Authorization")
+	if len(auth) <= len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
+		return http.StatusUnauthorized, false
+	}
+	token := strings.TrimSpace(auth[len(prefix):])
+	if token == "" {
+		return http.StatusUnauthorized, false
+	}
+	if s.hasAuthToken {
+		gotHash := sha256.Sum256([]byte(token))
+		if subtle.ConstantTimeCompare(gotHash[:], s.authTokenHash[:]) == 1 {
+			return http.StatusOK, true
+		}
+	}
+	if s.tokenReviewer != nil {
+		ok, err := s.tokenReviewer(r.Context(), token)
+		if err == nil && ok {
+			return http.StatusOK, true
+		}
+	}
+	return http.StatusForbidden, false
+}
+
 func (s *SnapshotServer) handleGatewayPath(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if status, ok := s.authenticateRequest(r); !ok {
+		http.Error(w, http.StatusText(status), status)
 		return
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/gateways/")
@@ -258,18 +539,26 @@ func (s *SnapshotServer) handleGatewayPath(w http.ResponseWriter, r *http.Reques
 	http.NotFound(w, r)
 }
 
-// NeedLeaderElection returns false so snapshot serving starts immediately on
-// manager startup alongside health probes.
+// NeedLeaderElection returns true so only the active leader replica loads the
+// persisted signing key, increments the monotonic epoch, and serves snapshots.
 func (s *SnapshotServer) NeedLeaderElection() bool {
-	return false
+	return true
 }
 
-// Start runs the HTTP snapshot server until ctx is cancelled.
+// Start loads the persisted signing key (when configured) and runs the HTTP(S)
+// snapshot server until ctx is cancelled.
 func (s *SnapshotServer) Start(ctx context.Context) error {
+	if s.client != nil {
+		if err := s.EnsureSigningKey(ctx); err != nil {
+			return err
+		}
+	}
 	srv := &http.Server{
 		Addr:              s.bindAddr,
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    32768,
 	}
 	ln, err := net.Listen("tcp", s.bindAddr)
 	if err != nil {
@@ -277,8 +566,14 @@ func (s *SnapshotServer) Start(ctx context.Context) error {
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+		var serveErr error
+		if s.tlsCertFile != "" && s.tlsKeyFile != "" {
+			serveErr = srv.ServeTLS(ln, s.tlsCertFile, s.tlsKeyFile)
+		} else {
+			serveErr = srv.Serve(ln)
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
 		}
 		close(errCh)
 	}()

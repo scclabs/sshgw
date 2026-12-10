@@ -131,7 +131,12 @@ type ServerConfig struct {
 	SnapshotURL                  string
 	SnapshotVerifyPubKey         string
 	SnapshotCacheDir             string
+	SnapshotAuthToken            string
 	SnapshotPollInterval         time.Duration
+	WakeEndpoint                 string
+	WakeAuthToken                string
+	WakeTimeout                  time.Duration
+	WakeMaxConcurrent            int
 	BlockedUpstreamCIDRs         []netip.Prefix
 	Logger                       *slog.Logger
 	// AllowLoopbackUpstream permits dialing loopback upstream backends (127.0.0.0/8, ::1).
@@ -368,6 +373,10 @@ type Server struct {
 
 	connSem        chan struct{}
 	unauthSem      chan struct{}
+	wakeSem        chan struct{}
+	wakeEndpoint   string
+	wakeAuthToken  string
+	wakeClient     *http.Client
 	conns          *connTracker
 	activeSessions *activeSessionTracker
 	nextConnID     atomic.Uint64
@@ -488,6 +497,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			ManifestURL:  cfg.SnapshotURL,
 			VerifyPubKey: cfg.SnapshotVerifyPubKey,
 			CacheDir:     cfg.SnapshotCacheDir,
+			AuthToken:    cfg.SnapshotAuthToken,
 			PollInterval: cfg.SnapshotPollInterval,
 			Logger:       cfg.Logger,
 			OnSync: func(uint64) {
@@ -506,6 +516,31 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	hardCtx, hardCancel := context.WithCancel(context.Background())
 	wheel := newConnTimerWheel(wheelTickDefault)
 
+	wakeEndpoint := strings.TrimRight(strings.TrimSpace(cfg.WakeEndpoint), "/")
+	var (
+		wakeSem    chan struct{}
+		wakeClient *http.Client
+	)
+	if wakeEndpoint != "" {
+		wakeMax := cfg.WakeMaxConcurrent
+		if wakeMax <= 0 {
+			wakeMax = 32
+		}
+		wakeTimeout := cfg.WakeTimeout
+		if wakeTimeout <= 0 {
+			wakeTimeout = 60 * time.Second
+		}
+		wakeSem = make(chan struct{}, wakeMax)
+		wakeClient = &http.Client{
+			Timeout: wakeTimeout,
+			Transport: &http.Transport{
+				Proxy:               nil,
+				MaxIdleConnsPerHost: 8,
+				IdleConnTimeout:     30 * time.Second,
+			},
+		}
+	}
+
 	s = &Server{
 		cfg:                cfg,
 		logger:             cfg.Logger,
@@ -517,6 +552,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		store:              store,
 		snapshotClient:     snapClient,
 		wheel:              wheel,
+		wakeSem:            wakeSem,
+		wakeEndpoint:       wakeEndpoint,
+		wakeAuthToken:      strings.TrimSpace(cfg.WakeAuthToken),
+		wakeClient:         wakeClient,
 		proxyProto:         compileProxyProtocol(cfg.ProxyProtocol),
 		blockedUpstreamSet: blockedSet,
 		localIPSet:         localSet,
@@ -1034,7 +1073,7 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 		return
 	}
 
-	upConn, rawUpConn, upChans, upReqs, err := s.dialUpstream(target, shardIdx)
+	upConn, rawUpConn, upChans, upReqs, err := s.dialUpstreamWithWake(target, shardIdx, downConn.User())
 	if err != nil {
 		s.logger.Warn("Failed to connect to upstream SSH backend",
 			"user", downConn.User(), "backend", target.backend, "error", err)
@@ -1214,6 +1253,10 @@ func authorizeSnapshotAttempt(
 		(*sshgateway.BinaryShard)(nil).DummyAuthorizeKey(nil)
 		return nil, authResultRouteCIDRDenied, errors.New("client address denied by route policy")
 	}
+	if route.RequireHardwareKey {
+		(*sshgateway.BinaryShard)(nil).DummyAuthorizeKey(nil)
+		return nil, authResultHardwareKeyRequired, errors.New("hardware-backed FIDO2 public key is required")
+	}
 	if !route.Keys.ContainsDigest(keyDigest) {
 		return nil, authResultKeyMismatch, errors.New(errMsgKeyRejected)
 	}
@@ -1305,6 +1348,10 @@ func authorizeTSVSnapshotAttempt(
 	if !checkRouteCIDR(clientIP, route.AllowCIDRs, route.DenyCIDRs) {
 		(*sshgateway.BinaryShard)(nil).DummyAuthorizeKey(wireKey)
 		return nil, authResultRouteCIDRDenied, errors.New("client address denied by route policy")
+	}
+	if route.RequireHardwareKey && !sshgateway.IsHardwareKeyType(extractWireKeyType(wireKey)) {
+		(*sshgateway.BinaryShard)(nil).DummyAuthorizeKey(wireKey)
+		return nil, authResultHardwareKeyRequired, errors.New("hardware-backed FIDO2 public key is required")
 	}
 	if !route.Keys.ContainsDigest(keyDigest) {
 		return nil, authResultKeyMismatch, errors.New(errMsgKeyRejected)

@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	corev1 "k8s.io/api/core/v1"
@@ -50,6 +51,18 @@ const (
 	eventReasonIdentityPromoted         = "IdentityKeyPromoted"
 	eventReasonIdentityFinalized        = "IdentityKeyFinalized"
 	eventReasonIdentityRotationRejected = "IdentityKeyRotationRejected"
+
+	// DefaultIdentityPromoteMinPreparedAge is the minimum time a prepared identity
+	// key must propagate to backends (via kubelet volume sync / ConfigMap watch)
+	// before promote switches the active signing key.
+	DefaultIdentityPromoteMinPreparedAge = 2 * time.Minute
+)
+
+// identityPromoteMinPreparedAge and identityNow are package-level hooks for
+// configuring or testing the minimum prepare-to-promote propagation window.
+var (
+	identityPromoteMinPreparedAge = DefaultIdentityPromoteMinPreparedAge
+	identityNow                   = time.Now
 )
 
 // ErrCorruptIdentity indicates that the sshgw-identity Secret exists but is
@@ -104,10 +117,23 @@ func ensureSSHIdentity(
 	if err != nil {
 		return nil, err
 	}
+	var (
+		res *IdentityResult
+	)
 	if !found {
-		return createSSHIdentity(ctx, c, apiReader, namespace)
+		res, err = createSSHIdentity(ctx, c, apiReader, namespace)
+	} else {
+		res, err = reconcileExistingIdentity(ctx, c, apiReader, key, existing)
 	}
-	return reconcileExistingIdentity(ctx, c, apiReader, key, existing)
+	if err != nil {
+		return res, err
+	}
+	if res != nil && res.Secret != nil {
+		if cmErr := ensureTrustedKeysConfigMap(ctx, c, apiReader, namespace, res.Secret); cmErr != nil {
+			return nil, cmErr
+		}
+	}
+	return res, nil
 }
 
 func reconcileExistingIdentity(
@@ -395,6 +421,7 @@ func prepareIdentityRotation(ctx context.Context, c client.Client, existing *cor
 		updated.Annotations = map[string]string{}
 	}
 	updated.Annotations[naming.AnnotationIdentityRotationPhase] = rotationPhasePrepared
+	updated.Annotations[naming.AnnotationIdentityPreparedAt] = identityNow().UTC().Format(time.RFC3339)
 	delete(updated.Annotations, naming.AnnotationRotateIdentity)
 
 	if err := patchIdentitySecret(ctx, c, existing, updated); err != nil {
@@ -417,6 +444,23 @@ func promoteIdentityRotation(ctx context.Context, c client.Client, existing *cor
 	if existing.Annotations[naming.AnnotationIdentityRotationPhase] != rotationPhasePrepared {
 		return rejectIdentityRotation(ctx, c, existing,
 			"Cannot promote identity rotation: rotation must be prepared first")
+	}
+	if identityPromoteMinPreparedAge > 0 {
+		preparedAtRaw := strings.TrimSpace(existing.Annotations[naming.AnnotationIdentityPreparedAt])
+		if preparedAtRaw == "" {
+			return rejectIdentityRotation(ctx, c, existing,
+				"Cannot promote identity rotation: missing prepared-at timestamp; re-run prepare first")
+		}
+		preparedAt, parseErr := time.Parse(time.RFC3339, preparedAtRaw)
+		if parseErr != nil {
+			return rejectIdentityRotation(ctx, c, existing,
+				fmt.Sprintf("Cannot promote identity rotation: invalid prepared-at timestamp %q", preparedAtRaw))
+		}
+		if elapsed := identityNow().UTC().Sub(preparedAt); elapsed < identityPromoteMinPreparedAge {
+			return rejectIdentityRotation(ctx, c, existing,
+				fmt.Sprintf("Cannot promote identity rotation: prepared key must propagate for at least %s (elapsed %s)",
+					identityPromoteMinPreparedAge, elapsed.Round(time.Second)))
+		}
 	}
 	updated := existing.DeepCopy()
 	if updated.Data == nil {
@@ -497,6 +541,7 @@ func finalizeIdentityRotation(ctx context.Context, c client.Client, existing *co
 	updated.Data[sshgateway.SSHIdentityAuthorizedKeysKey] = []byte(curPubLine + "\n")
 
 	delete(updated.Annotations, naming.AnnotationIdentityRotationPhase)
+	delete(updated.Annotations, naming.AnnotationIdentityPreparedAt)
 	delete(updated.Annotations, naming.AnnotationRotateIdentity)
 	if len(updated.Annotations) == 0 {
 		updated.Annotations = nil
@@ -543,6 +588,73 @@ func rejectIdentityRotation(
 }
 
 func patchIdentitySecret(ctx context.Context, c client.Client, existing, updated *corev1.Secret) error {
+	return c.Patch(ctx, updated, client.MergeFromWithOptions(existing, client.MergeFromWithOptimisticLock{}))
+}
+
+// ensureTrustedKeysConfigMap projects only the non-sensitive public keys
+// (ssh-publickey and authorized-publickeys) from Secret/sshgw-identity into
+// ConfigMap/sshgw-trusted-keys so external controllers (such as devbox) never
+// need RBAC to read the private-key Secret.
+func ensureTrustedKeysConfigMap(
+	ctx context.Context,
+	c client.Client,
+	apiReader client.Reader,
+	namespace string,
+	identitySecret *corev1.Secret,
+) error {
+	pubKey := string(identitySecret.Data[sshgateway.SSHIdentityPublicKeyKey])
+	authKeys := string(identitySecret.Data[sshgateway.SSHIdentityAuthorizedKeysKey])
+	if pubKey == "" && authKeys == "" {
+		return nil
+	}
+	desiredData := map[string]string{
+		sshgateway.SSHIdentityPublicKeyKey:      pubKey,
+		sshgateway.SSHIdentityAuthorizedKeysKey: authKeys,
+	}
+	desiredLabels := map[string]string{
+		naming.LabelManagedBy: naming.ManagedBy,
+		naming.LabelComponent: naming.ComponentSSHGateway,
+	}
+
+	key := types.NamespacedName{Namespace: namespace, Name: naming.SSHIdentityTrustedKeysConfigMapName}
+	existing := &corev1.ConfigMap{}
+	err := c.Get(ctx, key, existing)
+	if apierrors.IsNotFound(err) && apiReader != nil {
+		err = apiReader.Get(ctx, key, existing)
+	}
+	if apierrors.IsNotFound(err) {
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: namespace,
+				Name:      naming.SSHIdentityTrustedKeysConfigMapName,
+				Labels:    desiredLabels,
+			},
+			Data: desiredData,
+		}
+		if createErr := c.Create(ctx, cm); createErr != nil && !apierrors.IsAlreadyExists(createErr) {
+			return createErr
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	if existing.Data[sshgateway.SSHIdentityPublicKeyKey] == pubKey &&
+		existing.Data[sshgateway.SSHIdentityAuthorizedKeysKey] == authKeys &&
+		len(existing.Data) == len(desiredData) &&
+		existing.Labels[naming.LabelManagedBy] == naming.ManagedBy &&
+		existing.Labels[naming.LabelComponent] == naming.ComponentSSHGateway {
+		return nil
+	}
+
+	updated := existing.DeepCopy()
+	if updated.Labels == nil {
+		updated.Labels = map[string]string{}
+	}
+	updated.Labels[naming.LabelManagedBy] = naming.ManagedBy
+	updated.Labels[naming.LabelComponent] = naming.ComponentSSHGateway
+	updated.Data = desiredData
 	return c.Patch(ctx, updated, client.MergeFromWithOptions(existing, client.MergeFromWithOptimisticLock{}))
 }
 
