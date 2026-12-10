@@ -571,6 +571,7 @@ func evaluateRoute(
 				DeniedCIDRs:        pr.deniedCIDRs,
 				AccessPolicies:     pr.accessPolicies,
 				RequireHardwareKey: pr.rule.RequireHardwareKey,
+				WakeTarget:         pr.rule.WakeTarget,
 			}
 			bucket := ShardIndexForKey(ShardKey(entry), MaxConfigShards)
 			out.shardBits |= 1 << bucket
@@ -792,6 +793,7 @@ func routeEntriesEqual(a, b []RouteEntry) bool {
 func routeEntryEqual(a, b *RouteEntry) bool {
 	if a.RouteKey != b.RouteKey || a.Backend != b.Backend || a.BackendUser != b.BackendUser ||
 		a.HostKeyLine != b.HostKeyLine || a.RequireHardwareKey != b.RequireHardwareKey ||
+		a.WakeTarget != b.WakeTarget ||
 		!slices.Equal(a.Usernames, b.Usernames) || !slices.Equal(a.WireKeysB64, b.WireKeysB64) ||
 		!slices.Equal(a.AllowedCIDRs, b.AllowedCIDRs) || !slices.Equal(a.DeniedCIDRs, b.DeniedCIDRs) ||
 		len(a.AccessPolicies) != len(b.AccessPolicies) {

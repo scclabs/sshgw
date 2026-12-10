@@ -1057,6 +1057,40 @@ spec:
                   rule: '!(has(self.enabled) && self.enabled) || ((has(self.persistentVolumeClaimName)
                     && size(self.persistentVolumeClaimName) > 0) != (has(self.emptyDir)
                     && self.emptyDir))'
+              autoWake:
+                description: |-
+                  autoWake configures on-demand scale-to-zero auto-wake for routes annotated
+                  with devbox.scclabs.dev/auto-wake="true" or sshgw.scclabs.dev/auto-wake="true".
+                properties:
+                  authTokenSecretKey:
+                    description: |-
+                      authTokenSecretKey is the key within authTokenSecretName containing the
+                      Bearer token. Defaults to "token".
+                    maxLength: 253
+                    type: string
+                  authTokenSecretName:
+                    description: |-
+                      authTokenSecretName optionally names a Secret in the SSHGateway's namespace
+                      whose key holds the Bearer token sent to the wake service.
+                    maxLength: 253
+                    type: string
+                  enabled:
+                    description: enabled activates on-demand auto-wake on the sshgw
+                      proxy.
+                    type: boolean
+                  timeout:
+                    description: |-
+                      timeout bounds how long the proxy waits for the wake service to report the
+                      backend Ready (defaults to 120s, max 300s).
+                    type: string
+                  url:
+                    description: |-
+                      url is the base HTTP(S) URL of the wake service (for example
+                      "http://devbox-wake.devbox-system.svc:8082"). The proxy calls
+                      POST <url>/wake/<namespace>/<backendName>?wait=true&timeout=<timeout>.
+                    maxLength: 512
+                    type: string
+                type: object
               bannerText:
                 description: bannerText sets the SSH pre-authentication banner sent
                   by the sshgw proxy.

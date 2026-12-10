@@ -1646,6 +1646,7 @@ func proxyDeployment(
 					Name:      proxyContainerName,
 					Image:     image,
 					Args:      proxyArgs(gw, cfg, gracePeriod, pPort),
+					Env:       proxyEnv(gw),
 					Ports:     ports,
 					Resources: proxyResources(gw),
 					ReadinessProbe: &corev1.Probe{
@@ -1762,6 +1763,12 @@ func proxyArgs(gw *v1.SSHGateway, cfg validatedGatewayConfig, gracePeriod int64,
 	if gw.Spec.UpstreamDialTimeout != nil {
 		args = append(args, "--upstream-dial-timeout", gw.Spec.UpstreamDialTimeout.Duration.String())
 	}
+	if gw.Spec.AutoWake != nil && gw.Spec.AutoWake.Enabled && strings.TrimSpace(gw.Spec.AutoWake.URL) != "" {
+		args = append(args, "--auto-wake-url", strings.TrimSpace(gw.Spec.AutoWake.URL))
+		if gw.Spec.AutoWake.Timeout != nil && gw.Spec.AutoWake.Timeout.Duration > 0 {
+			args = append(args, "--auto-wake-timeout", gw.Spec.AutoWake.Timeout.Duration.String())
+		}
+	}
 	if k8sHost := strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_HOST")); k8sHost != "" {
 		args = append(args, "--blocked-upstream-ips", k8sHost)
 	}
@@ -1800,6 +1807,29 @@ func proxyArgs(gw *v1.SSHGateway, cfg validatedGatewayConfig, gracePeriod int64,
 		}
 	}
 	return args
+}
+
+func proxyEnv(gw *v1.SSHGateway) []corev1.EnvVar {
+	if gw == nil || gw.Spec.AutoWake == nil || !gw.Spec.AutoWake.Enabled {
+		return nil
+	}
+	secName := strings.TrimSpace(gw.Spec.AutoWake.AuthTokenSecretName)
+	if secName == "" {
+		return nil
+	}
+	secKey := strings.TrimSpace(gw.Spec.AutoWake.AuthTokenSecretKey)
+	if secKey == "" {
+		secKey = "token"
+	}
+	return []corev1.EnvVar{{
+		Name: "SSHGW_AUTO_WAKE_TOKEN",
+		ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: secName},
+				Key:                  secKey,
+			},
+		},
+	}}
 }
 
 func appendFailToBanArgs(args []string, ftb *v1.SSHGatewayFailToBanSpec, ignoreIPs []string) []string {

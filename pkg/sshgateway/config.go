@@ -138,6 +138,9 @@ type Rule struct {
 	// FIDO2/U2F hardware-backed key types (sk-ssh-ed25519@openssh.com and
 	// sk-ecdsa-sha2-nistp256@openssh.com).
 	RequireHardwareKey bool
+	// WakeTarget optionally holds "<namespace>/<backendName>" when the route
+	// opts into scale-to-zero auto-wake.
+	WakeTarget string
 }
 
 // Problem explains why a route cannot be served.
@@ -1147,6 +1150,7 @@ func buildPlan(routes []Route, opts BuildOptions) (Plan, map[string]int) {
 			DeniedCIDRs:        pr.deniedCIDRs,
 			AccessPolicies:     pr.accessPolicies,
 			RequireHardwareKey: pr.rule.RequireHardwareKey,
+			WakeTarget:         pr.rule.WakeTarget,
 		})
 		return len(pr.rule.Usernames)
 	}

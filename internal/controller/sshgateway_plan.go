@@ -732,6 +732,7 @@ func (m *routePlanMemo) resolveOrCacheGatewayRoute(
 				routeUID:         route.UID,
 				routeGeneration:  route.Generation,
 				routeRV:          route.ResourceVersion,
+				autoWake:         routeAutoWakeEnabled(route),
 				expired:          expired,
 				policyNextExpiry: policyNextExpiry,
 				admitted:         admitted,
@@ -1388,6 +1389,9 @@ func resolveRulesDetailed(
 			bNS := backendNamespace(route.Namespace, ref)
 			rule.BackendRef = backendKey(bNS, ref.Name)
 			rule.BackendUser = ref.Username
+			if routeAutoWakeEnabled(route) {
+				rule.WakeTarget = rule.BackendRef
+			}
 			if noProbe {
 				if err := resolveDisabledRuleRef(
 					ctx, c, gatewayNamespace, watchNamespace, route.Namespace, bNS, ref,

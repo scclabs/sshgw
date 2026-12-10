@@ -571,6 +571,29 @@ func (b *BinaryShard) ExpiresAtUnix(ref BinaryRouteRef) int64 {
 	return int64(binary.LittleEndian.Uint64(b.buf[ro+48 : ro+56]))
 }
 
+// WakeTarget returns the optional "<namespace>/<name>" auto-wake target encoded
+// for ref, or "" when auto-wake is disabled for this route.
+func (b *BinaryShard) WakeTarget(ref BinaryRouteRef) string {
+	return string(b.WakeTargetBytes(ref))
+}
+
+// WakeTargetBytes returns a zero-copy slice of the optional auto-wake target.
+func (b *BinaryShard) WakeTargetBytes(ref BinaryRouteRef) []byte {
+	ro, ok := b.routeOffset(ref)
+	if !ok {
+		return nil
+	}
+	off := int(binary.LittleEndian.Uint32(b.buf[ro+56 : ro+60]))
+	length := int(binary.LittleEndian.Uint32(b.buf[ro+60 : ro+64]))
+	if length == 0 {
+		return nil
+	}
+	if off < int(b.arenaOff) || off+length > int(b.dataLen) {
+		return nil
+	}
+	return b.buf[off : off+length]
+}
+
 // AuthorizeKey checks in constant-work per keyset whether wireKey matches an
 // authorized public key of ref without heap allocations.
 func (b *BinaryShard) AuthorizeKey(ref BinaryRouteRef, wireKey []byte) bool {
@@ -1223,6 +1246,8 @@ type binRouteEnc struct {
 	policyRefStart uint32
 	policyRefCount uint32
 	expiresAtUnix  int64
+	wtOff          uint32
+	wtLen          uint32
 }
 
 type binHashEntry struct {
@@ -1579,6 +1604,10 @@ func (e *binEncoder) addRoute(entry RouteEntry) error {
 	}
 	beOff, beLen := e.internString(entry.Backend)
 	buOff, buLen := e.internString(entry.BackendUser)
+	var wtOff, wtLen uint32
+	if trimmed := strings.TrimSpace(entry.WakeTarget); trimmed != "" {
+		wtOff, wtLen = e.internString(trimmed)
+	}
 
 	routeIdx := uint32(len(e.routes))
 	e.routes = append(e.routes, binRouteEnc{
@@ -1594,6 +1623,8 @@ func (e *binEncoder) addRoute(entry RouteEntry) error {
 		policyRefStart: refStart,
 		policyRefCount: refCount,
 		expiresAtUnix:  entry.ExpiresAtUnix,
+		wtOff:          wtOff,
+		wtLen:          wtLen,
 	})
 
 	for _, u := range entry.Usernames {
@@ -1708,6 +1739,10 @@ func (e *binEncoder) serialize(
 		binary.LittleEndian.PutUint32(dst[ro+36:ro+40], r.policyRefStart)
 		binary.LittleEndian.PutUint32(dst[ro+40:ro+44], r.policyRefCount)
 		binary.LittleEndian.PutUint64(dst[ro+48:ro+56], uint64(r.expiresAtUnix))
+		if r.wtLen > 0 {
+			binary.LittleEndian.PutUint32(dst[ro+56:ro+60], arenaOff+r.wtOff)
+			binary.LittleEndian.PutUint32(dst[ro+60:ro+64], r.wtLen)
+		}
 	}
 
 	// KeySetPool.
