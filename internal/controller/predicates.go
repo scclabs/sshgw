@@ -74,6 +74,25 @@ func generationOrDeletionPredicate() predicate.Predicate {
 	)
 }
 
+func sshRouteWatchPredicate() predicate.Predicate {
+	return predicate.Or(
+		generationOrDeletionPredicate(),
+		predicate.Funcs{
+			CreateFunc:  func(event.CreateEvent) bool { return false },
+			DeleteFunc:  func(event.DeleteEvent) bool { return false },
+			GenericFunc: func(event.GenericEvent) bool { return false },
+			UpdateFunc: func(e event.UpdateEvent) bool {
+				oldRoute, okOld := e.ObjectOld.(*v1.SSHRoute)
+				newRoute, okNew := e.ObjectNew.(*v1.SSHRoute)
+				if !okOld || !okNew {
+					return false
+				}
+				return routeAutoWakeEnabled(oldRoute) != routeAutoWakeEnabled(newRoute)
+			},
+		},
+	)
+}
+
 func referenceGrantSpecChangedPredicate() predicate.Predicate {
 	return updatePredicate(func(oldGrant, newGrant *v1.SSHReferenceGrant) bool {
 		return !equality.Semantic.DeepEqual(oldGrant.Spec, newGrant.Spec)
