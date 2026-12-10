@@ -53,6 +53,8 @@ const (
 	sshSessionReqShell   = "shell"
 	sshSessionReqSubsys  = "subsystem"
 	sshSessionReqEnv     = "env"
+	sshSessionReqPtyReq  = "pty-req"
+	sshSessionReqWinChg  = "window-change"
 
 	permExtKeySHA256 = "sshgw-key-sha256"
 	permExtKeyWire   = "sshgw-key-wire"
@@ -1081,7 +1083,24 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 		return
 	}
 
+	s.serveDedicatedUpstream(downConn, downChans, downReqs, target, shardIdx, authCtx)
+}
+
+func (s *Server) serveDedicatedUpstream(
+	downConn *ssh.ServerConn,
+	downChans <-chan ssh.NewChannel,
+	downReqs <-chan *ssh.Request,
+	target resolvedRouteTarget,
+	shardIdx uint64,
+	authCtx sessionAuthContext,
+) {
+	var preSess *preAcceptedSession
 	upConn, rawUpConn, upChans, upReqs, err := s.dialUpstreamWithWake(target, shardIdx, downConn.User())
+	if err != nil && s.shouldAttemptAutoWake(target, err) {
+		upConn, rawUpConn, upChans, upReqs, preSess, err = s.handleAutoWakeSession(
+			downConn, downChans, downReqs, target, shardIdx,
+		)
+	}
 	if err != nil {
 		s.logger.Warn("Failed to connect to upstream SSH backend",
 			"user", downConn.User(), "backend", target.backend, "error", err)
@@ -1093,6 +1112,9 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 	}()
 	if !s.activeSessions.setUpConn(shardIdx, upConn) {
 		// Session was revoked while dialing upstream.
+		if preSess != nil && preSess.downCh != nil {
+			_ = preSess.downCh.Close()
+		}
 		return
 	}
 
@@ -1101,9 +1123,9 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 
 	s.logger.Info("Established proxied SSH session",
 		"user", downConn.User(),
-		"clientIP", clientIP.String(),
-		"keyFingerprint", keyFP,
-		"keyType", keyType,
+		"clientIP", authCtx.clientIP.String(),
+		"keyFingerprint", authCtx.keyFingerprint,
+		"keyType", authCtx.keyType,
 		"backend", target.backend,
 		"backendUser", target.backendUser)
 
@@ -1115,7 +1137,7 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 		serveUpstreamControl(upChans, upReqs)
 		_ = downConn.Close()
 	}()
-	s.bridgeConnections(downConn, downChans, downReqs, dedicatedUpstream{conn: upConn}, upConn, authCtx)
+	s.bridgeConnectionsWithInitialSession(downConn, downChans, downReqs, dedicatedUpstream{conn: upConn}, upConn, authCtx, preSess)
 	_ = upConn.Close()
 	<-upCtrlDone
 }
@@ -1635,18 +1657,15 @@ func parsePermissionsKeys(perms *ssh.Permissions) ([32]byte, []byte, bool) {
 	return dig, wire, true
 }
 
-func (s *Server) dialUpstream(
-	target resolvedRouteTarget,
-	shardIdx uint64,
-) (ssh.Conn, net.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
+func (s *Server) prepareUpstreamDial(target resolvedRouteTarget) (ssh.Signer, string, error) {
 	identity := s.store.Identity()
 	if identity == nil {
 		s.metrics.incUpstreamError(upstreamReasonIdentityMissing)
-		return nil, nil, nil, nil, errors.New("gateway identity key unavailable")
+		return nil, "", errors.New("gateway identity key unavailable")
 	}
 	if !target.valid() {
 		s.metrics.incUpstreamError(upstreamReasonHostKeyMissing)
-		return nil, nil, nil, nil, errors.New("route backend host key missing")
+		return nil, "", errors.New("route backend host key missing")
 	}
 
 	dialAddr := target.backend
@@ -1654,32 +1673,27 @@ func (s *Server) dialUpstream(
 		ap, err := netip.ParseAddrPort(target.backend)
 		if err != nil || !ap.IsValid() || ap.Port() == 0 {
 			s.metrics.incUpstreamError(upstreamReasonDialFailed)
-			return nil, nil, nil, nil, fmt.Errorf("%w: invalid resolved ClusterIP target %q", errUpstreamIPForbidden, target.backend)
+			return nil, "", fmt.Errorf("%w: invalid resolved ClusterIP target %q", errUpstreamIPForbidden, target.backend)
 		}
 		canon := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()
 		if err := validateUpstreamDialAddressWithGuard(
 			canon, s.cfg.AllowLoopbackUpstream, s.blockedUpstreamSet, s.localIPSet,
 		); err != nil {
 			s.metrics.incUpstreamError(upstreamReasonDialFailed)
-			return nil, nil, nil, nil, err
+			return nil, "", err
 		}
 		dialAddr = canon
 	}
+	return identity, dialAddr, nil
+}
 
-	dialCtx, dialCancel := context.WithTimeout(s.hardCtx, s.cfg.UpstreamDialTimeout)
-	rawUpConn, err := s.dialer.DialContext(dialCtx, "tcp", dialAddr)
-	dialCancel()
-	if err != nil && s.cfg.AutoWakeURL != "" && target.wakeTarget != "" {
-		if wakeErr := s.triggerAutoWake(target.wakeTarget); wakeErr != nil {
-			s.metrics.incUpstreamError(upstreamReasonDialFailed)
-			return nil, nil, nil, nil, fmt.Errorf("auto-wake upstream %s (%s): %w", dialAddr, target.wakeTarget, wakeErr)
-		}
-		rawUpConn, err = s.dialUpstreamWithRetry(dialAddr, 15*time.Second)
-	}
-	if err != nil {
-		s.metrics.incUpstreamError(upstreamReasonDialFailed)
-		return nil, nil, nil, nil, fmt.Errorf("dial upstream %s: %w", dialAddr, err)
-	}
+func (s *Server) completeUpstreamSSHHandshake(
+	rawUpConn net.Conn,
+	dialAddr string,
+	target resolvedRouteTarget,
+	identity ssh.Signer,
+	shardIdx uint64,
+) (ssh.Conn, net.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
 	if !s.conns.track(shardIdx, rawUpConn) {
 		s.metrics.incUpstreamError(upstreamReasonDialFailed)
 		return nil, nil, nil, nil, errServerShuttingDown
@@ -1733,6 +1747,42 @@ func (s *Server) dialUpstream(
 		return nil, nil, nil, nil, err
 	}
 	return upConn, rawUpConn, upChans, upReqs, nil
+}
+
+func (s *Server) dialUpstream(
+	target resolvedRouteTarget,
+	shardIdx uint64,
+) (ssh.Conn, net.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
+	identity, dialAddr, err := s.prepareUpstreamDial(target)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+
+	dialCtx, dialCancel := context.WithTimeout(s.hardCtx, s.cfg.UpstreamDialTimeout)
+	rawUpConn, err := s.dialer.DialContext(dialCtx, "tcp", dialAddr)
+	dialCancel()
+	if err != nil {
+		s.metrics.incUpstreamError(upstreamReasonDialFailed)
+		return nil, nil, nil, nil, fmt.Errorf("%w %s: %w", errUpstreamTCPDial, dialAddr, err)
+	}
+	return s.completeUpstreamSSHHandshake(rawUpConn, dialAddr, target, identity, shardIdx)
+}
+
+func (s *Server) dialUpstreamAfterWake(
+	ctx context.Context,
+	target resolvedRouteTarget,
+	shardIdx uint64,
+) (ssh.Conn, net.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
+	identity, dialAddr, err := s.prepareUpstreamDial(target)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	rawUpConn, err := s.dialUpstreamWithRetryCtx(ctx, dialAddr, 15*time.Second)
+	if err != nil {
+		s.metrics.incUpstreamError(upstreamReasonDialFailed)
+		return nil, nil, nil, nil, fmt.Errorf("%w %s: %w", errUpstreamTCPDial, dialAddr, err)
+	}
+	return s.completeUpstreamSSHHandshake(rawUpConn, dialAddr, target, identity, shardIdx)
 }
 
 func (s *Server) registerConnTimer(
@@ -1825,6 +1875,18 @@ func (s *Server) bridgeConnections(
 	upConn ssh.Conn,
 	authCtx sessionAuthContext,
 ) {
+	s.bridgeConnectionsWithInitialSession(downConn, downChans, downReqs, up, upConn, authCtx, nil)
+}
+
+func (s *Server) bridgeConnectionsWithInitialSession(
+	downConn *ssh.ServerConn,
+	downChans <-chan ssh.NewChannel,
+	downReqs <-chan *ssh.Request,
+	up upstreamSessionOpener,
+	upConn ssh.Conn,
+	authCtx sessionAuthContext,
+	initialSess *preAcceptedSession,
+) {
 	var noMoreSessions atomic.Bool
 
 	touch, stopConnTimer := s.registerConnTimer(
@@ -1875,6 +1937,13 @@ func (s *Server) bridgeConnections(
 
 	sessionSem := make(chan struct{}, s.cfg.MaxSessionsPerConn)
 	var sessWG sync.WaitGroup
+	if initialSess != nil {
+		sessionSem <- struct{}{}
+		sessWG.Go(func() {
+			defer func() { <-sessionSem }()
+			s.handlePreAcceptedSessionChannel(downConn, upConn, initialSess, up, touch, authCtx)
+		})
+	}
 	for newCh := range downChans {
 		if noMoreSessions.Load() {
 			_ = newCh.Reject(ssh.Prohibited, "no more sessions permitted")
@@ -2018,6 +2087,84 @@ func (s *Server) handleSessionChannel(
 	bridgeSession(downCh, downChReqs, upCh, upChReqs, rec, s.logger, meta, &abortFn, touch)
 }
 
+func (s *Server) handlePreAcceptedSessionChannel(
+	downConn *ssh.ServerConn,
+	upConn ssh.Conn,
+	preSess *preAcceptedSession,
+	up upstreamSessionOpener,
+	touch func(),
+	authCtx sessionAuthContext,
+) {
+	username := downConn.User()
+	curTarget, reason, evalErr := s.authorizeAuthAttemptTarget(username, authCtx.clientIP, authCtx.keyDigest, authCtx.keyWire)
+	if evalErr != nil || (upConn != nil && authCtx.initialTarget.valid() && !authCtx.initialTarget.matches(curTarget)) {
+		if evalErr == nil {
+			reason = revokedReasonTargetChanged
+		}
+		s.logger.Info("Closing pre-accepted session channel after authorization or route change",
+			"user", username,
+			"clientIP", authCtx.clientIP.String(),
+			"backend", authCtx.initialTarget.backend,
+			"reason", reason)
+		if s.activeSessions == nil || s.activeSessions.remove(authCtx.shardIdx) {
+			if s.metrics != nil && s.metrics.RevokedSessions != nil {
+				s.metrics.RevokedSessions.Inc()
+			}
+		}
+		_ = preSess.downCh.Close()
+		_ = downConn.Close()
+		if upConn != nil {
+			_ = upConn.Close()
+		}
+		return
+	}
+
+	meta := SessionMetadata{
+		User:           username,
+		ClientIP:       authCtx.clientIP.String(),
+		Backend:        curTarget.backend,
+		BackendUser:    curTarget.backendUser,
+		KeyFingerprint: authCtx.keyFingerprint,
+		KeyType:        authCtx.keyType,
+	}
+	var abortFn atomic.Pointer[func()]
+	var rec *SessionRecorder
+	if s.audit != nil {
+		var err error
+		rec, err = s.audit.OpenSessionWithMeta(meta, func(writeErr error) {
+			s.metrics.AuditWriteErrors.Inc()
+			s.logger.Error("Audit recording write failed; terminating session fail-closed",
+				"user", username, "error", writeErr)
+			if fn := abortFn.Load(); fn != nil && *fn != nil {
+				(*fn)()
+			}
+		})
+		if err != nil {
+			s.logger.Error("Audit recording failed; closing pre-accepted session channel fail-closed",
+				"user", username, "error", err)
+			failPreAcceptedWakeSession(preSess, "session audit recording unavailable")
+			return
+		}
+		defer func() { _ = rec.Close() }()
+	}
+
+	upCh, upChReqs, release, err := up.openSession(curTarget)
+	if err != nil {
+		failPreAcceptedWakeSession(preSess, "failed to open upstream session channel")
+		return
+	}
+	defer release()
+
+	if touch != nil {
+		touch()
+	}
+
+	bridgeSessionWithBufferedReqs(
+		preSess.downCh, preSess.downChReqs, preSess.bufferedReqs,
+		upCh, upChReqs, rec, s.logger, meta, &abortFn, touch,
+	)
+}
+
 // sessionStartGate orders downstream exec/shell/subsystem SSH_MSG_CHANNEL_SUCCESS
 // replies ahead of upstream EOF/exit-status/CLOSE without ever holding a mutex
 // across blocking network I/O (eliminating bidirectional request deadlocks).
@@ -2085,6 +2232,21 @@ func bridgeSession(
 	abortFn *atomic.Pointer[func()],
 	touch func(),
 ) {
+	bridgeSessionWithBufferedReqs(downCh, downChReqs, nil, upCh, upChReqs, rec, logger, meta, abortFn, touch)
+}
+
+func bridgeSessionWithBufferedReqs(
+	downCh ssh.Channel,
+	downChReqs <-chan *ssh.Request,
+	bufferedReqs []bufferedSessionReq,
+	upCh ssh.Channel,
+	upChReqs <-chan *ssh.Request,
+	rec *SessionRecorder,
+	logger *slog.Logger,
+	meta SessionMetadata,
+	abortFn *atomic.Pointer[func()],
+	touch func(),
+) {
 	var closeDownOnce, closeUpOnce sync.Once
 	closeDown := func() { closeDownOnce.Do(func() { _ = downCh.Close() }) }
 	closeUp := func() { closeUpOnce.Do(func() { _ = upCh.Close() }) }
@@ -2123,7 +2285,9 @@ func bridgeSession(
 	go func() {
 		defer close(downReqsDone)
 		defer startGate.end()
-		forwardDownstreamSessionReqs(downChReqs, upCh, rec, logger, meta, &startGate, touch, abort)
+		if replayBufferedSessionReqs(bufferedReqs, upCh, rec, logger, meta, &startGate, touch, abort) {
+			forwardDownstreamSessionReqs(downChReqs, upCh, rec, logger, meta, &startGate, touch, abort)
+		}
 		// Client closed downstream channel; close upstream to unblock any stuck reads.
 		closeUp()
 	}()
@@ -2157,6 +2321,58 @@ func bridgeSession(
 	closeUp()
 	<-downReqsDone
 	stdinWG.Wait()
+}
+
+func replayBufferedSessionReqs(
+	buffered []bufferedSessionReq,
+	upCh ssh.Channel,
+	rec *SessionRecorder,
+	logger *slog.Logger,
+	meta SessionMetadata,
+	startGate *sessionStartGate,
+	touch func(),
+	abort func(),
+) bool {
+	for _, br := range buffered {
+		req := br.req
+		if !isAllowedDownstreamSessionReq(req.Type) {
+			if !br.replied && req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+			continue
+		}
+		if touch != nil {
+			touch()
+		}
+		isStartReq := isSessionStartReq(req.Type)
+		if isStartReq {
+			startGate.begin()
+		}
+		ok, err := upCh.SendRequest(req.Type, req.WantReply, req.Payload)
+		accepted := err == nil && (!req.WantReply || ok)
+		if recErr := auditSessionChannelReq(logger, rec, meta, req, accepted); recErr != nil {
+			if isStartReq {
+				startGate.end()
+			}
+			if !br.replied && req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+			if abort != nil {
+				abort()
+			}
+			return false
+		}
+		if !br.replied && req.WantReply {
+			_ = req.Reply(accepted, nil)
+		}
+		if isStartReq {
+			startGate.end()
+		}
+		if rec != nil && accepted {
+			recordWindowSizeFromReq(rec, req)
+		}
+	}
+	return true
 }
 
 func forwardDownstreamSessionReqs(
@@ -2323,8 +2539,8 @@ func isSessionStartReq(reqType string) bool {
 
 func isAllowedDownstreamSessionReq(reqType string) bool {
 	switch reqType {
-	case "pty-req", sshSessionReqShell, sshSessionReqExec, sshSessionReqSubsys,
-		"window-change", sshSessionReqEnv, "signal", "break", "xon-xoff":
+	case sshSessionReqPtyReq, sshSessionReqShell, sshSessionReqExec, sshSessionReqSubsys,
+		sshSessionReqWinChg, sshSessionReqEnv, "signal", "break", "xon-xoff":
 		return true
 	default:
 		// Explicitly blocks x11-req, auth-agent-req@openssh.com, and any unknown request.
@@ -2343,7 +2559,7 @@ func isAllowedUpstreamSessionReq(reqType string) bool {
 
 func recordWindowSizeFromReq(rec *SessionRecorder, req *ssh.Request) {
 	switch req.Type {
-	case "pty-req":
+	case sshSessionReqPtyReq:
 		var pty struct {
 			Term   string
 			Cols   uint32
@@ -2355,7 +2571,7 @@ func recordWindowSizeFromReq(rec *SessionRecorder, req *ssh.Request) {
 		if err := ssh.Unmarshal(req.Payload, &pty); err == nil {
 			rec.SetWindowSize(int(min(pty.Cols, maxTermDim)), int(min(pty.Rows, maxTermDim)))
 		}
-	case "window-change":
+	case sshSessionReqWinChg:
 		var win struct {
 			Cols   uint32
 			Rows   uint32
