@@ -115,6 +115,9 @@ type ServerConfig struct {
 	SecretSyncGrace              time.Duration
 	LoginGraceTime               time.Duration
 	UpstreamDialTimeout          time.Duration
+	AutoWakeURL                  string
+	AutoWakeToken                string
+	AutoWakeTimeout              time.Duration
 	ShutdownDrainTimeout         time.Duration
 	IdleTimeout                  time.Duration
 	MaxSessionDuration           time.Duration
@@ -410,6 +413,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	if cfg.UpstreamDialTimeout <= 0 {
 		cfg.UpstreamDialTimeout = defaultUpstreamDialTimeout
+	}
+	if cfg.AutoWakeTimeout <= 0 {
+		cfg.AutoWakeTimeout = 120 * time.Second
+	} else if cfg.AutoWakeTimeout > 300*time.Second {
+		cfg.AutoWakeTimeout = 300 * time.Second
 	}
 	if cfg.ShutdownDrainTimeout <= 0 {
 		cfg.ShutdownDrainTimeout = defaultShutdownDrainTimeout
@@ -1659,9 +1667,15 @@ func (s *Server) dialUpstream(
 	}
 
 	dialCtx, dialCancel := context.WithTimeout(s.hardCtx, s.cfg.UpstreamDialTimeout)
-	defer dialCancel()
-
 	rawUpConn, err := s.dialer.DialContext(dialCtx, "tcp", dialAddr)
+	dialCancel()
+	if err != nil && s.cfg.AutoWakeURL != "" && target.wakeTarget != "" {
+		if wakeErr := s.triggerAutoWake(target.wakeTarget); wakeErr != nil {
+			s.metrics.incUpstreamError(upstreamReasonDialFailed)
+			return nil, nil, nil, nil, fmt.Errorf("auto-wake upstream %s (%s): %w", dialAddr, target.wakeTarget, wakeErr)
+		}
+		rawUpConn, err = s.dialUpstreamWithRetry(dialAddr, 15*time.Second)
+	}
 	if err != nil {
 		s.metrics.incUpstreamError(upstreamReasonDialFailed)
 		return nil, nil, nil, nil, fmt.Errorf("dial upstream %s: %w", dialAddr, err)

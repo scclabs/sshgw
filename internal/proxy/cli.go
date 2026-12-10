@@ -138,6 +138,8 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 		wakeTimeout                  time.Duration
 		wakeMaxConcurrent            int
 		blockedUpstreamIPs           string
+		autoWakeURL                  string
+		autoWakeTimeout              time.Duration
 	)
 
 	fs.StringVar(&listenAddr, "listen-addr", ":2222", "SSH TCP listen address.")
@@ -151,6 +153,10 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 		"Maximum duration allowed for downstream SSH handshake and public-key authentication.")
 	fs.DurationVar(&upstreamDialTimeout, "upstream-dial-timeout", 10*time.Second,
 		"Maximum duration allowed for dialing and handshaking with an upstream SSH backend.")
+	fs.StringVar(&autoWakeURL, "auto-wake-url", "",
+		"Optional base HTTP(S) URL of the scale-to-zero wake service (e.g. http://devbox-wake.devbox-system.svc:8082).")
+	fs.DurationVar(&autoWakeTimeout, "auto-wake-timeout", 120*time.Second,
+		"Maximum duration to wait for an auto-wake request to report the backend Ready.")
 	fs.DurationVar(&shutdownDrainTimeout, "shutdown-drain-timeout", 290*time.Second,
 		"Maximum duration to drain active SSH sessions after SIGTERM/SIGINT.")
 	fs.DurationVar(&idleTimeout, "idle-timeout", 0,
@@ -301,6 +307,9 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 		IdentityKeyPath:              identityKeyPath,
 		LoginGraceTime:               loginGraceTime,
 		UpstreamDialTimeout:          upstreamDialTimeout,
+		AutoWakeURL:                  strings.TrimRight(strings.TrimSpace(autoWakeURL), "/"),
+		AutoWakeToken:                strings.TrimSpace(os.Getenv("SSHGW_AUTO_WAKE_TOKEN")),
+		AutoWakeTimeout:              autoWakeTimeout,
 		ShutdownDrainTimeout:         shutdownDrainTimeout,
 		IdleTimeout:                  idleTimeout,
 		MaxSessionDuration:           maxSessionDuration,

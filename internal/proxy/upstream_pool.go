@@ -52,6 +52,7 @@ type resolvedRouteTarget struct {
 	hostKeyAlgos      []string
 	resolvedClusterIP bool
 	expiresAtUnix     int64
+	wakeTarget        string
 
 	binShard *sshgateway.BinaryShard
 	binRef   sshgateway.BinaryRouteRef
@@ -98,6 +99,7 @@ func targetFromCompiledRoute(r *sshgateway.CompiledRoute) resolvedRouteTarget {
 		hostKeyWire:   r.HostKeyWire,
 		hostKeyDigest: dig,
 		hostKeyAlgos:  r.HostKeyAlgos,
+		wakeTarget:    r.WakeTarget,
 	}
 }
 
@@ -114,6 +116,7 @@ func targetFromBinaryShard(sh *sshgateway.BinaryShard, ref sshgateway.BinaryRout
 		hostKeyAlgos:      sh.HostKeyAlgorithms(ref),
 		resolvedClusterIP: sh.ResolvedClusterIP(ref),
 		expiresAtUnix:     sh.ExpiresAtUnix(ref),
+		wakeTarget:        sh.WakeTarget(ref),
 		binShard:          sh,
 		binRef:            ref,
 	}

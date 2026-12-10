@@ -584,6 +584,38 @@ type SSHGatewaySpec struct {
 	// Hyperscale partitioned sharding mode.
 	// +optional
 	Partition *SSHGatewayPartitionSpec `json:"partition,omitempty"`
+	// autoWake configures on-demand scale-to-zero auto-wake for routes annotated
+	// with devbox.scclabs.dev/auto-wake="true" or sshgw.scclabs.dev/auto-wake="true".
+	// +optional
+	AutoWake *SSHGatewayAutoWakeSpec `json:"autoWake,omitempty"`
+}
+
+// SSHGatewayAutoWakeSpec configures scale-to-zero auto-wake integration for
+// annotated SSHRoutes when dialing the backend fails after client authentication.
+type SSHGatewayAutoWakeSpec struct {
+	// enabled activates on-demand auto-wake on the sshgw proxy.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// url is the base HTTP(S) URL of the wake service (for example
+	// "http://devbox-wake.devbox-system.svc:8082"). The proxy calls
+	// POST <url>/wake/<namespace>/<backendName>?wait=true&timeout=<timeout>.
+	// +kubebuilder:validation:MaxLength=512
+	// +optional
+	URL string `json:"url,omitempty"`
+	// authTokenSecretName optionally names a Secret in the SSHGateway's namespace
+	// whose key holds the Bearer token sent to the wake service.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	AuthTokenSecretName string `json:"authTokenSecretName,omitempty"`
+	// authTokenSecretKey is the key within authTokenSecretName containing the
+	// Bearer token. Defaults to "token".
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	AuthTokenSecretKey string `json:"authTokenSecretKey,omitempty"`
+	// timeout bounds how long the proxy waits for the wake service to report the
+	// backend Ready (defaults to 120s, max 300s).
+	// +optional
+	Timeout *metav1.Duration `json:"timeout,omitempty"`
 }
 
 const (

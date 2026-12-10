@@ -80,6 +80,7 @@ type cachedRouteEntry struct {
 	routeUID         types.UID
 	routeGeneration  int64
 	routeRV          string
+	autoWake         bool
 	expired          bool
 	policyNextExpiry time.Time
 	admitted         bool
@@ -1123,8 +1124,16 @@ func routeCacheable(route *v1.SSHRoute) bool {
 	return route.Generation > 0 || route.ResourceVersion != ""
 }
 
+func routeAutoWakeEnabled(route *v1.SSHRoute) bool {
+	if route == nil || len(route.Annotations) == 0 {
+		return false
+	}
+	return route.Annotations["devbox.scclabs.dev/auto-wake"] == "true" ||
+		route.Annotations["sshgw.scclabs.dev/auto-wake"] == "true"
+}
+
 func routeCacheEntryMatches(entry *cachedRouteEntry, route *v1.SSHRoute) bool {
-	if entry.routeUID != route.UID {
+	if entry.routeUID != route.UID || entry.autoWake != routeAutoWakeEnabled(route) {
 		return false
 	}
 	if route.Generation > 0 {

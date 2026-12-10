@@ -1151,7 +1151,7 @@ func (r *SSHGatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&policyv1.PodDisruptionBudget{}, builder.WithPredicates(gatewayOwnedPDBPredicate())).
 		Owns(&networkingv1.NetworkPolicy{}, builder.WithPredicates(gatewayOwnedNetworkPolicyPredicate())).
 		Watches(&v1.SSHRoute{}, routeHandler,
-			builder.WithPredicates(generationOrDeletionPredicate())).
+			builder.WithPredicates(sshRouteWatchPredicate())).
 		Watches(&corev1.Service{}, serviceHandler,
 			builder.WithPredicates(serviceSpecChangedPredicate())).
 		Watches(&corev1.Secret{}, secretHandler,

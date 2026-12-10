@@ -405,7 +405,7 @@ func (r *SSHRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	b := ctrl.NewControllerManagedBy(mgr).
 		Named("sshroute").
 		WithOptions(controller.Options{MaxConcurrentReconciles: concurrency}).
-		For(&v1.SSHRoute{}, builder.WithPredicates(generationOrDeletionPredicate())).
+		For(&v1.SSHRoute{}, builder.WithPredicates(sshRouteWatchPredicate())).
 		Watches(&v1.SSHGateway{}, handler.EnqueueRequestsFromMapFunc(forGateway),
 			builder.WithPredicates(routeRelevantGatewayPredicate(r.GatewayNamespace))).
 		Watches(&v1.SSHRoute{}, conflicts,

@@ -83,6 +83,7 @@ type RouteEntry struct {
 	ExpiresAtUnix      int64
 	ResolvedClusterIP  bool
 	RequireHardwareKey bool
+	WakeTarget         string
 }
 
 // ShardOptions holds shard-0 gateway-level CIDR ACLs and optional per-IP
@@ -953,6 +954,7 @@ type CompiledRoute struct {
 	AccessPolicies     []*CompiledAccessPolicy
 	DenyAll            bool
 	RequireHardwareKey bool
+	WakeTarget         string
 }
 
 // CompiledShard is the validated, zero-retention compiled form of one
