@@ -150,6 +150,10 @@ type ServerConfig struct {
 	// It defaults to false (never exposed as a CLI flag) and is intended solely for
 	// unit tests dialing local mock sshd servers.
 	AllowLoopbackUpstream bool
+	// UpstreamDialContext optionally overrides upstream TCP dialing (never exposed
+	// as a CLI flag) after prepareUpstreamDial SSRF validation has already passed.
+	// Intended for full-stack integration tests that simulate Kubernetes ClusterIP DNAT.
+	UpstreamDialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 type activeSession struct {
@@ -1816,6 +1820,13 @@ func (s *Server) dialUpstream(
 	return s.dialUpstreamOpt(target, shardIdx, false)
 }
 
+func (s *Server) dialUpstreamTCP(ctx context.Context, dialAddr string) (net.Conn, error) {
+	if s.cfg.UpstreamDialContext != nil {
+		return s.cfg.UpstreamDialContext(ctx, "tcp", dialAddr)
+	}
+	return s.dialer.DialContext(ctx, "tcp", dialAddr)
+}
+
 func (s *Server) dialUpstreamOpt(
 	target resolvedRouteTarget,
 	shardIdx uint64,
@@ -1827,7 +1838,7 @@ func (s *Server) dialUpstreamOpt(
 	}
 
 	dialCtx, dialCancel := context.WithTimeout(s.hardCtx, s.cfg.UpstreamDialTimeout)
-	rawUpConn, err := s.dialer.DialContext(dialCtx, "tcp", dialAddr)
+	rawUpConn, err := s.dialUpstreamTCP(dialCtx, dialAddr)
 	dialCancel()
 	if err != nil {
 		if !suppressTCPDialMetric {

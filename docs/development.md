@@ -9,7 +9,9 @@ make verify-crd-sync                                   # 校验 charts/sshgw/tem
 make verify-proxy-deps                                 # 校验独立 cmd/sshgw-proxy 不依赖 k8s.io/prometheus/gRPC/OTel/zap
 make verify-doc-consistency                            # 校验文档/API GoDoc/Chart 版本/指标注册一致性
 make fmt vet lint                                      # 格式化、静态检查、标准 golangci-lint
-make test TEST_ARGS="-race"                            # 标准库 testing 单测与 envtest（支持 TEST_ARGS）
+make test TEST_ARGS="-race"                            # 标准库 testing 单测、envtest 与全栈真进程 E2E（支持 TEST_ARGS）
+make test-e2e-fullstack TEST_ARGS="-race -count=3"     # 独立运行全栈控制面 + sshgw-proxy 真进程 E2E 套件
+make test-e2e-cluster KUBECONTEXT=bz1-dev1             # 在指定开发集群中通过隔离临时命名空间运行非破坏性真集群 E2E 套件
 go test -run=^$ -bench=. -benchtime=1x ./pkg/sshgateway ./internal/proxy ./internal/controller  # 基准测试冒烟校验
 make run                                               # 本地运行控制器
 make helm-lint                                         # helm lint + 覆盖默认/单命名空间/可选参数组合的模板渲染校验
@@ -32,7 +34,8 @@ internal/naming/                资源名、标签、注解约定
 pkg/sshgateway/                 64 分片密钥缓存、统一路由校验（ValidateRouteRule）、O(1) DeltaBuilder、SSHGWBIN v1 + SSHGWLZ4 二进制分片与 Ed25519 SnapshotManifest（零集群/外部依赖）
 config/{crd,rbac,samples}/      生成的清单与示例 CR
 charts/sshgw/                   Helm Chart（单一部署真源）
-test/e2e/                       Kind 端到端测试（标准 testing，强校验 kind- 上下文）
+test/fullstack/                 全栈真进程 E2E 测试套件（envtest + 全控制器 + SnapshotServer + 真实 sshgw-proxy 子进程，涵盖正向、故障、重启与零残留回收）
+test/e2e/                       Kubernetes 集群 E2E 测试（e2e_test.go 强制 kind- 隔离集群；cluster_e2e_test.go 非破坏性开发集群验证）
 .ko.yaml                        ko 多平台构建与 DefaultGatewayImage -ldflags 注入配置
 .github/workflows/              CI 校验（ci.yml）与版本发布（release.yml）
 ```
