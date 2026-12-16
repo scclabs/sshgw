@@ -198,6 +198,7 @@ func TestFullStack_CoreLifecycleAndSSHRouting(t *testing.T) {
 	if wantEP := "ssh://alice@ssh.fullstack.local:2222"; accepted.Status.Endpoint != wantEP {
 		t.Fatalf("route Status.Endpoint = %q, want %q", accepted.Status.Endpoint, wantEP)
 	}
+	waitGatewayShardUsers(t, gwName, "alice", "alice-alt")
 
 	pfs := newProjectedGatewayFS(t, gwName)
 	pfs.syncAll(t)
@@ -523,6 +524,7 @@ func TestFullStack_CrossNamespaceGrantAndThreeLayerCIDR(t *testing.T) {
 		return sharedClient.Update(ctx, cur)
 	})
 	waitRouteAccepted(t, srcNS, "xns-route")
+	waitGatewayShardUsers(t, gwName, "xns-user")
 
 	pfs := newProjectedGatewayFS(t, gwName)
 	pfs.syncAll(t)
@@ -751,6 +753,7 @@ func TestFullStack_AutoWakeEndToEndAndTokenRotation(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = client.IgnoreNotFound(sharedClient.Delete(context.Background(), route)) })
 	waitRouteAccepted(t, tenantNS, "mybox-route")
+	waitGatewayShardUsers(t, gwName, "wake-user")
 
 	pfs := newProjectedGatewayFS(t, gwName)
 	pfs.autoWakeSecret = tokSecName
@@ -929,6 +932,7 @@ func TestFullStack_KeyRotationAndHyperscaleSnapshot(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = client.IgnoreNotFound(sharedClient.Delete(context.Background(), route)) })
 	waitRouteAccepted(t, tenantNS, "rot-route")
+	waitGatewayShardUsers(t, gwName, "rot-user")
 
 	pfs := newProjectedGatewayFS(t, gwName)
 	pfs.extraHostKey = extraSecName

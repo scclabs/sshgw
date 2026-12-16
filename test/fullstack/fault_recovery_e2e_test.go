@@ -281,6 +281,7 @@ func TestFullStack_InvalidInputsAndSecurityRejections(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = client.IgnoreNotFound(sharedClient.Delete(context.Background(), goodRoute)) })
 	waitRouteAccepted(t, tenantNS, "good-sec")
+	waitGatewayShardUsers(t, gwName, fsSecUserOK, "sec-badhk")
 
 	pfs := newProjectedGatewayFS(t, gwName)
 	pfs.syncAll(t)
@@ -461,6 +462,7 @@ func TestFullStack_ConcurrentConflictsAndLiveRevocation(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = client.IgnoreNotFound(sharedClient.Delete(context.Background(), routeB)) })
 	waitRouteConditionReason(t, nsB, "loser", v1.SSHConditionAccepted, v1.SSHReasonUsernameConflict)
+	waitGatewayShardUsers(t, gwName, "shared-login")
 
 	pfs := newProjectedGatewayFS(t, gwName)
 	pfs.syncAll(t)
@@ -641,6 +643,7 @@ func TestFullStack_DependencyTimeoutsAndClientDisconnects(t *testing.T) {
 		cancelOnce.Do(func() { close(wakeCanceled) })
 	}))
 	defer wakeSrv.Close()
+	waitGatewayShardUsers(t, gwName, "dead-user", "wakefail-user", "live-user")
 
 	pfs := newProjectedGatewayFS(t, gwName)
 	pfs.syncAll(t)
@@ -760,6 +763,7 @@ func TestFullStack_ProcessRestartsAndTamperSelfHealing(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = client.IgnoreNotFound(sharedClient.Delete(context.Background(), route)) })
 	waitRouteAccepted(t, tenantNS, "rst-route")
+	waitGatewayShardUsers(t, gwName, "rst-user")
 
 	pfs := newProjectedGatewayFS(t, gwName)
 	pfs.syncAll(t)

@@ -624,6 +624,55 @@ func (p *projectedGatewayFS) syncAll(t *testing.T) {
 	}
 }
 
+func waitGatewayShardUsers(t *testing.T, gwName string, usernames ...string) {
+	t.Helper()
+	eventually(t, func() error {
+		ctx := context.Background()
+		found := make(map[string]bool, len(usernames))
+		for i := range sshgateway.MaxConfigShards {
+			cm := &corev1.ConfigMap{}
+			key := types.NamespacedName{
+				Namespace: fsGatewayNS,
+				Name:      naming.SSHGatewayConfigShardName(gwName, i),
+			}
+			if err := sharedClient.Get(ctx, key, cm); err != nil {
+				if apierrors.IsNotFound(err) {
+					if i == 0 {
+						return err
+					}
+					break
+				}
+				return err
+			}
+			raw := cm.BinaryData[sshgateway.RouteShardFileName(i)]
+			if len(raw) == 0 {
+				continue
+			}
+			uncompressed, err := sshgateway.DecompressShardEnvelope(raw)
+			if err != nil {
+				return err
+			}
+			bs, err := sshgateway.OpenBinaryShard(uncompressed)
+			if err != nil {
+				return err
+			}
+			for _, u := range usernames {
+				if !found[u] {
+					if _, ok := bs.LookupUser(u); ok {
+						found[u] = true
+					}
+				}
+			}
+		}
+		for _, u := range usernames {
+			if !found[u] {
+				return fmt.Errorf("gateway %s shard ConfigMaps missing user %q", gwName, u)
+			}
+		}
+		return nil
+	})
+}
+
 func (p *projectedGatewayFS) trySyncAll() error {
 	ctx := context.Background()
 	if err := p.syncConfigShards(ctx); err != nil {
