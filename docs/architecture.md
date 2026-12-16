@@ -46,8 +46,9 @@ Deployment sshgw-<gateway>  (sshgw-proxy: 零 k8s 依赖独立原生 Go SSH 代�
 | `Service` | `sshgw-<gateway>-metrics` | `metrics.enabled=true` | 内部 `ClusterIP` Service（绝不走公网 LB），带标签 `app.kubernetes.io/component: ssh-gateway-metrics`，暴露 `metrics` 端口（默认 `9000`）。 |
 | `ConfigMap` | `sshgw-<gateway>` 及 `sshgw-<gateway>-shard-1..N-1` | `Standard` 模式（按需 2 的幂次分片） | 承载 `SSHGWBIN v1`（`SSHGWLZ4` 压缩）零拷贝二进制分片或紧凑路由分片（分片 0 含网关级元数据、限流参数及分片 0 路由），单分片上限 `768 KiB`，最多 `32` 分片，带标签 `sshgw.scclabs.dev/config-shard` 与摘要注解 `sshgw.scclabs.dev/config-hash`。`Hyperscale` 模式由控制器提供 Ed25519 签名二进制增量快照流并配合 `spec.partition` 分区裁剪。 |
 | `Secret` | `sshgw-<gateway>-hostkey` | 始终 | 键 `ssh_host_ed25519_key`，网关自身的 ed25519 主机密钥，带 `sshgw.scclabs.dev/ssh-gateway: <gateway>` 标签，**仅在首次创建时生成**（绝不自动覆盖已有密钥，保留原有 Finalizers 与扩展键）；挂载至 `/etc/sshgw/hostkeys`，配置 `extraHostKeySecretName` 时自动加载全部 `ssh_host_*` 多算法主机密钥。 |
+| `ConfigMap` | `sshgw-trusted-keys` | 始终（共享） | 同步发布 `sshgw-identity` 的 `ssh-publickey` 与 `authorized-publickeys`（纯公钥），便于工作负载控制器在不读取 `Secret` 的前提下向后端注入网关信任公钥。 |
 | `PodDisruptionBudget` | `sshgw-<gateway>` | `podDisruptionBudget.enabled=true`，或未配置 `podDisruptionBudget` 且 `replicas > 1` | 保护多副本网关免受非预期驱逐；未指定阈值时默认 `minAvailable: 1`。单副本（`replicas <= 1`）未显式启用时不自动创建，避免阻塞节点 `kubectl drain`。 |
-| `NetworkPolicy` | `sshgw-<gateway>` | `networkPolicy.enabled=true` | 入站放行 SSH 监听端口、专用 HTTP 探针端口（默认 `18081`）及启用 `metrics` 时的指标端口（空 `metricsIngressFrom` 默认仅放行网关命名空间）；出站始终放行 DNS（TCP/UDP `53` 与 `5353`，兼容 CoreDNS 与 NodeLocal DNSCache），未配置 `egressTo` 时仅放行当前已规划的后端命名空间（不按 Service 端口过滤以兼容 post-DNAT CNI 的 Pod `targetPort`，绝不生成全集群通配出站），配置 `egressTo` 时以自定义目标替换默认后端出站规则。 |
+| `NetworkPolicy` | `sshgw-<gateway>` | `networkPolicy.enabled=true` | 入站放行 SSH 监听端口、专用 HTTP 探针端口（默认 `18081`）及启用 `metrics` 时的指标端口（空 `metricsIngressFrom` 默认仅放行网关命名空间）；出站始终放行 DNS（TCP/UDP `53` 与 `5353`，兼容 CoreDNS 与 NodeLocal DNSCache），未配置 `egressTo` 时仅放行当前已规划的后端命名空间以及可选 `Hyperscale` 快照端点与 `spec.autoWake.url` 服务命名空间/端口（后端不按 Service 端口过滤以兼容 post-DNAT CNI 的 Pod `targetPort`，绝不生成全集群通配出站），配置 `egressTo` 时以自定义目标替换默认后端出站规则。 |
 
 ### 安全加固与自研原生 Go SSH 代理引擎（`internal/proxy`）
 
@@ -80,7 +81,7 @@ Deployment sshgw-<gateway>  (sshgw-proxy: 零 k8s 依赖独立原生 Go SSH 代�
 
 ### 网关身份密钥 `sshgw-identity` 与信任边界
 
-网关命名空间内共享的身份 Secret `sshgw-identity`（不属于任何单个 `SSHGateway`）用于网关登录所有后端 `sshd`，**正常调谐绝不会重新生成已有密钥**（保留外部 Finalizers 与自定义键；若旧版 Secret 缺少 `authorized-publickeys` 会在不动私钥的前提下自动补齐；若现有私钥损坏则显式报错并置 `Programmed=False`）：
+网关命名空间内共享的身份 Secret `sshgw-identity`（不属于任何单个 `SSHGateway`）用于网关登录所有后端 `sshd`，控制器同时将其纯公钥镜像同步到同命名空间只读 `ConfigMap` `sshgw-trusted-keys`（含 `ssh-publickey` 与 `authorized-publickeys`，带外修改或误删自动自愈），**正常调谐绝不会重新生成已有密钥**（保留外部 Finalizers 与自定义键；若旧版 Secret 缺少 `authorized-publickeys` 会在不动私钥的前提下自动补齐；若现有私钥损坏则显式报错并置 `Programmed=False`）：
 
 | 键 / 注解 | 说明 |
 | --- | --- |

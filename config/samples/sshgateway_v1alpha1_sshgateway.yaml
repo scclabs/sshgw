@@ -50,7 +50,16 @@ spec:
   # logLevel: info
   # loginGraceTime: 10s
   # idleTimeout: 15m
+  # maxSessionDuration: 8h
+  # maxConcurrentSessionsPerUser: 16
+  # requireHardwareKey: false       # Require FIDO2/U2F sk-ssh-ed25519 / sk-ecdsa keys
   # upstreamDialTimeout: 10s        # 1s..60s (default 10s)
+  # autoWake:                       # Optional on-demand wakeup for suspended backends
+  #   enabled: true
+  #   url: http://devbox-wake.devbox-system.svc:8082
+  #   authTokenSecretName: devbox-wake-token
+  #   authTokenSecretKey: token
+  #   timeout: 150s
   # bannerText: "Authorized access only.\n"
   # allowedCIDRs:
   #   - 203.0.113.0/24

@@ -22,9 +22,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -54,9 +56,12 @@ const (
 )
 
 type publishedGatewaySnapshot struct {
-	manifest     *sshgateway.SnapshotManifest
-	manifestJSON []byte
-	shards       map[int][]byte
+	manifest       *sshgateway.SnapshotManifest
+	manifestJSON   []byte
+	shards         map[int][]byte
+	shardDigests   map[int]string
+	partitionIndex int
+	partitionCount int
 }
 
 // SnapshotTokenReviewer validates a presented Bearer token for /v1/gateways/* requests.
@@ -71,6 +76,7 @@ type SnapshotServerOptions struct {
 	APIReader     client.Reader
 	Namespace     string
 	AuthToken     string
+	AuthTokenFile string
 	TokenReviewer SnapshotTokenReviewer
 	TLSCertFile   string
 	TLSKeyFile    string
@@ -85,6 +91,7 @@ type SnapshotServer struct {
 	apiReader     client.Reader
 	namespace     string
 	authTokenHash [32]byte
+	authTokenFile string
 	hasAuthToken  bool
 	tokenReviewer SnapshotTokenReviewer
 	tlsCertFile   string
@@ -98,7 +105,7 @@ type SnapshotServer struct {
 	epoch     uint64
 
 	mu       sync.RWMutex
-	revs     map[string]uint32
+	revs     map[string]uint64
 	gateways map[string]*publishedGatewaySnapshot
 }
 
@@ -133,10 +140,22 @@ func NewSnapshotServerWithOptions(opts SnapshotServerOptions) (*SnapshotServer, 
 		tlsCertFile:   tlsCert,
 		tlsKeyFile:    tlsKey,
 		epoch:         opts.Epoch,
-		revs:          make(map[string]uint32),
+		revs:          make(map[string]uint64),
 		gateways:      make(map[string]*publishedGatewaySnapshot),
 	}
-	if tok := strings.TrimSpace(opts.AuthToken); tok != "" {
+	if tokenFile := strings.TrimSpace(opts.AuthTokenFile); tokenFile != "" {
+		raw, readErr := os.ReadFile(tokenFile)
+		if readErr != nil {
+			return nil, fmt.Errorf("snapshot server: read auth token file: %w", readErr)
+		}
+		tok := strings.TrimSpace(string(raw))
+		if tok == "" {
+			return nil, errors.New("snapshot server: auth token file must not be empty")
+		}
+		srv.authTokenFile = tokenFile
+		srv.authTokenHash = sha256.Sum256([]byte(tok))
+		srv.hasAuthToken = true
+	} else if tok := strings.TrimSpace(opts.AuthToken); tok != "" {
 		srv.authTokenHash = sha256.Sum256([]byte(tok))
 		srv.hasAuthToken = true
 	}
@@ -318,7 +337,57 @@ func (s *SnapshotServer) NextGeneration(gatewayName string) uint64 {
 	rev := s.revs[gatewayName] + 1
 	s.revs[gatewayName] = rev
 	s.mu.Unlock()
-	return (epoch << 32) | uint64(rev)
+	const maxLow32 = uint64(^uint32(0))
+	if rev > maxLow32 {
+		epoch += rev >> 32
+		rev &= maxLow32
+	}
+	return (epoch << 32) | rev
+}
+
+// PublishPlannedShards publishes shards for gatewayName only when shard digests
+// or partition assignments changed since the last published snapshot, avoiding
+// redundant shard materialization and generation churn on status-only reconciles.
+func (s *SnapshotServer) PublishPlannedShards(
+	gatewayName string,
+	partitionIndex, partitionCount int,
+	shards []plannedShard,
+) error {
+	if s == nil {
+		return errors.New("snapshot server: nil server")
+	}
+	digests := make(map[int]string, len(shards))
+	for i := range shards {
+		digests[shards[i].Index] = shards[i].DataDigest
+	}
+
+	s.mu.RLock()
+	prev := s.gateways[gatewayName]
+	unchanged := prev != nil &&
+		prev.partitionIndex == partitionIndex &&
+		prev.partitionCount == partitionCount &&
+		len(prev.shardDigests) > 0 &&
+		maps.Equal(prev.shardDigests, digests)
+	s.mu.RUnlock()
+	if unchanged {
+		return nil
+	}
+
+	payloads := make(map[int][]byte, len(shards))
+	counts := make(map[int]int, len(shards))
+	for i := range shards {
+		data, err := shards[i].Materialize()
+		if err != nil {
+			return err
+		}
+		payloads[shards[i].Index] = data
+		counts[shards[i].Index] = shards[i].RouteCount
+	}
+	gen := s.NextGeneration(gatewayName)
+	if _, err := s.publishWithDigests(gatewayName, gen, partitionIndex, partitionCount, len(shards), payloads, counts, digests); err != nil {
+		return err
+	}
+	return nil
 }
 
 // BindAddress returns the configured listen address.
@@ -368,9 +437,9 @@ func (s *SnapshotServer) AdvertiseURL(gwNS, gwName string) string {
 			host = defaultSnapshotSvcName
 		}
 	}
-	scheme := "http"
+	scheme := schemeHTTP
 	if s.tlsCertFile != "" && s.tlsKeyFile != "" {
-		scheme = "https"
+		scheme = schemeHTTPS
 	}
 	return fmt.Sprintf("%s://%s/v1/gateways/%s/manifest", scheme, net.JoinHostPort(host, port), gwName)
 }
@@ -382,6 +451,17 @@ func (s *SnapshotServer) Publish(
 	partitionIndex, partitionCount, shardCount int,
 	shards map[int][]byte,
 	routeCounts map[int]int,
+) (*sshgateway.SnapshotManifest, error) {
+	return s.publishWithDigests(gatewayName, gen, partitionIndex, partitionCount, shardCount, shards, routeCounts, nil)
+}
+
+func (s *SnapshotServer) publishWithDigests(
+	gatewayName string,
+	gen uint64,
+	partitionIndex, partitionCount, shardCount int,
+	shards map[int][]byte,
+	routeCounts map[int]int,
+	shardDigests map[int]string,
 ) (*sshgateway.SnapshotManifest, error) {
 	if s == nil {
 		return nil, errors.New("snapshot server: nil server")
@@ -422,9 +502,12 @@ func (s *SnapshotServer) Publish(
 
 	s.mu.Lock()
 	s.gateways[gatewayName] = &publishedGatewaySnapshot{
-		manifest:     manifest,
-		manifestJSON: manifestJSON,
-		shards:       copied,
+		manifest:       manifest,
+		manifestJSON:   manifestJSON,
+		shards:         copied,
+		shardDigests:   maps.Clone(shardDigests),
+		partitionIndex: partitionIndex,
+		partitionCount: partitionCount,
 	}
 	s.mu.Unlock()
 	return manifest, nil
@@ -469,8 +552,9 @@ func (s *SnapshotServer) authenticateRequest(r *http.Request) (int, bool) {
 		return http.StatusUnauthorized, false
 	}
 	if s.hasAuthToken {
+		wantHash := s.currentAuthTokenHash()
 		gotHash := sha256.Sum256([]byte(token))
-		if subtle.ConstantTimeCompare(gotHash[:], s.authTokenHash[:]) == 1 {
+		if subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) == 1 {
 			return http.StatusOK, true
 		}
 	}
@@ -539,6 +623,17 @@ func (s *SnapshotServer) handleGatewayPath(w http.ResponseWriter, r *http.Reques
 	http.NotFound(w, r)
 }
 
+func (s *SnapshotServer) currentAuthTokenHash() [32]byte {
+	if s.authTokenFile != "" {
+		if raw, err := os.ReadFile(s.authTokenFile); err == nil {
+			if tok := strings.TrimSpace(string(raw)); tok != "" {
+				return sha256.Sum256([]byte(tok))
+			}
+		}
+	}
+	return s.authTokenHash
+}
+
 // NeedLeaderElection returns true so only the active leader replica loads the
 // persisted signing key, increments the monotonic epoch, and serves snapshots.
 func (s *SnapshotServer) NeedLeaderElection() bool {
@@ -568,7 +663,23 @@ func (s *SnapshotServer) Start(ctx context.Context) error {
 	go func() {
 		var serveErr error
 		if s.tlsCertFile != "" && s.tlsKeyFile != "" {
-			serveErr = srv.ServeTLS(ln, s.tlsCertFile, s.tlsKeyFile)
+			if _, loadErr := tls.LoadX509KeyPair(s.tlsCertFile, s.tlsKeyFile); loadErr != nil {
+				errCh <- loadErr
+				close(errCh)
+				return
+			}
+			srv.TLSConfig = &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				NextProtos: []string{"http/1.1"},
+				GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+					cert, certErr := tls.LoadX509KeyPair(s.tlsCertFile, s.tlsKeyFile)
+					if certErr != nil {
+						return nil, certErr
+					}
+					return &cert, nil
+				},
+			}
+			serveErr = srv.ServeTLS(ln, "", "")
 		} else {
 			serveErr = srv.Serve(ln)
 		}

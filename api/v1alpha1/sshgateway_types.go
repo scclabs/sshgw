@@ -543,7 +543,7 @@ type SSHGatewaySpec struct {
 	NetworkPolicy *SSHGatewayNetworkPolicySpec `json:"networkPolicy,omitempty"`
 	// extraHostKeySecretName names an additional Secret in the gateway namespace
 	// holding a private host key (under ssh_host_ecdsa_key, ssh_host_rsa_key, or
-	// fallback ssh_host_ed25519_key) of a different algorithm (e.g. ECDSA or RSA)
+	// fallback ssh_host_key) of a different algorithm (e.g. ECDSA or RSA)
 	// to serve alongside the primary Ed25519 host key. Ed25519 keys are rejected
 	// to prevent overwriting the primary host key.
 	// +kubebuilder:validation:MaxLength=253
@@ -592,6 +592,8 @@ type SSHGatewaySpec struct {
 
 // SSHGatewayAutoWakeSpec configures scale-to-zero auto-wake integration for
 // annotated SSHRoutes when dialing the backend fails after client authentication.
+// +kubebuilder:validation:XValidation:rule="!(has(self.enabled) && self.enabled) || (has(self.url) && size(self.url) > 0 && (self.url.startsWith('http://') || self.url.startsWith('https://')))",message="url must be a non-empty http:// or https:// URL when autoWake is enabled"
+// +kubebuilder:validation:XValidation:rule="!has(self.timeout) || (duration(self.timeout) >= duration('1s') && duration(self.timeout) <= duration('300s'))",message="autoWake.timeout must be between 1s and 300s"
 type SSHGatewayAutoWakeSpec struct {
 	// enabled activates on-demand auto-wake on the sshgw proxy.
 	// +optional
@@ -638,8 +640,8 @@ type SSHGatewayPartitionSpec struct {
 }
 
 // SSHGatewayConnectionLimitsSpec configures per-pod sshgw proxy concurrency caps.
-// +kubebuilder:validation:XValidation:rule="!has(self.maxUnauthConnections) || !has(self.maxConnections) || self.maxUnauthConnections <= self.maxConnections",message="maxUnauthConnections must not exceed maxConnections"
-// +kubebuilder:validation:XValidation:rule="!has(self.maxUnauthPerIP) || !has(self.maxUnauthConnections) || self.maxUnauthPerIP <= self.maxUnauthConnections",message="maxUnauthPerIP must not exceed maxUnauthConnections"
+// +kubebuilder:validation:XValidation:rule="!has(self.maxUnauthConnections) || self.maxUnauthConnections <= (has(self.maxConnections) ? self.maxConnections : 4096)",message="maxUnauthConnections must not exceed maxConnections"
+// +kubebuilder:validation:XValidation:rule="!has(self.maxUnauthPerIP) || self.maxUnauthPerIP <= (has(self.maxUnauthConnections) ? self.maxUnauthConnections : (has(self.maxConnections) && self.maxConnections < 512 ? self.maxConnections : 512))",message="maxUnauthPerIP must not exceed maxUnauthConnections"
 type SSHGatewayConnectionLimitsSpec struct {
 	// maxConnections caps concurrent downstream TCP connections per pod.
 	// Defaults to 4096.

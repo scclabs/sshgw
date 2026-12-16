@@ -38,6 +38,8 @@ type darwinWatchEntry struct {
 	path  string
 	mask  watchMask
 	isDir bool
+	dev   uint64
+	ino   uint64
 }
 
 type dirWatcher struct {
@@ -131,9 +133,12 @@ func (w *dirWatcher) syncWatches() {
 	for pathKey, fd := range w.pathToFD {
 		if entry, keep := desired[pathKey]; keep {
 			old := w.fdInfo[fd]
-			old.mask = entry.mask
-			w.fdInfo[fd] = old
-			continue
+			var st unix.Stat_t
+			if unix.Stat(pathKey, &st) == nil && uint64(st.Dev) == old.dev && st.Ino == old.ino {
+				old.mask = entry.mask
+				w.fdInfo[fd] = old
+				continue
+			}
 		}
 		w.removeFD(fd, pathKey)
 	}
@@ -190,6 +195,13 @@ func (w *dirWatcher) addPathWatch(pathKey string, entry darwinWatchEntry) {
 	if err != nil {
 		return
 	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return
+	}
+	entry.dev = uint64(st.Dev)
+	entry.ino = st.Ino
 	var reg [1]unix.Kevent_t
 	reg[0] = unix.Kevent_t{
 		Ident:  uint64(fd),
@@ -251,7 +263,10 @@ func (w *dirWatcher) wait(timeout time.Duration) (watchMask, bool, error) {
 		fd := int(ev.Ident)
 		if entry, ok := w.fdInfo[fd]; ok {
 			outMask |= entry.mask
-			if entry.isDir || (ev.Fflags&(unix.NOTE_DELETE|unix.NOTE_RENAME|unix.NOTE_LINK)) != 0 {
+			if !entry.isDir && (ev.Fflags&(unix.NOTE_DELETE|unix.NOTE_RENAME)) != 0 {
+				w.removeFD(fd, entry.path)
+				needSync = true
+			} else if entry.isDir || (ev.Fflags&(unix.NOTE_DELETE|unix.NOTE_RENAME|unix.NOTE_LINK)) != 0 {
 				needSync = true
 			}
 		} else {

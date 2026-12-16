@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,7 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -17,11 +20,17 @@ import (
 )
 
 const (
+	// DefaultAutoWakeMaxConcurrent bounds concurrent distinct in-flight auto-wake HTTP calls.
+	DefaultAutoWakeMaxConcurrent = 64
+
+	maxAutoWakeTimeout       = 300 * time.Second
+	maxAutoWakeTokenBytes    = 4096
 	wakeHTTPClientGrace      = 10 * time.Second
 	wakeMaxErrorBody         = 1024
 	wakeMaxUserMessageLen    = 256
 	wakeSessionAcceptTimeout = time.Second
 	wakeReqCollectTimeout    = 250 * time.Millisecond
+	wakeStderrWriteTimeout   = 2 * time.Second
 	wakeMaxBufferedReqs      = 32
 )
 
@@ -36,11 +45,12 @@ type wakeAPIErrorResponse struct {
 }
 
 type autoWakeError struct {
-	StatusCode int
-	Target     string
-	Phase      string
-	Message    string
-	Err        error
+	StatusCode  int
+	Target      string
+	Phase       string
+	Message     string
+	FromJSONAPI bool
+	Err         error
 }
 
 func (e *autoWakeError) Error() string {
@@ -58,16 +68,25 @@ func (e *autoWakeError) Unwrap() error {
 }
 
 func (e *autoWakeError) UserMessage() string {
-	if msg := sanitizeTerminalMessage(e.Message); msg != "" {
-		return msg
+	if e.FromJSONAPI {
+		if msg := sanitizeTerminalMessage(e.Message); msg != "" {
+			return msg
+		}
+	}
+	if e.StatusCode >= 400 && e.StatusCode < 500 {
+		if msg := sanitizeTerminalMessage(e.Message); msg != "" && !strings.HasPrefix(msg, "<") {
+			return msg
+		}
 	}
 	if e.StatusCode > 0 {
 		return fmt.Sprintf("auto-wake failed (HTTP %d)", e.StatusCode)
 	}
-	if e.Err != nil {
-		return sanitizeTerminalMessage(fmt.Sprintf("auto-wake request failed: %v", e.Err))
+	if e.Message != "" && e.Err == nil {
+		if msg := sanitizeTerminalMessage(e.Message); msg != "" {
+			return msg
+		}
 	}
-	return "auto-wake failed"
+	return "auto-wake request failed; please retry"
 }
 
 func sanitizeTerminalMessage(s string) string {
@@ -95,6 +114,143 @@ func sanitizeTerminalMessage(s string) string {
 	return strings.TrimSpace(b.String())
 }
 
+func isValidWakeDNSLabel(s string) bool {
+	if len(s) == 0 || len(s) > 63 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if isAlphaNum {
+			continue
+		}
+		if c == '-' && i > 0 && i < len(s)-1 {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func readBearerTokenFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, maxAutoWakeTokenBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > maxAutoWakeTokenBytes {
+		return "", fmt.Errorf("token file exceeds %d bytes", maxAutoWakeTokenBytes)
+	}
+	if bytes.Contains(raw, []byte("-----BEGIN ")) && bytes.Contains(raw, []byte("PRIVATE KEY")) {
+		return "", errors.New("token file must not contain a PEM private key")
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if strings.ContainsAny(trimmed, "\r\n") {
+		return "", errors.New("token file must contain a single-line Bearer token")
+	}
+	return trimmed, nil
+}
+
+type autoWakeInflightCall struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	err     error
+}
+
+type autoWakeFlightGroup struct {
+	mu    sync.Mutex
+	calls map[string]*autoWakeInflightCall
+}
+
+func (g *autoWakeFlightGroup) do(
+	callerCtx, rootCtx context.Context,
+	key string,
+	fn func(context.Context) error,
+) error {
+	if callerCtx == nil {
+		callerCtx = context.Background()
+	}
+	if err := callerCtx.Err(); err != nil {
+		return err
+	}
+	if rootCtx == nil {
+		rootCtx = context.Background()
+	}
+
+	g.mu.Lock()
+	if g.calls == nil {
+		g.calls = make(map[string]*autoWakeInflightCall)
+	}
+	call, shared := g.calls[key]
+	if !shared {
+		callCtx, cancel := context.WithCancel(rootCtx)
+		call = &autoWakeInflightCall{
+			done:    make(chan struct{}),
+			cancel:  cancel,
+			waiters: 1,
+		}
+		g.calls[key] = call
+		g.mu.Unlock()
+
+		go func() {
+			defer cancel()
+			call.err = fn(callCtx)
+			g.mu.Lock()
+			delete(g.calls, key)
+			g.mu.Unlock()
+			close(call.done)
+		}()
+	} else {
+		call.waiters++
+		g.mu.Unlock()
+	}
+
+	select {
+	case <-call.done:
+		return call.err
+	case <-callerCtx.Done():
+		g.mu.Lock()
+		call.waiters--
+		remaining := call.waiters
+		g.mu.Unlock()
+		if remaining <= 0 {
+			call.cancel()
+		}
+		return callerCtx.Err()
+	}
+}
+
+func (s *Server) resolveAutoWakeToken() string {
+	if path := strings.TrimSpace(s.cfg.AutoWakeTokenFile); path != "" {
+		if tok, err := readBearerTokenFile(path); err == nil {
+			return tok
+		}
+	}
+	return strings.TrimSpace(s.cfg.AutoWakeToken)
+}
+
+func (s *Server) getAutoWakeHTTPClient() *http.Client {
+	if s.autoWakeClient != nil {
+		return s.autoWakeClient
+	}
+	return &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("auto-wake HTTP redirects are not permitted")
+		},
+		Transport: &http.Transport{
+			Proxy:               nil,
+			DialContext:         s.dialer.DialContext,
+			MaxIdleConnsPerHost: 16,
+			IdleConnTimeout:     30 * time.Second,
+		},
+	}
+}
+
 func (s *Server) triggerAutoWake(wakeTarget string) error {
 	return s.triggerAutoWakeCtx(s.hardCtx, wakeTarget)
 }
@@ -104,34 +260,75 @@ func (s *Server) triggerAutoWakeCtx(parentCtx context.Context, wakeTarget string
 	if baseURL == "" {
 		return &autoWakeError{Target: wakeTarget, Message: "auto-wake url is not configured"}
 	}
+	parsedBase, err := url.Parse(baseURL)
+	if err != nil || (parsedBase.Scheme != schemeHTTP && parsedBase.Scheme != schemeHTTPS) ||
+		parsedBase.Host == "" || parsedBase.User != nil || parsedBase.RawQuery != "" || parsedBase.Fragment != "" {
+		return &autoWakeError{Target: wakeTarget, Message: "invalid auto-wake base url"}
+	}
+
 	ns, name, ok := strings.Cut(strings.TrimSpace(wakeTarget), "/")
-	if !ok || ns == "" || name == "" || strings.Contains(name, "/") {
-		return &autoWakeError{Target: wakeTarget, Message: fmt.Sprintf("invalid auto-wake target %q", wakeTarget)}
+	if !ok || !isValidWakeDNSLabel(ns) || !isValidWakeDNSLabel(name) {
+		return &autoWakeError{Target: wakeTarget, Message: "invalid auto-wake target"}
+	}
+
+	canonicalTarget := ns + "/" + name
+	rootCtx := s.hardCtx
+	if rootCtx == nil {
+		rootCtx = context.Background()
+	}
+	if parentCtx == nil {
+		parentCtx = rootCtx
+	}
+
+	return s.autoWakeFlights.do(parentCtx, rootCtx, canonicalTarget, func(callCtx context.Context) error {
+		return s.executeAutoWakeHTTP(callCtx, parsedBase, ns, name, canonicalTarget)
+	})
+}
+
+func (s *Server) executeAutoWakeHTTP(
+	parentCtx context.Context,
+	parsedBase *url.URL,
+	ns, name, wakeTarget string,
+) error {
+	if s.autoWakeSem != nil {
+		select {
+		case s.autoWakeSem <- struct{}{}:
+			defer func() { <-s.autoWakeSem }()
+		default:
+			return &autoWakeError{
+				StatusCode:  http.StatusTooManyRequests,
+				Target:      wakeTarget,
+				Message:     "too many concurrent auto-wake requests; please retry shortly",
+				FromJSONAPI: true,
+			}
+		}
 	}
 
 	timeout := s.cfg.AutoWakeTimeout
 	if timeout <= 0 {
 		timeout = 120 * time.Second
+	} else if timeout > maxAutoWakeTimeout {
+		timeout = maxAutoWakeTimeout
 	}
-	endpoint := fmt.Sprintf("%s/wake/%s/%s?wait=true&timeout=%s",
-		baseURL, url.PathEscape(ns), url.PathEscape(name), url.QueryEscape(timeout.String()))
 
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
+	targetURL := parsedBase.JoinPath("wake", ns, name)
+	q := url.Values{}
+	q.Set("wait", "true")
+	q.Set("timeout", timeout.String())
+	targetURL.RawQuery = q.Encode()
+
 	ctx, cancel := context.WithTimeout(parentCtx, timeout+wakeHTTPClientGrace)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL.String(), nil)
 	if err != nil {
 		return &autoWakeError{Target: wakeTarget, Err: fmt.Errorf("build auto-wake request: %w", err)}
 	}
-	if tok := strings.TrimSpace(s.cfg.AutoWakeToken); tok != "" {
+	if tok := s.resolveAutoWakeToken(); tok != "" && !strings.ContainsAny(tok, "\r\n") {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
-	client := &http.Client{Timeout: timeout + wakeHTTPClientGrace}
-	resp, err := client.Do(req)
+	resp, err := s.getAutoWakeHTTPClient().Do(req)
 	if err != nil {
 		return &autoWakeError{Target: wakeTarget, Err: fmt.Errorf("call auto-wake endpoint: %w", err)}
 	}
@@ -139,7 +336,9 @@ func (s *Server) triggerAutoWakeCtx(parentCtx context.Context, wakeTarget string
 
 	if resp.StatusCode == http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, wakeMaxErrorBody))
-		s.logger.Info("Woke stopped backend via auto-wake", "target", wakeTarget)
+		if s.logger != nil {
+			s.logger.Info("Woke stopped backend via auto-wake", "target", wakeTarget)
+		}
 		return nil
 	}
 
@@ -152,6 +351,7 @@ func (s *Server) triggerAutoWakeCtx(parentCtx context.Context, wakeTarget string
 	if json.Unmarshal(body, &parsed) == nil && strings.TrimSpace(parsed.Message) != "" {
 		wakeErr.Phase = strings.TrimSpace(parsed.Phase)
 		wakeErr.Message = strings.TrimSpace(parsed.Message)
+		wakeErr.FromJSONAPI = true
 	} else {
 		wakeErr.Message = strings.TrimSpace(string(body))
 	}
@@ -209,25 +409,54 @@ func (s *Server) shouldAttemptAutoWake(target resolvedRouteTarget, dialErr error
 	return s.cfg.AutoWakeURL != "" && target.wakeTarget != "" && errors.Is(dialErr, errUpstreamTCPDial)
 }
 
+func handleWakeDownstreamGlobalReq(req *ssh.Request, noMoreSessions *bool) {
+	switch req.Type {
+	case sshReqKeepalive:
+		if req.WantReply {
+			_ = req.Reply(true, nil)
+		}
+	case sshReqNoMoreSessions:
+		if len(req.Payload) != 0 {
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+			return
+		}
+		if noMoreSessions != nil {
+			*noMoreSessions = true
+		}
+		if req.WantReply {
+			_ = req.Reply(true, nil)
+		}
+	default:
+		if req.WantReply {
+			_ = req.Reply(false, nil)
+		}
+	}
+}
+
 func (s *Server) acceptInitialWakeSession(
 	downChans <-chan ssh.NewChannel,
 	downReqs <-chan *ssh.Request,
-) (*preAcceptedSession, bool) {
+) (*preAcceptedSession, bool, bool) {
 	timer := time.NewTimer(wakeSessionAcceptTimeout)
 	defer timer.Stop()
 
+	noMoreSessions := false
 	for {
 		select {
 		case req, ok := <-downReqs:
 			if !ok {
-				return nil, false
+				return nil, noMoreSessions, false
 			}
-			if req.WantReply {
-				_ = req.Reply(req.Type == sshReqKeepalive, nil)
-			}
+			handleWakeDownstreamGlobalReq(req, &noMoreSessions)
 		case newCh, ok := <-downChans:
 			if !ok {
-				return nil, false
+				return nil, noMoreSessions, false
+			}
+			if noMoreSessions {
+				_ = newCh.Reject(ssh.Prohibited, "no more sessions permitted")
+				continue
 			}
 			if newCh.ChannelType() != sshChannelSession {
 				_ = newCh.Reject(ssh.Prohibited, "only session channels are permitted")
@@ -239,16 +468,16 @@ func (s *Server) acceptInitialWakeSession(
 			}
 			downCh, downChReqs, err := newCh.Accept()
 			if err != nil {
-				return nil, false
+				return nil, noMoreSessions, false
 			}
 			sess := &preAcceptedSession{
 				downCh:     downCh,
 				downChReqs: downChReqs,
 			}
 			collectInitialSessionReqs(sess)
-			return sess, true
+			return sess, noMoreSessions, true
 		case <-timer.C:
-			return nil, true
+			return nil, noMoreSessions, true
 		}
 	}
 }
@@ -297,15 +526,34 @@ func collectInitialSessionReqs(sess *preAcceptedSession) {
 	}
 }
 
-func writeWakeStatusLine(ch ssh.Channel, hasPTY bool, msg string) {
+func writeWakeStatusLine(ch ssh.Channel, hasPTY bool, msg string) bool {
 	if ch == nil || msg == "" {
-		return
+		return true
 	}
 	eol := "\n"
 	if hasPTY {
 		eol = "\r\n"
 	}
-	_, _ = io.WriteString(ch.Stderr(), "[devbox] "+msg+eol)
+	line := "[devbox] " + msg + eol
+	done := make(chan struct{})
+	timer := time.NewTimer(wakeStderrWriteTimeout)
+	defer timer.Stop()
+
+	var timedOut bool
+	go func() {
+		select {
+		case <-done:
+		case <-timer.C:
+			// Close the channel if the peer stalled stderr flow control (window == 0).
+			_ = ch.Close()
+		}
+	}()
+	_, err := io.WriteString(ch.Stderr(), line)
+	close(done)
+	if err != nil {
+		timedOut = true
+	}
+	return !timedOut
 }
 
 func failPreAcceptedWakeSession(sess *preAcceptedSession, userMsg string) {
@@ -317,55 +565,100 @@ func failPreAcceptedWakeSession(sess *preAcceptedSession, userMsg string) {
 			_ = br.req.Reply(true, nil)
 		}
 	}
-	writeWakeStatusLine(sess.downCh, sess.hasPTY, userMsg)
-	_, _ = sess.downCh.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 1}))
-	_ = sess.downCh.CloseWrite()
+	if writeWakeStatusLine(sess.downCh, sess.hasPTY, userMsg) {
+		_, _ = sess.downCh.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 1}))
+		_ = sess.downCh.CloseWrite()
+	}
 	_ = sess.downCh.Close()
 }
 
+type autoWakeDialResult struct {
+	upConn    ssh.Conn
+	rawUpConn net.Conn
+	upChans   <-chan ssh.NewChannel
+	upReqs    <-chan *ssh.Request
+	wakeErr   error
+	dialErr   error
+}
+
 func (s *Server) handleAutoWakeSession(
-	downConn *ssh.ServerConn,
 	downChans <-chan ssh.NewChannel,
 	downReqs <-chan *ssh.Request,
 	target resolvedRouteTarget,
 	shardIdx uint64,
-) (ssh.Conn, net.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, *preAcceptedSession, error) {
-	preSess, connAlive := s.acceptInitialWakeSession(downChans, downReqs)
+) (ssh.Conn, net.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, *preAcceptedSession, bool, error) {
+	preSess, noMoreSessions, connAlive := s.acceptInitialWakeSession(downChans, downReqs)
 	if !connAlive {
-		return nil, nil, nil, nil, nil, errors.New("downstream connection closed before auto-wake")
+		return nil, nil, nil, nil, nil, false, errors.New("downstream connection closed before auto-wake")
 	}
 
 	showProgress := preSess != nil && (preSess.hasPTY || preSess.isShell)
 	if showProgress {
-		writeWakeStatusLine(preSess.downCh, preSess.hasPTY,
-			fmt.Sprintf("Instance %s is stopped, waking up...", sanitizeTerminalMessage(target.wakeTarget)))
+		if !writeWakeStatusLine(preSess.downCh, preSess.hasPTY,
+			fmt.Sprintf("Instance %s is stopped, waking up...", sanitizeTerminalMessage(target.wakeTarget))) {
+			return nil, nil, nil, nil, nil, false, errors.New("downstream stderr stalled before auto-wake")
+		}
 	}
 
 	wakeCtx, cancelWake := context.WithCancel(s.hardCtx)
 	defer cancelWake()
+
+	resCh := make(chan autoWakeDialResult, 1)
 	go func() {
-		_ = downConn.Wait()
-		cancelWake()
+		if wakeErr := s.triggerAutoWakeCtx(wakeCtx, target.wakeTarget); wakeErr != nil {
+			resCh <- autoWakeDialResult{wakeErr: wakeErr}
+			return
+		}
+		upConn, rawUpConn, upChans, upReqs, dialErr := s.dialUpstreamAfterWake(wakeCtx, target, shardIdx)
+		resCh <- autoWakeDialResult{
+			upConn:    upConn,
+			rawUpConn: rawUpConn,
+			upChans:   upChans,
+			upReqs:    upReqs,
+			dialErr:   dialErr,
+		}
 	}()
 
-	if wakeErr := s.triggerAutoWakeCtx(wakeCtx, target.wakeTarget); wakeErr != nil {
+	var res autoWakeDialResult
+	for {
+		select {
+		case res = <-resCh:
+			goto finished
+		case req, ok := <-downReqs:
+			if !ok {
+				cancelWake()
+				r := <-resCh
+				if r.upConn != nil {
+					s.conns.untrack(shardIdx, r.rawUpConn)
+					_ = r.upConn.Close()
+				}
+				return nil, nil, nil, nil, nil, false, errors.New("downstream connection closed during auto-wake")
+			}
+			handleWakeDownstreamGlobalReq(req, &noMoreSessions)
+		}
+	}
+
+finished:
+	if res.wakeErr != nil {
 		s.metrics.incUpstreamError(upstreamReasonDialFailed)
 		userMsg := "failed to wake instance"
-		if awErr, ok := errors.AsType[*autoWakeError](wakeErr); ok {
+		if awErr, ok := errors.AsType[*autoWakeError](res.wakeErr); ok {
 			userMsg = awErr.UserMessage()
 		}
 		failPreAcceptedWakeSession(preSess, userMsg)
-		return nil, nil, nil, nil, nil, fmt.Errorf("auto-wake upstream %s (%s): %w", target.backend, target.wakeTarget, wakeErr)
+		return nil, nil, nil, nil, nil, false, fmt.Errorf("auto-wake upstream %s (%s): %w", target.backend, target.wakeTarget, res.wakeErr)
 	}
-
-	upConn, rawUpConn, upChans, upReqs, err := s.dialUpstreamAfterWake(wakeCtx, target, shardIdx)
-	if err != nil {
+	if res.dialErr != nil {
 		failPreAcceptedWakeSession(preSess, "instance woke up, but SSH connection failed; please retry")
-		return nil, nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, false, res.dialErr
 	}
 
 	if showProgress {
-		writeWakeStatusLine(preSess.downCh, preSess.hasPTY, "Instance is ready, connecting...")
+		if !writeWakeStatusLine(preSess.downCh, preSess.hasPTY, "Instance is ready, connecting...") {
+			s.conns.untrack(shardIdx, res.rawUpConn)
+			_ = res.upConn.Close()
+			return nil, nil, nil, nil, nil, false, errors.New("downstream stderr stalled after auto-wake")
+		}
 	}
-	return upConn, rawUpConn, upChans, upReqs, preSess, nil
+	return res.upConn, res.rawUpConn, res.upChans, res.upReqs, preSess, noMoreSessions, nil
 }

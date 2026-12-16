@@ -722,7 +722,10 @@ func EstimateRouteEntriesBytes(entries []RouteEntry, opts ShardOptions) int {
 
 	for i := range entries {
 		e := &entries[i]
-		total += 14 + len(e.BackendUser)
+		total += 14 + len(e.BackendUser) + len(e.WakeTarget)
+		if e.RequireHardwareKey {
+			total += 3
+		}
 		if len(e.Backend) < dedupMinLen {
 			total += len(e.Backend)
 		} else {
@@ -828,7 +831,10 @@ func (est *entriesEstimator) add(e *RouteEntry)    { est.apply(e, 1) }
 func (est *entriesEstimator) remove(e *RouteEntry) { est.apply(e, -1) }
 
 func (est *entriesEstimator) apply(e *RouteEntry, delta int) {
-	n := 14 + len(e.BackendUser) + 4*len(e.AccessPolicies)
+	n := 14 + len(e.BackendUser) + len(e.WakeTarget) + 4*len(e.AccessPolicies)
+	if e.RequireHardwareKey {
+		n += 3
+	}
 	for _, u := range e.Usernames {
 		n += len(u) + 1
 	}
@@ -1115,7 +1121,7 @@ func newShardParser(expectedIndex int, rev string, body []byte) *shardParser {
 	}
 }
 
-func splitTabCols(line []byte, out *[9][]byte) (int, bool) {
+func splitTabCols(line []byte, out *[10][]byte) (int, bool) {
 	n := 0
 	rem := line
 	for {
@@ -1136,7 +1142,7 @@ func splitTabCols(line []byte, out *[9][]byte) (int, bool) {
 
 func (p *shardParser) parseBody(body []byte) error {
 	headerParsed := false
-	var cols [9][]byte
+	var cols [10][]byte
 	rem := body
 	for len(rem) > 0 {
 		var rawLine []byte

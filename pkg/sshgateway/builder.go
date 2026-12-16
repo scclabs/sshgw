@@ -565,6 +565,8 @@ func evaluateRoute(
 				Usernames:          usernames,
 				Backend:            pr.rule.Backend,
 				BackendUser:        pr.rule.BackendUser,
+				ExpiresAtUnix:      route.ExpiresAtUnix,
+				ResolvedClusterIP:  pr.rule.ResolvedClusterIP,
 				WireKeysB64:        pr.wireKeysB64,
 				HostKeyLine:        pr.hostKeyLine,
 				AllowedCIDRs:       pr.allowedCIDRs,
@@ -703,6 +705,7 @@ func (b *Builder) assemble() Plan {
 		}
 		plan := BuildWithOptions(routes, BuildOptions{
 			MaxUsernamesPerNamespace: b.opts.MaxUsernamesPerNamespace,
+			RequireHardwareKey:       b.opts.RequireHardwareKey,
 		})
 		if b.opts.OmitClaimedUsernames {
 			plan.ClaimedUsernames = nil
@@ -792,6 +795,7 @@ func routeEntriesEqual(a, b []RouteEntry) bool {
 
 func routeEntryEqual(a, b *RouteEntry) bool {
 	if a.RouteKey != b.RouteKey || a.Backend != b.Backend || a.BackendUser != b.BackendUser ||
+		a.ExpiresAtUnix != b.ExpiresAtUnix || a.ResolvedClusterIP != b.ResolvedClusterIP ||
 		a.HostKeyLine != b.HostKeyLine || a.RequireHardwareKey != b.RequireHardwareKey ||
 		a.WakeTarget != b.WakeTarget ||
 		!slices.Equal(a.Usernames, b.Usernames) || !slices.Equal(a.WireKeysB64, b.WireKeysB64) ||

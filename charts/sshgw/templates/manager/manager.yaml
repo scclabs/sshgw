@@ -129,6 +129,11 @@ spec:
         {{- end }}
         {{- end }}
         image: {{ include "sshgw.managerImage" . | quote }}
+        {{- if and .Values.snapshot .Values.snapshot.enabled }}
+        env:
+        - name: SSHGW_SNAPSHOT_SERVICE_HOST
+          value: "{{ include "sshgw.resourceName" (dict "suffix" "controller-manager-snapshot" "context" $) }}.{{ .Release.Namespace }}.svc.cluster.local"
+        {{- end }}
         {{- with .Values.manager.image.pullPolicy }}
         imagePullPolicy: {{ . }}
         {{- end }}

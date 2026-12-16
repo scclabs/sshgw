@@ -7,12 +7,13 @@ metadata:
     app.kubernetes.io/name: {{ include "sshgw.name" . }}
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: snapshot
     control-plane: controller-manager
   name: {{ include "sshgw.resourceName" (dict "suffix" "controller-manager-snapshot" "context" $) }}
   namespace: {{ .Release.Namespace }}
 spec:
   ports:
-  - name: {{ if .Values.snapshot.tlsSecretName }}https{{ else }}http{{ end }}
+  - name: snapshot
     port: {{ .Values.snapshot.port | default 9443 }}
     protocol: TCP
     targetPort: snapshot

@@ -69,7 +69,7 @@ kubectl -n sshgw-system get configmap -l sshgw.scclabs.dev/ssh-gateway=main,sshg
    kubectl -n sshgw-system annotate secret sshgw-identity \
      sshgw.scclabs.dev/rotate-identity=prepare --overwrite
    ```
-   通过 `kubectl -n sshgw-system describe secret sshgw-identity` 确认 `IdentityKeyPrepared` 事件、`sshgw.scclabs.dev/identity-rotation-phase=prepared` 注解以及 `SSHGateway.status.nextIdentityPublicKeyFingerprint`；将 `sshgw-identity` 的 `authorized-publickeys` 同步到所有后端 `sshd`，使后端同时信任 K1 与 K2。
+   通过 `kubectl -n sshgw-system describe secret sshgw-identity` 确认 `IdentityKeyPrepared` 事件、`sshgw.scclabs.dev/identity-rotation-phase=prepared` 注解以及 `SSHGateway.status.nextIdentityPublicKeyFingerprint`；将 `sshgw-identity`（或同步刷新的纯公钥 `ConfigMap/sshgw-trusted-keys`）的 `authorized-publickeys` 同步到所有后端 `sshd`，使后端同时信任 K1 与 K2。
 
 2. **切换阶段（`promote`）**：确认所有后端已信任 K2 且当前处于 `prepared` 阶段后，将 K2 晋升为活跃私钥（K1 移入 `*-previous`，`authorized-publickeys` 仍保留 K2 与 K1）：
    ```bash
@@ -114,7 +114,8 @@ OpenSSH 与 Go `ssh.ServerConfig.AddHostKey` 为每种主机密钥算法仅保�
   - `typescript`（`.typescript`）：纯终端输出文本记录（不含 timing 时间戳文件，可用 `cat`/`less` 审阅，不支持 `scriptreplay`）。
   - **单会话录屏上限（`spec.audit.maxSessionSize`）**：CRD 默认 `64Mi`（映射数据面 `--audit-max-session-bytes`，可通过 `spec.audit.maxSessionSize` 按网关调整），限制单个会话录屏文件大小，超限时按 fail-closed 中止该会话并递增 `sshgw_proxy_audit_write_errors_total`，防止单个用户输出大量数据（如 `cat` 大文件、`scp`/`sftp` 下载）撑满存储或触发 Pod 驱逐。需要通过审计网关传输大文件时请改用未开启审计的网关。
 - **Fail-Closed 保障**：若录屏文件无法创建或写入失败（例如 PVC 空间耗尽 `ENOSPC` 或挂载只读），代理会严格 fail-closed 拒绝或中止 SSH 会话并递增 `sshgw_proxy_audit_write_errors_total` 指标，绝不静默丢弃审计记录。生产持久化**必须使用专用 PVC（`persistentVolumeClaimName`）并结合 `spec.audit.maxSessionSize`**（多副本需 `ReadWriteMany` PVC；单副本挂 PVC 时 Deployment 自动采用 `Recreate` 策略；避免在生产长期使用 `emptyDir` 以防重启丢审计或磁盘驱逐），同时监控存储剩余容量及 `sshgw_proxy_audit_write_errors_total`。
-- **`networkPolicy`**：开启后自动放行 SSH 端口入站、专用 HTTP 探针端口入站（默认 `18081`）、指标端口入站（`metricsIngressFrom` 留空时默认仅放行网关自身命名空间）与 DNS 出站（TCP/UDP `53` 与 `5353`，兼容 CoreDNS 与 NodeLocal DNSCache）；未配置 `egressTo` 时仅放行当前已规划的后端命名空间（不按 Service 端口过滤，确保 Cilium/Calico 等 post-DNAT CNI 下非 22 Pod `targetPort` 正常连通），配置 `egressTo` 将替换默认后端出站目标（DNS 保持放行）。
+- **`networkPolicy`**：开启后自动放行 SSH 端口入站、专用 HTTP 探针端口入站（默认 `18081`）、指标端口入站（`metricsIngressFrom` 留空时默认仅放行网关自身命名空间）与 DNS 出站（TCP/UDP `53` 与 `5353`，兼容 CoreDNS 与 NodeLocal DNSCache）；未配置 `egressTo` 时仅放行当前已规划的后端命名空间（不按 Service 端口过滤，确保 Cilium/Calico 等 post-DNAT CNI 下非 22 Pod `targetPort` 正常连通）及启用时的快照/自动唤醒服务端口，配置 `egressTo` 将替换默认后端出站目标（DNS 保持放行）。
+- **`autoWake` 按需唤醒挂起后端**：在 `SSHGateway.spec.autoWake` 开启并配置 `url`（及可选 `authTokenSecretName`，以只读文件投影至 `/etc/sshgw/autowake/token`，不注入环境变量）后，带有 `sshgw.scclabs.dev/auto-wake: "true"`（或 `devbox.scclabs.dev/auto-wake: "true"`）注解的 `SSHRoute` 在首次拨号遇到缩容/挂起后端时会自动调用 `POST {url}/v1/wake/{namespace}/{name}` 唤醒目标工作负载，通过会话 `stderr` 向终端提示唤醒进度、持续处理下游 `keepalive@openssh.com` 心跳并对同目标并发请求单飞去重，后端 `sshd` 就绪后在同一条 SSH 会话内无感接通。
 - **大规模集群并发、内存与 API 限流调优**：当单集群路由数量达到数千至数万条或多网关并行时，可按需通过 Helm Chart 参数或控制器标志调优：
   - `manager.gatewayMaxConcurrentReconciles` / `--gateway-max-concurrent-reconciles`（默认 `4`）控制多网关并发规划数；
   - `manager.maxConcurrentReconciles` / `--max-concurrent-reconciles`（默认 `8`）控制 `SSHRoute` 状态调谐并发数；

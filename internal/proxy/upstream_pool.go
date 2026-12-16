@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"time"
@@ -275,7 +276,15 @@ func (p *upstreamPool) acquire(key upstreamKey, target resolvedRouteTarget) (*po
 	p.mu.Unlock()
 
 	shardIdx := p.s.nextConnID.Add(1)
-	upConn, rawUpConn, upChans, upReqs, err := p.s.dialUpstream(target, shardIdx)
+	attemptWake := p.s.cfg.AutoWakeURL != "" && target.wakeTarget != ""
+	upConn, rawUpConn, upChans, upReqs, err := p.s.dialUpstreamOpt(target, shardIdx, attemptWake)
+	if err != nil && p.s.shouldAttemptAutoWake(target, err) {
+		if wakeErr := p.s.triggerAutoWake(target.wakeTarget); wakeErr != nil {
+			p.s.metrics.incUpstreamError(upstreamReasonDialFailed)
+			return nil, false, fmt.Errorf("auto-wake upstream %s (%s): %w", target.backend, target.wakeTarget, wakeErr)
+		}
+		upConn, rawUpConn, upChans, upReqs, err = p.s.dialUpstreamAfterWake(p.s.hardCtx, target, shardIdx)
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -309,11 +318,11 @@ func (p *upstreamPool) acquire(key upstreamKey, target resolvedRouteTarget) (*po
 func (p *upstreamPool) release(pu *pooledUpstream) {
 	p.mu.Lock()
 	pu.sessions--
-	if pu.sessions > 0 || pu.dead || p.closed {
+	if pu.sessions > 0 || pu.dead {
 		p.mu.Unlock()
 		return
 	}
-	if pu.evictWhenIdle {
+	if pu.evictWhenIdle || p.closed {
 		pu.dead = true
 		p.unlistLocked(pu)
 		p.mu.Unlock()

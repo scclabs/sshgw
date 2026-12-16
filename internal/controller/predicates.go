@@ -109,7 +109,8 @@ func serviceSpecChangedPredicate() predicate.Predicate {
 	return updatePredicate(func(oldSvc, newSvc *corev1.Service) bool {
 		return oldSvc.Spec.Type != newSvc.Spec.Type ||
 			oldSvc.Spec.ClusterIP != newSvc.Spec.ClusterIP ||
-			(len(oldSvc.Spec.Selector) == 0) != (len(newSvc.Spec.Selector) == 0)
+			(len(oldSvc.Spec.Selector) == 0) != (len(newSvc.Spec.Selector) == 0) ||
+			isProtectedBackendService(oldSvc) != isProtectedBackendService(newSvc)
 	})
 }
 
@@ -264,6 +265,12 @@ func secretForRoutesPredicate() predicate.Predicate {
 	}
 }
 
+func isTrustedKeysConfigMap(cm *corev1.ConfigMap, gwNS string) bool {
+	return cm != nil &&
+		(gwNS == "" || cm.Namespace == gwNS) &&
+		cm.Name == naming.SSHIdentityTrustedKeysConfigMapName
+}
+
 func isGatewayConfigMap(cm *corev1.ConfigMap, gwNS string) bool {
 	return cm != nil &&
 		(gwNS == "" || cm.Namespace == gwNS) &&
@@ -275,7 +282,7 @@ func isGatewayConfigMap(cm *corev1.ConfigMap, gwNS string) bool {
 func authorizedKeysConfigMapPredicate(gwNS string) predicate.Predicate {
 	isRelevant := func(obj client.Object) bool {
 		cm, ok := obj.(*corev1.ConfigMap)
-		if !ok || cm == nil || isGatewayConfigMap(cm, gwNS) {
+		if !ok || cm == nil || isGatewayConfigMap(cm, gwNS) || isTrustedKeysConfigMap(cm, gwNS) {
 			return false
 		}
 		return len(cm.Data) > 0 ||
@@ -292,7 +299,7 @@ func authorizedKeysConfigMapPredicate(gwNS string) predicate.Predicate {
 			if !okOld || !okNew {
 				return true
 			}
-			if isGatewayConfigMap(newCM, gwNS) {
+			if isGatewayConfigMap(newCM, gwNS) || isTrustedKeysConfigMap(newCM, gwNS) {
 				return false
 			}
 			if !isRelevant(oldCM) && !isRelevant(newCM) {

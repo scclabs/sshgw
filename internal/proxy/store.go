@@ -1260,6 +1260,7 @@ func (s *Store) ReloadIdentity() {
 		s.failIdentity(fmt.Errorf("parse identity key: %w", err), false)
 		return
 	}
+	signer = restrictHostKeySigner(signer)
 	pubDig := sha256.Sum256(signer.PublicKey().Marshal())
 	prev := s.identity.Load()
 	s.identity.Store(&identityHolder{digest: dig, pubDigest: pubDig, signer: signer})

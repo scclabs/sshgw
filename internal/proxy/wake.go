@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	neturl "net/url"
 	"strings"
 
@@ -17,8 +18,9 @@ func (s *Server) dialUpstreamWithWake(
 	target resolvedRouteTarget,
 	shardIdx uint64,
 	user string,
+	suppressAutoWakeDialMetric bool,
 ) (ssh.Conn, net.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
-	upConn, rawUpConn, upChans, upReqs, err := s.dialUpstream(target, shardIdx)
+	upConn, rawUpConn, upChans, upReqs, err := s.dialUpstreamOpt(target, shardIdx, suppressAutoWakeDialMetric && s.wakeEndpoint == "")
 	if err == nil || s.wakeEndpoint == "" ||
 		errors.Is(err, errUpstreamHostKeyMismatch) ||
 		errors.Is(err, errUpstreamIPForbidden) {
@@ -29,7 +31,7 @@ func (s *Server) dialUpstreamWithWake(
 			"user", user, "backend", target.backend, "error", wakeErr)
 		return nil, nil, nil, nil, err
 	}
-	return s.dialUpstream(target, shardIdx)
+	return s.dialUpstreamOpt(target, shardIdx, suppressAutoWakeDialMetric)
 }
 
 // parseWakeTargetFromBackend extracts (namespace, name) from a Kubernetes Service
@@ -40,13 +42,16 @@ func parseWakeTargetFromBackend(backend string) (namespace, name string, ok bool
 		host = h
 	}
 	host = strings.TrimRight(host, ".")
+	if _, err := netip.ParseAddr(host); err == nil {
+		return "", "", false
+	}
 	parts := strings.Split(host, ".")
 	if len(parts) < 2 {
 		return "", "", false
 	}
 	name = strings.TrimSpace(parts[0])
 	namespace = strings.TrimSpace(parts[1])
-	if name == "" || namespace == "" {
+	if !isValidWakeDNSLabel(name) || !isValidWakeDNSLabel(namespace) {
 		return "", "", false
 	}
 	return namespace, name, true

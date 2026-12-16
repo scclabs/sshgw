@@ -54,7 +54,7 @@ func TestUpstreamMux_SharesBoundedConnectionsAcrossClients(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dial proxy #%d: %v", i, err)
 		}
-		if got := runExecOutput(t, client, "hello"); got != "ok:hello\n" {
+		if got := runExecOutput(t, client, "hello"); got != testExecHelloOutput {
 			t.Fatalf("exec output #%d = %q", i, got)
 		}
 		_ = client.Close()

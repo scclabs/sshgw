@@ -99,43 +99,39 @@ jobs:
             echo "Version $version is not of the form MAJOR.MINOR.PATCH" >&2
             exit 1
           fi
+          chart_ver="$(sed -n 's/^appVersion:[[:space:]]*//p' charts/sshgw/Chart.yaml | tr -d '\042\047 ')"
+          if [[ "$chart_ver" != "$version" ]]; then
+            echo "WARNING: charts/sshgw/Chart.yaml appVersion ($chart_ver) differs from release version ($version); overriding via GATEWAY_IMG and CHART_VERSION" >&2
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Go
-        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
-        with:
-          go-version-file: go.mod
-
-      # The prebuilt binary, not go install: ko v0.19.1 needs a newer Go than
-      # the runner's toolchain, and GOTOOLCHAIN=local forbids fetching one.
-      - name: Install ko
-        env:
-          KO_VERSION: 0.19.1
-        run: |
-          dir="$(mktemp -d)"
-          cd "$dir"
-          base="https://github.com/ko-build/ko/releases/download/v${KO_VERSION}"
-          archive="ko_${KO_VERSION}_Linux_x86_64.tar.gz"
-          curl -fsSLO "$base/$archive"
-          curl -fsSLO "$base/checksums.txt"
-          grep " $archive\$" checksums.txt | sha256sum -c -
-          tar -xzf "$archive" ko
-          sudo install -m 0755 ko /usr/local/bin/ko
-          ko version
 
       - name: Log in to ghcr.io
         env:
           GITHUB_ACTOR: ${{ github.actor }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: printf '%s' "$GITHUB_TOKEN" | ko login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+        run: printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
-      # --bare pushes to KO_DOCKER_REPO itself, so the image is ghcr.io/scclabs/sshgw.
+      - name: Set up Docker Buildx
+        run: |
+          docker buildx create --name sshgw-release --driver docker-container --use
+          docker buildx inspect --bootstrap
+
+      # Build via Dockerfile so published release images bundle both /manager and
+      # the standalone zero-k8s /sshgw-proxy binary across linux/amd64 and linux/arm64.
       - name: Build and push the image
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          KO_DOCKER_REPO: ghcr.io/scclabs/sshgw
           GATEWAY_IMG: ghcr.io/scclabs/sshgw:${{ steps.version.outputs.version }}
-        run: ko build --bare --sbom=none --platform=linux/amd64,linux/arm64 --tags "$VERSION" --image-label "org.opencontainers.image.source=https://github.com/scclabs/sshgw" ./cmd
+        run: |
+          docker buildx build \
+            --push \
+            --platform=linux/amd64,linux/arm64 \
+            --provenance=false \
+            --sbom=false \
+            --build-arg "GATEWAY_IMG=${GATEWAY_IMG}" \
+            --label "org.opencontainers.image.source=https://github.com/scclabs/sshgw" \
+            --tag "ghcr.io/scclabs/sshgw:${VERSION}" \
+            .
 
   chart:
     name: Publish the Helm chart

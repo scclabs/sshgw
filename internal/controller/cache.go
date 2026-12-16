@@ -300,7 +300,13 @@ func transformConfigMap(gatewayNamespace string) toolscache.TransformFunc {
 			strings.HasPrefix(cm.Name, sshgwNamePrefix) &&
 			cm.Labels[naming.LabelManagedBy] == naming.ManagedBy &&
 			cm.Labels[naming.LabelSSHGateway] != ""
-		stripMeta(cm, !isGWCM)
+		isTrustedKeysCM := inGWNS && cm.Name == naming.SSHIdentityTrustedKeysConfigMapName
+		stripMeta(cm, !isGWCM && !isTrustedKeysCM)
+		if isTrustedKeysCM {
+			cm.BinaryData = nil
+			cm.Finalizers = nil
+			return cm, nil
+		}
 		if isGWCM {
 			if len(cm.Data) > 0 {
 				hashed := make(map[string]string, len(cm.Data))

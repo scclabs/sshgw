@@ -42,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1 "github.com/scclabs/sshgw/api/v1alpha1"
+	"github.com/scclabs/sshgw/internal/naming"
 	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
 
@@ -68,6 +69,7 @@ type depState struct {
 	missing      bool
 	externalName bool
 	noSelector   bool
+	protected    bool
 }
 
 type routeDep struct {
@@ -241,6 +243,8 @@ type GatewayStateCache struct {
 	routeEventsMu      sync.Mutex
 	routeDirty         map[types.NamespacedName]struct{}
 	routeDraining      bool
+	closeOnce          sync.Once
+	closeCh            chan struct{}
 }
 
 // NewGatewayStateCache returns an empty GatewayStateCache safe for concurrent use.
@@ -249,7 +253,18 @@ func NewGatewayStateCache() *GatewayStateCache {
 		gateways:    make(map[string]*gatewayCachedState),
 		routeEvents: make(chan event.GenericEvent, routeEventsBufferSize),
 		routeDirty:  make(map[types.NamespacedName]struct{}),
+		closeCh:     make(chan struct{}),
 	}
+}
+
+// Close stops any background route-event drain goroutine cleanly on shutdown.
+func (c *GatewayStateCache) Close() {
+	if c == nil || c.closeCh == nil {
+		return
+	}
+	c.closeOnce.Do(func() {
+		close(c.closeCh)
+	})
 }
 
 // EnableWatchEpochs enables watch-driven dependency epoch filtering so
@@ -517,13 +532,25 @@ func (c *GatewayStateCache) drainRouteEvents() {
 		}
 		c.routeEventsMu.Unlock()
 
-		c.routeEvents <- event.GenericEvent{
+		ev := event.GenericEvent{
 			Object: &v1.SSHRoute{
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: next.Namespace,
 					Name:      next.Name,
 				},
 			},
+		}
+		if c.closeCh != nil {
+			select {
+			case <-c.closeCh:
+				c.routeEventsMu.Lock()
+				c.routeDraining = false
+				c.routeEventsMu.Unlock()
+				return
+			case c.routeEvents <- ev:
+			}
+		} else {
+			c.routeEvents <- ev
 		}
 	}
 }
@@ -1056,6 +1083,12 @@ func hashShard(
 		} else {
 			writeHashUint64(hasher, &numBuf, 0)
 		}
+		if e.RequireHardwareKey {
+			writeHashUint64(hasher, &numBuf, 1)
+		} else {
+			writeHashUint64(hasher, &numBuf, 0)
+		}
+		writeHashString(hasher, &numBuf, e.WakeTarget)
 		writeHashStringSlice(hasher, &numBuf, e.WireKeysB64)
 		writeHashString(hasher, &numBuf, e.HostKeyLine)
 		writeHashStringSlice(hasher, &numBuf, e.AllowedCIDRs)
@@ -1128,8 +1161,8 @@ func routeAutoWakeEnabled(route *v1.SSHRoute) bool {
 	if route == nil || len(route.Annotations) == 0 {
 		return false
 	}
-	return route.Annotations["devbox.scclabs.dev/auto-wake"] == "true" ||
-		route.Annotations["sshgw.scclabs.dev/auto-wake"] == "true"
+	return route.Annotations[naming.AnnotationDevboxAutoWake] == "true" ||
+		route.Annotations[naming.AnnotationAutoWake] == "true"
 }
 
 func routeCacheEntryMatches(entry *cachedRouteEntry, route *v1.SSHRoute) bool {
@@ -1292,6 +1325,7 @@ func (d *depLookupCache) serviceState(ctx context.Context, c client.Reader, key 
 		clusterIP:    d.scratchSvc.Spec.ClusterIP,
 		externalName: d.scratchSvc.Spec.Type == corev1.ServiceTypeExternalName,
 		noSelector:   len(d.scratchSvc.Spec.Selector) == 0,
+		protected:    isProtectedBackendService(&d.scratchSvc),
 	}
 	d.services[key] = st
 	return st, nil

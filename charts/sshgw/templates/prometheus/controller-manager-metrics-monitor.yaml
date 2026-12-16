@@ -43,5 +43,7 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "sshgw.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: metrics
       control-plane: controller-manager
 {{- end }}

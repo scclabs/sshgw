@@ -1,7 +1,9 @@
+# Default release version derived from charts/sshgw/Chart.yaml appVersion
+VERSION ?= $(shell sed -n 's/^appVersion:[[:space:]]*//p' charts/sshgw/Chart.yaml | tr -d '\042\047 ')
 # Image URL to use all building/pushing image targets
-IMG ?= ghcr.io/scclabs/sshgw:latest
+IMG ?= ghcr.io/scclabs/sshgw:$(VERSION)
 # Default data-plane proxy image injected into DefaultGatewayImage via -ldflags
-GATEWAY_IMG ?= ghcr.io/scclabs/sshgw:0.6.4
+GATEWAY_IMG ?= $(IMG)
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 
@@ -78,13 +80,12 @@ setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
 		echo "Kind is not installed. Please install Kind manually."; \
 		exit 1; \
 	}
-	@case "$$($(KIND) get clusters)" in \
-		*"$(KIND_CLUSTER)"*) \
-			echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation." ;; \
-		*) \
-			echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
-			$(KIND) create cluster --name $(KIND_CLUSTER) ;; \
-	esac
+	@if $(KIND) get clusters | grep -Fxq "$(KIND_CLUSTER)"; then \
+		echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation."; \
+	else \
+		echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
+		$(KIND) create cluster --name "$(KIND_CLUSTER)"; \
+	fi
 
 .PHONY: test-e2e
 test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
@@ -343,6 +344,7 @@ helm-lint: install-helm ## Lint the Helm chart and render it across default, nam
 	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set rbac.allowOutOfNamespaceSuspend=true >/dev/null
 	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set rbac.legacyClusterSecretRead=true >/dev/null
 	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set snapshot.enabled=true --set networkPolicy.enabled=true >/dev/null
+	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set snapshot.enabled=true --set snapshot.tokenReviewAuth=true --set metrics.enabled=false >/dev/null
 	$(HELM) template sshgw $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set metrics.enabled=false --set prometheus.enabled=true --set networkPolicy.enabled=true >/dev/null
 
 .PHONY: verify-crd-sync
@@ -396,6 +398,12 @@ verify-doc-consistency: ## Verify docs, API GoDoc, Chart version, and Prometheus
 		echo "ERROR: Chart.yaml version ($$chart_ver) != appVersion ($$app_ver)" >&2; \
 		exit 1; \
 	fi; \
+	for vf in pkg/sshgateway/secret.go Dockerfile .ko.yaml cmd/main_test.go docs/deployment.md docs/development.md; do \
+		if ! grep -Fq "$$app_ver" "$$vf"; then \
+			echo "ERROR: $$vf does not match Chart.yaml appVersion ($$app_ver)" >&2; \
+			exit 1; \
+		fi; \
+	done; \
 	for f in internal/proxy/metrics.go internal/controller/metrics.go; do \
 		metrics="$$(grep -v '^[[:space:]]*//' "$$f" | grep -oE 'sshgw_[a-z0-9]+(_[a-z0-9]+)+' | sed -E 's/_(bucket|sum|count)$$//' | sort -u)"; \
 		for m in $$metrics; do \

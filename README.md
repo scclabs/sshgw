@@ -17,7 +17,7 @@ API 参考 Kubernetes Gateway API 模型（API Group：`sshgw.scclabs.dev/v1alph
 - **多网关隔离、零拷贝 `SSHGWBIN v1` 与事件驱动零重启热更新**：网关命名空间内多个 `SSHGateway` 彼此隔离运行；控制面采用 O(1) `DeltaBuilder` 仅更新受影响的脏分片；`Standard` 模式通过 `SSHGWBIN v1`（`SSHGWLZ4` 压缩）分片写入 `ConfigMap` 预投影到 Pod，`Hyperscale` 模式支持 Ed25519 签名二进制快照流与 `spec.partition` 分区裁剪；数据面通过 `inotify`/`kqueue` 事件驱动零轮询热加载与 `atomic.Pointer` 无锁切换路由分片（0 内部 GC 指针，带 90s 同步漂移 LKG 宽限窗）、网关主机密钥与 `sshgw-identity` 私钥，全程**零 Pod 重启**且控制面重启期间数据面完全自治。
 - **真正优雅退出（`SIGTERM` Drain）**：收到 `SIGTERM` 后立即停止接收新连接并将 `/readyz` 翻转为 `503` 摘流，同时等待存量 SSH 会话平稳结束（最长不超过 `terminationGracePeriodSeconds` 宽限期）。
 - **灵活密钥管理、防抢占与生命周期控制**：`SSHRoute` 支持内联 `authorizedKeys` 与同命名空间 `authorizedKeysFrom`（`ConfigMap`/`Secret`），支持路由/规则级 `disabled` 与基于 `expiresAt` 的自动过期与用户名释放；较早创建的停用或瞬时未解析路由保留用户名占用权，防止跨租户用户名抢占。
-- **确定性密钥与可控无损轮换**：自动维护网关主机密钥（`sshgw-<gateway>-hostkey`）与后端身份密钥（`sshgw-identity`），在 `SSHGateway.status` 公布 SHA-256 指纹；支持 `extraHostKeySecretName` 多算法双主机密钥平滑切换（轮换自动热重载并同步更新 Pod 注解）及 `prepare`/`promote`/`finalize` 三阶段身份密钥无损轮换。
+- **确定性密钥、按需唤醒与可控无损轮换**：自动维护网关主机密钥（`sshgw-<gateway>-hostkey`）、后端身份密钥（`sshgw-identity`）与零集群 Secret 权限的公钥投影 `ConfigMap/sshgw-trusted-keys`，在 `SSHGateway.status` 公布 SHA-256 指纹；支持 `extraHostKeySecretName` 多算法双主机密钥平滑切换、`prepare`/`promote`/`finalize` 三阶段身份密钥无损轮换，以及 `spec.autoWake` 按需唤醒挂起后端（单飞去重、有界并发、只读 Token 卷挂载与 SSH 连接保活）。
 - **高可用、低基数可观测与会话审计**：支持多副本零中断滚动更新、按需 PDB、完整 Pod 调度与 Service 扩展；提供控制面与低基数数据面（`sshgw_proxy_*`）Prometheus 指标、Kubernetes Events 与基于 `os.Root` 沙箱化的 `asciicast` v2 / `typescript` 会话录屏审计。
 
 ## 快速开始

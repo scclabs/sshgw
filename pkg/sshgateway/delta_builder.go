@@ -289,6 +289,7 @@ func routeEntrySerializedEqual(a, b RouteEntry) bool {
 		a.ExpiresAtUnix != b.ExpiresAtUnix ||
 		a.ResolvedClusterIP != b.ResolvedClusterIP ||
 		a.RequireHardwareKey != b.RequireHardwareKey ||
+		a.WakeTarget != b.WakeTarget ||
 		!slices.Equal(a.Usernames, b.Usernames) ||
 		!slices.Equal(a.WireKeysB64, b.WireKeysB64) ||
 		!slices.Equal(a.AllowedCIDRs, b.AllowedCIDRs) ||

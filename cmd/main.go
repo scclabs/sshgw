@@ -174,7 +174,7 @@ func parseManagerFlags() (managerConfig, error) {
 	}
 	if isUnpinnedGatewayImage(cfg.gatewayImage) {
 		setupLog.Info(
-			"Warning: gateway image uses mutable tag or omits tag or digest; pin an explicit release tag or digest",
+			"Gateway image uses mutable tag or omits tag or digest; pin an explicit release tag or digest",
 			"gatewayImage", cfg.gatewayImage,
 		)
 	}
@@ -228,9 +228,9 @@ func buildMetricsServerOptions(cfg managerConfig) metricsserver.Options {
 	}
 	if len(cfg.metricsCertPath) > 0 {
 		setupLog.Info("Initializing metrics certificate watcher using provided certificates",
-			"metrics-cert-path", cfg.metricsCertPath,
-			"metrics-cert-name", cfg.metricsCertName,
-			"metrics-cert-key", cfg.metricsCertKey)
+			"metricsCertPath", cfg.metricsCertPath,
+			"metricsCertName", cfg.metricsCertName,
+			"metricsCertKey", cfg.metricsCertKey)
 		opts.CertDir = cfg.metricsCertPath
 		opts.CertName = cfg.metricsCertName
 		opts.KeyName = cfg.metricsCertKey
@@ -290,13 +290,19 @@ func registerControllers(mgr ctrl.Manager, cfg managerConfig) error {
 	var snapshotServer *controller.SnapshotServer
 	if cfg.snapshotBindAddr != "" {
 		var authToken string
-		if tokenPath := strings.TrimSpace(cfg.snapshotAuthTokenFile); tokenPath != "" {
+		tokenPath := strings.TrimSpace(cfg.snapshotAuthTokenFile)
+		if tokenPath != "" {
 			raw, readErr := os.ReadFile(tokenPath)
 			if readErr != nil {
 				setupLog.Error(readErr, "Failed to read snapshot auth token file", "path", tokenPath)
 				return readErr
 			}
 			authToken = strings.TrimSpace(string(raw))
+			if authToken == "" {
+				emptyErr := errors.New("snapshot auth token file must not be empty")
+				setupLog.Error(emptyErr, "Invalid snapshot auth token file", "path", tokenPath)
+				return emptyErr
+			}
 		}
 		var reviewer controller.SnapshotTokenReviewer
 		if cfg.snapshotTokenReviewAuth {
@@ -309,6 +315,7 @@ func registerControllers(mgr ctrl.Manager, cfg managerConfig) error {
 			APIReader:     mgr.GetAPIReader(),
 			Namespace:     cfg.gatewayNamespace,
 			AuthToken:     authToken,
+			AuthTokenFile: tokenPath,
 			TokenReviewer: reviewer,
 			TLSCertFile:   cfg.snapshotTLSCertFile,
 			TLSKeyFile:    cfg.snapshotTLSKeyFile,

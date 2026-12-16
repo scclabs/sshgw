@@ -490,21 +490,8 @@ func (r *SSHGatewayReconciler) publishGatewaySnapshot(
 	if err := r.SnapshotServer.EnsureSigningKey(ctx); err != nil {
 		return err
 	}
-	payloads := make(map[int][]byte, len(shards))
-	counts := make(map[int]int, len(shards))
-	for i := range shards {
-		data, matErr := shards[i].Materialize()
-		if matErr != nil {
-			return matErr
-		}
-		payloads[shards[i].Index] = data
-		counts[shards[i].Index] = shards[i].RouteCount
-	}
-	snapGen := r.SnapshotServer.NextGeneration(gw.Name)
-	if _, pubErr := r.SnapshotServer.Publish(
-		gw.Name, snapGen, partIdx, partCount, len(shards), payloads, counts,
-	); pubErr != nil {
-		return pubErr
+	if err := r.SnapshotServer.PublishPlannedShards(gw.Name, partIdx, partCount, shards); err != nil {
+		return err
 	}
 	cfg.snapshotURL = r.SnapshotServer.AdvertiseURL(gw.Namespace, gw.Name)
 	cfg.snapshotVerifyPubKey = r.SnapshotServer.PublicKeyBase64()
@@ -870,7 +857,7 @@ func normalizeExternalHost(raw string, defaultPort int32) string {
 			return ""
 		}
 		addr, err := netip.ParseAddr(host[1:end])
-		if err != nil || !addr.Is6() || addr.Zone() != "" {
+		if err != nil || !addr.Is6() || addr.Zone() != "" || addr.IsUnspecified() {
 			return ""
 		}
 		rest := host[end+1:]
@@ -890,7 +877,7 @@ func normalizeExternalHost(raw string, defaultPort int32) string {
 		return ""
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		if addr.Zone() != "" {
+		if addr.Zone() != "" || addr.IsUnspecified() {
 			return ""
 		}
 		return net.JoinHostPort(addr.String(), strconv.Itoa(int(defaultPort)))
@@ -1033,7 +1020,17 @@ func isControlledBySSHGateway(gwNS string, obj client.Object) (types.NamespacedN
 	return types.NamespacedName{Namespace: obj.GetNamespace(), Name: ctrlRef.Name}, true
 }
 
-func ownedConfigMapHandler(gwNS string, stateCache *GatewayStateCache) handler.EventHandler {
+func ownedConfigMapHandler(c client.Reader, gwNS string, stateCache *GatewayStateCache) handler.EventHandler {
+	enqueueTrustedKeys := func(ctx context.Context, obj client.Object, q workqueue.TypedRateLimitingInterface[reconcile.Request]) bool {
+		if obj == nil || (gwNS != "" && obj.GetNamespace() != gwNS) ||
+			obj.GetName() != naming.SSHIdentityTrustedKeysConfigMapName || c == nil {
+			return false
+		}
+		for _, req := range gatewayRequests(ctx, c, gwNS) {
+			q.Add(req)
+		}
+		return true
+	}
 	return handler.Funcs{
 		CreateFunc: func(_ context.Context, ev event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			if gwKey, ok := isControlledBySSHGateway(gwNS, ev.Object); ok {
@@ -1041,7 +1038,10 @@ func ownedConfigMapHandler(gwNS string, stateCache *GatewayStateCache) handler.E
 				q.Add(reconcile.Request{NamespacedName: gwKey})
 			}
 		},
-		UpdateFunc: func(_ context.Context, ev event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+		UpdateFunc: func(ctx context.Context, ev event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if enqueueTrustedKeys(ctx, ev.ObjectNew, q) {
+				return
+			}
 			metaChanged := ev.ObjectOld == nil || ev.ObjectNew == nil ||
 				!maps.Equal(ev.ObjectOld.GetLabels(), ev.ObjectNew.GetLabels()) ||
 				!equality.Semantic.DeepEqual(ev.ObjectOld.GetOwnerReferences(), ev.ObjectNew.GetOwnerReferences())
@@ -1060,13 +1060,19 @@ func ownedConfigMapHandler(gwNS string, stateCache *GatewayStateCache) handler.E
 				q.Add(reconcile.Request{NamespacedName: newGW})
 			}
 		},
-		DeleteFunc: func(_ context.Context, ev event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+		DeleteFunc: func(ctx context.Context, ev event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if enqueueTrustedKeys(ctx, ev.Object, q) {
+				return
+			}
 			if gwKey, ok := isControlledBySSHGateway(gwNS, ev.Object); ok {
 				stateCache.MarkShardsDirty(gwKey.Name)
 				q.Add(reconcile.Request{NamespacedName: gwKey})
 			}
 		},
-		GenericFunc: func(_ context.Context, ev event.GenericEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+		GenericFunc: func(ctx context.Context, ev event.GenericEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if enqueueTrustedKeys(ctx, ev.Object, q) {
+				return
+			}
 			if gwKey, ok := isControlledBySSHGateway(gwNS, ev.Object); ok {
 				stateCache.MarkShardsDirty(gwKey.Name)
 				q.Add(reconcile.Request{NamespacedName: gwKey})
@@ -1146,7 +1152,7 @@ func (r *SSHGatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&appsv1.Deployment{}, builder.WithPredicates(gatewayOwnedDeploymentPredicate())).
 		Owns(&corev1.Service{}, builder.WithPredicates(gatewayOwnedServicePredicate())).
 		Owns(&corev1.Secret{}, builder.WithPredicates(gatewayOwnedSecretPredicate())).
-		Watches(&corev1.ConfigMap{}, ownedConfigMapHandler(r.GatewayNamespace, r.StateCache),
+		Watches(&corev1.ConfigMap{}, ownedConfigMapHandler(c, r.GatewayNamespace, r.StateCache),
 			builder.WithPredicates(gatewayOwnedConfigMapPredicate())).
 		Owns(&policyv1.PodDisruptionBudget{}, builder.WithPredicates(gatewayOwnedPDBPredicate())).
 		Owns(&networkingv1.NetworkPolicy{}, builder.WithPredicates(gatewayOwnedNetworkPolicyPredicate())).

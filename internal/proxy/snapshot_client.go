@@ -97,6 +97,9 @@ func NewSnapshotClient(cfg SnapshotClientConfig) (*SnapshotClient, error) {
 	if client == nil {
 		client = &http.Client{
 			Timeout: defaultHTTPTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("snapshot client: HTTP redirects are not permitted")
+			},
 			Transport: &http.Transport{
 				Proxy:               nil,
 				MaxIdleConnsPerHost: 8,
@@ -276,6 +279,7 @@ func (c *SnapshotClient) SyncOnce(ctx context.Context) error {
 	if err := os.MkdirAll(c.cacheDir, 0o700); err != nil {
 		return fmt.Errorf("create snapshot cache directory: %w", err)
 	}
+	prevGen := c.lastGeneration
 
 	staged, unchangedCount, err := c.stageChangedShards(ctx, manifest)
 	if err != nil {
@@ -288,6 +292,10 @@ func (c *SnapshotClient) SyncOnce(ctx context.Context) error {
 		return nil
 	}
 
+	activeIdxs := make(map[int]struct{}, len(manifest.Shards))
+	for _, entry := range manifest.Shards {
+		activeIdxs[entry.Index] = struct{}{}
+	}
 	for _, st := range staged {
 		if err := os.Rename(st.tmpPath, st.dstPath); err != nil {
 			cleanupStagedFiles(staged)
@@ -295,10 +303,11 @@ func (c *SnapshotClient) SyncOnce(ctx context.Context) error {
 		}
 		c.cachedShards[st.idx] = st.sha256Hex
 	}
+	removedOrphans := c.pruneOrphanShardsLocked(activeIdxs)
 
 	c.lastGeneration = manifest.Generation
 	c.hasSynced = true
-	if c.onSync != nil {
+	if (len(staged) > 0 || removedOrphans || manifest.Generation != prevGen) && c.onSync != nil {
 		c.onSync(manifest.Generation)
 	}
 	c.logger.Info("Synchronized signed route snapshot",
@@ -306,6 +315,42 @@ func (c *SnapshotClient) SyncOnce(ctx context.Context) error {
 		"shards", len(manifest.Shards),
 		"updated", len(staged))
 	return nil
+}
+
+func (c *SnapshotClient) pruneOrphanShardsLocked(activeIdxs map[int]struct{}) bool {
+	removed := false
+	for idx := range c.cachedShards {
+		if _, keep := activeIdxs[idx]; keep {
+			continue
+		}
+		_ = os.Remove(filepath.Join(c.cacheDir, sshgateway.RouteShardFileName(idx)))
+		delete(c.cachedShards, idx)
+		removed = true
+	}
+	entries, err := os.ReadDir(c.cacheDir)
+	if err != nil {
+		return removed
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasPrefix(name, "routes-") || !strings.HasSuffix(name, ".dat") {
+			continue
+		}
+		numStr := strings.TrimSuffix(strings.TrimPrefix(name, "routes-"), ".dat")
+		idx, parseErr := strconv.Atoi(numStr)
+		if parseErr != nil {
+			continue
+		}
+		if _, keep := activeIdxs[idx]; !keep {
+			if os.Remove(filepath.Join(c.cacheDir, name)) == nil {
+				removed = true
+			}
+		}
+	}
+	return removed
 }
 
 func (c *SnapshotClient) stageChangedShards(

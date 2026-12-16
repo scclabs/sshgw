@@ -53,6 +53,14 @@ jobs:
       - name: Smoke-test benchmarks
         run: go test -run=^$ -bench=. -benchtime=1x ./pkg/sshgateway ./internal/proxy ./internal/controller
 
+      - name: Build manager and standalone proxy binaries
+        run: make build
+
+      - name: Verify Dockerfile builds (full image and minimal proxy target)
+        run: |
+          docker build -t ghcr.io/scclabs/sshgw:ci-test .
+          docker build --target proxy -t ghcr.io/scclabs/sshgw-proxy:ci-test .
+
   lint:
     name: Lint
     runs-on: ubuntu-latest

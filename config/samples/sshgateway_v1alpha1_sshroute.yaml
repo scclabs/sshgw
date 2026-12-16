@@ -4,6 +4,9 @@ metadata:
   labels:
     app.kubernetes.io/name: sshgw
     app.kubernetes.io/managed-by: kustomize
+  # annotations:
+  #   # Opt in to on-demand auto-wake when the parent SSHGateway enables spec.autoWake:
+  #   sshgw.scclabs.dev/auto-wake: "true"
   name: app-ssh
   # The namespace of the route (and default namespace for backendRefs).
   namespace: demo
@@ -20,6 +23,7 @@ spec:
         # that references it, so keep it unique across the gateway.
         - username: alice
       # disabled: false
+      # requireHardwareKey: false     # Require FIDO2/U2F hardware-backed keys for this rule
       # The public keys allowed to log in as alice. Only key authentication is
       # accepted: there is no password.
       # NOTE: Example RFC 8032 test-vector public key below — replace with your own public key!

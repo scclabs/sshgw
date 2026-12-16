@@ -4,6 +4,7 @@ package proxy
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"sync/atomic"
 
@@ -23,9 +24,17 @@ func mmapReadOnlyFile(f *os.File, size int) (*mmapRegion, error) {
 	if size <= 0 {
 		return nil, fmt.Errorf("mmap file: invalid size %d", size)
 	}
-	mapped, err := unix.Mmap(int(f.Fd()), 0, size, unix.PROT_READ, unix.MAP_SHARED)
+	mapped, err := unix.Mmap(-1, 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
 	if err != nil {
-		return nil, fmt.Errorf("mmap file: %w", err)
+		return nil, fmt.Errorf("mmap file anon: %w", err)
+	}
+	if _, err := io.ReadFull(io.NewSectionReader(f, 0, int64(size)), mapped); err != nil {
+		_ = unix.Munmap(mapped)
+		return nil, fmt.Errorf("read binary shard into anon mmap: %w", err)
+	}
+	if err := unix.Mprotect(mapped, unix.PROT_READ); err != nil {
+		_ = unix.Munmap(mapped)
+		return nil, fmt.Errorf("mprotect file anon read-only: %w", err)
 	}
 	reg := &mmapRegion{data: mapped, unmap: true}
 	reg.refs.Store(1)

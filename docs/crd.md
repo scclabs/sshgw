@@ -89,7 +89,7 @@ spec:
 | `spec.topologySpreadConstraints` | 空 | 拓扑分布约束（≤16）。 |
 | `spec.priorityClassName` | 空 | Pod 优先级类名（≤253）。 |
 | `spec.podLabels` | 空 | 附加到网关 Pod 的自定义标签（受 CRD 条目数上限校验；禁止 `control-plane` 及 `app.kubernetes.io/`、`sshgw.scclabs.dev/`、`kubernetes.io/`、`k8s.io/` 前缀并执行防御性剥离）。 |
-| `spec.podAnnotations` | 空 | 附加到网关 Pod 的自定义注解（启用 `metrics` 时与 `prometheus.io/*` 合并，用户键值优先；禁止安全/CNI/Mesh/控制面敏感前缀如 `sshgw.scclabs.dev/`、`kubectl.kubernetes.io/`、`kubernetes.io/`、`k8s.io/`、`container.apparmor.security.beta.kubernetes.io/`、`seccomp.security.alpha.kubernetes.io/`、`vault.hashicorp.com/`、`*.istio.io/`、`*linkerd.io/`、`k8s.v1.cni.cncf.io/`、`cni.projectcalico.org/`、`policy.cilium.io/`、`io.cilium/` 并执行防御性剥离）。 |
+| `spec.podAnnotations` | 空 | 附加到网关 Pod 的自定义注解（启用 `metrics` 时与 `prometheus.io/*` 合并，用户键值优先；禁止保留及安全敏感前缀 `sshgw.scclabs.dev/`、`kubectl.kubernetes.io/`、`kubernetes.io/`、`k8s.io/`、`container.apparmor.security.beta.kubernetes.io/`、`seccomp.security.alpha.kubernetes.io/` 并执行防御性剥离）。 |
 
 ### 网络与 Service 扩展
 
@@ -124,6 +124,11 @@ spec:
 | `spec.maxConcurrentSessionsPerUser` | 空（不限制） | 单网关 Pod 上每个登录用户名的并发活跃 SSH 连接上限（`1`–`4096`）；超限时拒绝新建连接、记录含 `keyFingerprint` 的告警日志并递增 `sshgw_proxy_user_session_limit_rejects_total`。 |
 | `spec.requireHardwareKey` | `false` | 为 `true` 时，挂载到本网关的所有路由均仅允许 FIDO2/U2F 硬件驻留公钥（`sk-ssh-ed25519@openssh.com`、`sk-ecdsa-sha2-nistp256@openssh.com`），包含普通软件公钥的路由将被控制面与数据面双重 fail-closed 拒绝（`InvalidAuthorizedKeys`）。 |
 | `spec.upstreamDialTimeout` | `10s` | 拨号并与上游后端 `sshd` 完成 SSH 握手的超时上限（`1s`–`60s`，CEL 校验），渲染为数据面 `--upstream-dial-timeout`。 |
+| `spec.autoWake.enabled` | `false` | 是否启用按需自动唤醒：当带有注解 `sshgw.scclabs.dev/auto-wake: "true"`（或兼容 `devbox.scclabs.dev/auto-wake: "true"`）的 `SSHRoute` 上游后端处于缩容挂起（首次 TCP 拨号失败）时，由 `sshgw-proxy` 调用 `spec.autoWake.url`（`POST /v1/wake/{namespace}/{name}`）唤醒工作负载并在就绪后无感完成 SSH 建连（唤醒期间通过会话 `stderr` 输出状态提示并响应客户端 `keepalive@openssh.com` 保活，同目标并发连接自动单飞合并）。 |
+| `spec.autoWake.url` | 空 | 自动唤醒服务基础 URL（`http://` 或 `https://`，最长 512 字符，禁止 userinfo/query/fragment 及回环、链路本地、元数据 IP、`kubernetes.default` 等 SSRF 目标；**CEL 校验**：启用时必填）。开启 `spec.networkPolicy.enabled=true` 且未自定义 `egressTo` 时自动放行对目标服务命名空间与端口的 TCP 出站。 |
+| `spec.autoWake.authTokenSecretName` | 空 | 网关命名空间内承载唤醒服务 Bearer Token 的 `type: Opaque` Secret 名（DNS 子域名，≤253，不得为 `sshgw-identity`、`sshgw-*-hostkey` 或受管 Secret，且不得包含私钥 PEM 或换行符）；以只读卷投影至 `/etc/sshgw/autowake/token`（`--auto-wake-token-file`，不注入 Pod `env`，支持零重启轮换）。 |
+| `spec.autoWake.authTokenSecretKey` | `token` | `authTokenSecretName` 中存放 Bearer Token 的数据键名（1–253）。 |
+| `spec.autoWake.timeout` | `150s` | 单次自动唤醒请求及等待后端 `sshd` 就绪的总超时时长（`1s`–`300s`，CEL 校验），渲染为数据面 `--auto-wake-timeout`。 |
 | `spec.bannerText` | 空 | 连接认证前展示的 SSH Banner 文本（≤4096 字节，禁止 NUL 字节；`$` 自动转义为 `$$` 防止 kubelet 环境变量展开）。**安全建议**：保持中性提示（如 `"Authorized access only.\n"`），避免泄露集群名、网关名或环境信息。 |
 | `spec.metrics.enabled` | `false` | 是否启用 `sshgw-proxy` 低基数 Prometheus 指标端点并创建内部 `ClusterIP` Service `sshgw-<gateway>-metrics`。 |
 | `spec.metrics.port` | `9000` | 指标监听端口（1–65535）；**CEL 校验**：启用时不得与 `listeners[0].port`（默认 `2222`）相同。 |
@@ -183,7 +188,7 @@ spec:
 | `spec.rules[].deniedCIDRs` | 否（≤64，单项 ≤64 字符） | 拒绝的客户端源 IPv4/IPv6 CIDR，**优先于** `allowedCIDRs`；与 `allowedCIDRs` 均要求网关保留真实客户端 IP（`externalTrafficPolicy: Local` 或 `proxyProtocol`）。 |
 | `spec.rules[].backendRefs` | 是（恰好 1 个） | `name`（DNS 标签 ≤63）为后端 `Service` 名（**必须定义非空 `spec.selector`**，禁止无 selector 的 Service 与 `ExternalName` 以防跨命名空间 `Endpoints` SSRF；违反时报 `BackendNotFound` 且不保留用户名）；`namespace`（可选，DNS 标签 ≤63，默认同命名空间；**跨命名空间时需目标命名空间存在匹配的 `SSHReferenceGrant`**）；`port`（1–65535，CRD 默认 `22`）；`username` 为网关登录后端的账号（≤32，`^[a-z_][a-z0-9_-]{0,31}$`）；`hostKey` 为可选内联 OpenSSH 主机公钥行（≤16384）。 |
 
-客户端以 `username` 登录网关，网关再以 `backendRefs[].username` 登录后端，两个账号可以不同。
+客户端以 `username` 登录网关，网关再以 `backendRefs[].username` 登录后端，两个账号可以不同。当父网关开启 `spec.autoWake.enabled=true` 时，为 `SSHRoute` 添加注解 `sshgw.scclabs.dev/auto-wake: "true"`（或 `devbox.scclabs.dev/auto-wake: "true"`）即可启用按需自动唤醒（未标注的路由默认不触发唤醒且优先走 ClusterIP 快路径）。
 
 ## SSHReferenceGrant
 

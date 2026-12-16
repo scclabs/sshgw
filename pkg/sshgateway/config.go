@@ -64,7 +64,11 @@ type Route struct {
 	Disabled  bool
 	Expired   bool
 	ExpiredAt time.Time
-	Rules     []Rule
+	// ExpiresAtUnix carries the active future expiration timestamp in UNIX
+	// seconds (0 when none) so only the accepted route's expiry is emitted into
+	// RouteEntry without post-build cross-route username map lookups.
+	ExpiresAtUnix int64
+	Rules         []Rule
 }
 
 // AccessPolicy enforces an independent source-CIDR policy on a route rule
@@ -117,6 +121,9 @@ type Rule struct {
 	BackendRef string
 	// Backend is the host:port of the sshd the rule forwards to.
 	Backend string
+	// ResolvedClusterIP records whether Backend was pre-resolved to a direct
+	// ClusterIP:port literal.
+	ResolvedClusterIP bool
 	// BackendUser is the account the connection is forwarded as on the backend.
 	// The client username selects the route; the backend sees this account.
 	BackendUser string
@@ -1127,7 +1134,7 @@ func buildPlan(routes []Route, opts BuildOptions) (Plan, map[string]int) {
 	allUsernames := make([]string, 0, len(ordered))
 	totalEstBytes := 96 // shard 0 revision + gateway header line
 
-	appendPrepared := func(routeKey string, pr preparedRule) int {
+	appendPrepared := func(routeKey string, expiresAtUnix int64, pr preparedRule) int {
 		for _, u := range pr.rule.Usernames {
 			claimed[u] = true
 		}
@@ -1144,6 +1151,8 @@ func buildPlan(routes []Route, opts BuildOptions) (Plan, map[string]int) {
 			Usernames:          allUsernames[uStart:uEnd:uEnd],
 			Backend:            pr.rule.Backend,
 			BackendUser:        pr.rule.BackendUser,
+			ExpiresAtUnix:      expiresAtUnix,
+			ResolvedClusterIP:  pr.rule.ResolvedClusterIP,
 			WireKeysB64:        pr.wireKeysB64,
 			HostKeyLine:        pr.hostKeyLine,
 			AllowedCIDRs:       pr.allowedCIDRs,
@@ -1221,10 +1230,10 @@ func buildPlan(routes []Route, opts BuildOptions) (Plan, map[string]int) {
 		rk := key(route)
 		var addedCount int
 		if len(multi) == 0 {
-			addedCount += appendPrepared(rk, single)
+			addedCount += appendPrepared(rk, route.ExpiresAtUnix, single)
 		} else {
 			for j := range multi {
-				addedCount += appendPrepared(rk, multi[j])
+				addedCount += appendPrepared(rk, route.ExpiresAtUnix, multi[j])
 			}
 		}
 		for _, u := range disabledAdded {
@@ -1268,7 +1277,10 @@ func estimateRouteDeltaBytes(
 	pr preparedRule,
 	seenKeySets, seenHostKeys, seenPolicies map[string]struct{},
 ) int {
-	n := 20 + len(pr.rule.Backend) + len(pr.rule.BackendUser)
+	n := 20 + len(pr.rule.Backend) + len(pr.rule.BackendUser) + len(pr.rule.WakeTarget)
+	if pr.rule.RequireHardwareKey {
+		n += 3
+	}
 	for _, u := range pr.rule.Usernames {
 		n += len(u) + 1
 	}

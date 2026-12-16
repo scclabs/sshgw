@@ -126,7 +126,7 @@ type shardPlanHint struct {
 // gateway namespace, which is the default.
 func parentGateway(ref v1.ParentReference, gatewayNamespace string) types.NamespacedName {
 	ns := gatewayNamespace
-	if ref.Namespace != nil {
+	if ref.Namespace != nil && *ref.Namespace != "" {
 		ns = *ref.Namespace
 	}
 	return types.NamespacedName{Namespace: ns, Name: ref.Name}
@@ -457,7 +457,6 @@ func planSSHGatewayWithCache(
 		attached = make([]sshgateway.Route, 0, len(routes.Items))
 	}
 	var nextExpiry time.Time
-	var userExpiresAt map[string]int64
 	cachedCount := 0
 
 	for i := range routes.Items {
@@ -484,20 +483,6 @@ func planSSHGatewayWithCache(
 		if !admitted {
 			continue
 		}
-		if !futureExp.IsZero() && !expired && !route.Spec.Disabled {
-			expUnix := futureExp.Unix()
-			for j := range gwRoute.Rules {
-				if gwRoute.Rules[j].Disabled {
-					continue
-				}
-				for _, u := range gwRoute.Rules[j].Usernames {
-					if userExpiresAt == nil {
-						userExpiresAt = make(map[string]int64)
-					}
-					userExpiresAt[u] = expUnix
-				}
-			}
-		}
 		if gwState != nil {
 			gwState.builder.Set(gwRoute, version)
 		} else {
@@ -523,7 +508,6 @@ func planSSHGatewayWithCache(
 			MaxUsernamesPerNamespace: maxUsers,
 			RequireHardwareKey:       gw.Spec.RequireHardwareKey,
 		})
-		enrichPlanRouteEntries(&plan, userExpiresAt)
 		return gatewayPlanResult{
 			plan:              plan,
 			nextExpiry:        nextExpiry,
@@ -534,7 +518,6 @@ func planSSHGatewayWithCache(
 	// The incremental Builder re-evaluates only routes whose content or
 	// username-claim context changed and returns exactly sshgateway.Build's plan.
 	plan := gwState.builder.Commit()
-	enrichPlanRouteEntries(&plan, userExpiresAt)
 	res := gatewayPlanResult{
 		plan:              plan,
 		nextExpiry:        nextExpiry,
@@ -546,26 +529,6 @@ func planSSHGatewayWithCache(
 	changedTooLarge := updateConfigTooLargeLocked(gwState, plan.Problems)
 	stateCache.emitRouteEvents(changedTooLarge)
 	return res, nil
-}
-
-func enrichPlanRouteEntries(plan *sshgateway.Plan, userExpiresAt map[string]int64) {
-	for i := range plan.Routes {
-		e := &plan.Routes[i]
-		if host, _, err := net.SplitHostPort(e.Backend); err == nil {
-			if ip, ipErr := netip.ParseAddr(host); ipErr == nil && !ip.IsUnspecified() {
-				e.ResolvedClusterIP = true
-			}
-		}
-		if len(userExpiresAt) > 0 && len(e.Usernames) > 0 {
-			if exp, ok := userExpiresAt[e.Usernames[0]]; ok {
-				e.ExpiresAtUnix = exp
-			} else {
-				e.ExpiresAtUnix = 0
-			}
-		} else {
-			e.ExpiresAtUnix = 0
-		}
-	}
 }
 
 // builderBackendNamespaces returns collectAcceptedBackendNamespaces over the
@@ -777,13 +740,18 @@ func buildGatewayRoute(
 	depCache *depLookupCache,
 	depRec *routeDepRecorder,
 ) (sshgateway.Route, time.Time, error) {
+	var expiresAtUnix int64
+	if !expired && !route.Spec.Disabled && route.Spec.ExpiresAt != nil {
+		expiresAtUnix = route.Spec.ExpiresAt.Unix()
+	}
 	gwRoute := sshgateway.Route{
-		Namespace: route.Namespace,
-		Name:      route.Name,
-		Created:   route.CreationTimestamp.Time,
-		Disabled:  route.Spec.Disabled,
-		Expired:   expired,
-		ExpiredAt: expiredAt,
+		Namespace:     route.Namespace,
+		Name:          route.Name,
+		Created:       route.CreationTimestamp.Time,
+		Disabled:      route.Spec.Disabled,
+		Expired:       expired,
+		ExpiredAt:     expiredAt,
+		ExpiresAtUnix: expiresAtUnix,
 	}
 	if expired {
 		return gwRoute, time.Time{}, nil
@@ -1409,6 +1377,7 @@ func resolveRulesDetailed(
 				}
 				rule.RefNotPermitted = refNotPermitted
 				rule.Backend, rule.HostKey = rb.addr, rb.hostKey
+				rule.ResolvedClusterIP = rb.resolvedClusterIP
 				rule.HostKeyError = rb.hostKeyErr
 				rule.HostKeyInlineInvalid = rb.hostKeyInlineInvalid
 				rule.BackendInvalid = rb.externalName || rb.noSelector || rb.forbiddenTarget
@@ -1805,6 +1774,8 @@ func loadAuthorizedKeysSource(
 
 func isProtectedGatewaySecretName(name string) bool {
 	return name == naming.SSHIdentitySecretName ||
+		name == naming.SnapshotSigningSecretName ||
+		strings.HasPrefix(name, "sh.helm.release.") ||
 		(strings.HasPrefix(name, sshgwNamePrefix) && strings.HasSuffix(name, hostKeySecretSuffix))
 }
 
@@ -1871,7 +1842,7 @@ func isProtectedBackendService(svc *corev1.Service) bool {
 	if svc == nil {
 		return false
 	}
-	if svc.Namespace == "default" && svc.Name == "kubernetes" {
+	if svc.Namespace == "default" && svc.Name == kubeAPIServiceName {
 		return true
 	}
 	if svc.Labels[naming.LabelManagedBy] == naming.ManagedBy {
@@ -1880,7 +1851,9 @@ func isProtectedBackendService(svc *corev1.Service) bool {
 	if svc.Labels["control-plane"] == "controller-manager" {
 		return true
 	}
-	if comp := svc.Labels[naming.LabelComponent]; comp == "controller-manager" || comp == "gateway" || comp == "metrics" {
+	if comp := svc.Labels[naming.LabelComponent]; comp == "controller-manager" ||
+		comp == "gateway" || comp == "metrics" || comp == "snapshot" ||
+		comp == naming.ComponentSSHGateway || comp == naming.ComponentSSHGatewayMetrics {
 		return true
 	}
 	return false
@@ -1923,17 +1896,19 @@ func resolveBackend(
 		return resolvedBackend{}, err
 	}
 	noSelector := len(svc.Spec.Selector) == 0
+	protected := isProtectedBackendService(svc)
 	svcSt := depState{
 		rv:           svc.ResourceVersion,
 		clusterIP:    svc.Spec.ClusterIP,
 		externalName: svc.Spec.Type == corev1.ServiceTypeExternalName,
 		noSelector:   noSelector,
+		protected:    protected,
 	}
 	if depCache != nil {
 		depCache.services[svcKey] = svcSt
 	}
 	depRec.add(depKindService, svcKey, svcSt)
-	if isProtectedBackendService(svc) {
+	if protected {
 		return resolvedBackend{
 			forbiddenTarget: true,
 			forbiddenErr:    fmt.Sprintf("backend Service %q is a protected gateway or controller Service", svcKey.String()),
@@ -2178,12 +2153,14 @@ func backendRequestsForGatewayNS(
 // routesForAuthorizedKeysSource returns SSHRoutes referencing obj (ConfigMap or
 // Secret) via authorizedKeysFrom.
 func routesForAuthorizedKeysSource(ctx context.Context, c client.Reader, obj client.Object) []v1.SSHRoute {
-	var field string
+	var field, kindKey string
 	switch obj.(type) {
 	case *corev1.ConfigMap:
 		field = indexRouteAuthKeysConfigMap
+		kindKey = "configMap"
 	case *corev1.Secret:
 		field = indexRouteAuthKeysSecret
+		kindKey = "secret"
 	default:
 		return nil
 	}
@@ -2192,7 +2169,7 @@ func routesForAuthorizedKeysSource(ctx context.Context, c client.Reader, obj cli
 		client.MatchingFields{field: backendKey(obj.GetNamespace(), obj.GetName())},
 	); err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to list SSHRoutes for authorizedKeysFrom source",
-			"source", obj.GetName(), "namespace", obj.GetNamespace(), "field", field)
+			kindKey, obj.GetName(), "namespace", obj.GetNamespace(), "field", field)
 		return nil
 	}
 	return list.Items
@@ -2436,7 +2413,7 @@ func gatewaySecretRequests(ctx context.Context, c client.Reader, gatewayNamespac
 				directReqs = []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: gatewayNamespace, Name: gwName}}}
 			}
 		} else {
-			directReqs = gatewayRequestsForExtraHostKey(ctx, c, gatewayNamespace, obj.GetName())
+			directReqs = gatewayRequestsForGatewaySecret(ctx, c, gatewayNamespace, obj.GetName())
 		}
 	}
 	routeReqs := gatewaysForRoutes(gatewayNamespace, routesForSecret(ctx, c, obj))
@@ -2473,7 +2450,8 @@ func collectGatewayRequests(
 		opts = append(opts, client.InNamespace(gatewayNamespace))
 	}
 	if err := c.List(ctx, list, opts...); err != nil {
-		logf.FromContext(ctx).Error(err, "Failed to list SSHGateways", "reason", reason)
+		logf.FromContext(ctx).Error(err, "Failed to list SSHGateways",
+			"namespace", gatewayNamespace, "reason", reason)
 		return nil
 	}
 	reqs := make([]reconcile.Request, 0, len(list.Items))
@@ -2497,9 +2475,12 @@ func gatewayRequestsForClass(ctx context.Context, c client.Reader, gatewayNamesp
 	})
 }
 
-func gatewayRequestsForExtraHostKey(ctx context.Context, c client.Reader, gatewayNamespace, secretName string) []reconcile.Request {
-	return collectGatewayRequests(ctx, c, gatewayNamespace, "extraHostKey", func(gw *v1.SSHGateway) bool {
-		return gw.Spec.ExtraHostKeySecretName == secretName
+func gatewayRequestsForGatewaySecret(ctx context.Context, c client.Reader, gatewayNamespace, secretName string) []reconcile.Request {
+	return collectGatewayRequests(ctx, c, gatewayNamespace, "gatewaySecret", func(gw *v1.SSHGateway) bool {
+		if gw.Spec.ExtraHostKeySecretName == secretName {
+			return true
+		}
+		return gw.Spec.AutoWake != nil && strings.TrimSpace(gw.Spec.AutoWake.AuthTokenSecretName) == secretName
 	})
 }
 

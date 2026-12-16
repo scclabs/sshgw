@@ -442,6 +442,15 @@ func (b *BinaryShard) validateRouteRecords(ksCount, hkCount, cidrCount, polCount
 		if uint64(refStart)+uint64(refCount) > uint64(polRefCount) || refCount > polCount {
 			return errors.New("route policy refs out of bounds")
 		}
+		wtOff := binary.LittleEndian.Uint32(b.buf[off+56 : off+60])
+		wtLen := binary.LittleEndian.Uint32(b.buf[off+60 : off+64])
+		if wtLen == 0 {
+			if wtOff != 0 {
+				return errors.New("route empty wakeTarget offset must be zero")
+			}
+		} else if !b.validateArenaSlice(wtOff, wtLen, 512) {
+			return errors.New("route wakeTarget arena string out of bounds")
+		}
 	}
 	return nil
 }
@@ -514,12 +523,12 @@ func (b *BinaryShard) BackendBytes(ref BinaryRouteRef) []byte {
 	if !ok {
 		return nil
 	}
-	off := int(binary.LittleEndian.Uint32(b.buf[ro+12 : ro+16]))
-	length := int(binary.LittleEndian.Uint32(b.buf[ro+16 : ro+20]))
-	if off < int(b.arenaOff) || off+length > int(b.dataLen) {
+	off := binary.LittleEndian.Uint32(b.buf[ro+12 : ro+16])
+	length := binary.LittleEndian.Uint32(b.buf[ro+16 : ro+20])
+	if off < b.arenaOff || uint64(off)+uint64(length) > uint64(b.dataLen) {
 		return nil
 	}
-	return b.buf[off : off+length]
+	return b.buf[int(off) : int(off)+int(length)]
 }
 
 // BackendUser returns the backend SSH login username for ref.
@@ -533,12 +542,12 @@ func (b *BinaryShard) BackendUserBytes(ref BinaryRouteRef) []byte {
 	if !ok {
 		return nil
 	}
-	off := int(binary.LittleEndian.Uint32(b.buf[ro+20 : ro+24]))
-	length := int(binary.LittleEndian.Uint32(b.buf[ro+24 : ro+28]))
-	if off < int(b.arenaOff) || off+length > int(b.dataLen) {
+	off := binary.LittleEndian.Uint32(b.buf[ro+20 : ro+24])
+	length := binary.LittleEndian.Uint32(b.buf[ro+24 : ro+28])
+	if off < b.arenaOff || uint64(off)+uint64(length) > uint64(b.dataLen) {
 		return nil
 	}
-	return b.buf[off : off+length]
+	return b.buf[int(off) : int(off)+int(length)]
 }
 
 // ResolvedClusterIP reports whether the route's backend carries a pre-resolved ClusterIP literal.
@@ -583,15 +592,15 @@ func (b *BinaryShard) WakeTargetBytes(ref BinaryRouteRef) []byte {
 	if !ok {
 		return nil
 	}
-	off := int(binary.LittleEndian.Uint32(b.buf[ro+56 : ro+60]))
-	length := int(binary.LittleEndian.Uint32(b.buf[ro+60 : ro+64]))
+	off := binary.LittleEndian.Uint32(b.buf[ro+56 : ro+60])
+	length := binary.LittleEndian.Uint32(b.buf[ro+60 : ro+64])
 	if length == 0 {
 		return nil
 	}
-	if off < int(b.arenaOff) || off+length > int(b.dataLen) {
+	if off < b.arenaOff || uint64(off)+uint64(length) > uint64(b.dataLen) {
 		return nil
 	}
-	return b.buf[off : off+length]
+	return b.buf[int(off) : int(off)+int(length)]
 }
 
 // AuthorizeKey checks in constant-work per keyset whether wireKey matches an
@@ -828,8 +837,10 @@ func addrToCanonicalU128(addr netip.Addr) (u128, bool, bool) {
 }
 
 // CheckACL evaluates three-layer fail-closed CIDR intersection
-// (Gateway AND SSHAccessPolicies AND Route) plus route expiration at nowUnix
-// in O(log N) binary search with zero heap allocations.
+// (Gateway [encoded on shard 0] AND SSHAccessPolicies AND Route) plus route
+// expiration at nowUnix in O(log N) binary search with zero heap allocations.
+// Callers evaluating multi-shard snapshots must check shard 0's gateway ACL in
+// addition to the target shard's CheckACL.
 func (b *BinaryShard) CheckACL(ref BinaryRouteRef, clientIP netip.Addr, nowUnix int64) (bool, string) {
 	ro, ok := b.routeOffset(ref)
 	if !ok {
@@ -879,6 +890,8 @@ func (b *BinaryShard) CheckACL(ref BinaryRouteRef, clientIP netip.Addr, nowUnix 
 					return false, "client IP not allowed by access policy"
 				}
 			}
+		} else {
+			return false, "invalid access policy reference"
 		}
 	}
 
