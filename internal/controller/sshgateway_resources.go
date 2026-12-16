@@ -87,6 +87,9 @@ const (
 	proxyRecordingsDir = "/var/log/sshgw/recordings"
 	// proxySnapshotCacheDir is a writable EmptyDir mount for Hyperscale signed snapshots.
 	proxySnapshotCacheDir = "/var/cache/sshgw/snapshot"
+	// proxyAutoWakeTokenDir is where the optional auto-wake Bearer token Secret is projected.
+	proxyAutoWakeTokenDir  = "/etc/sshgw/autowake"
+	proxyAutoWakeTokenFile = "token"
 	// proxyUID runs the sshgw proxy without root. The mounted files are
 	// group-readable through the fsGroup, so this user can read them.
 	proxyUID int64 = 65532
@@ -97,6 +100,7 @@ const (
 	proxyTmpVolume           = "tmp"
 	proxyRecordingsVolume    = "recordings"
 	proxySnapshotCacheVolume = "snapshot-cache"
+	proxyAutoWakeVolume      = "auto-wake-token"
 
 	defaultSnapshotCacheEmptyDirSize = "512Mi"
 
@@ -133,6 +137,9 @@ const (
 	maxConcurrentSessionsPerUserLimit          = 4096
 	minUpstreamDialTimeout                     = time.Second
 	maxUpstreamDialTimeout                     = 60 * time.Second
+	minAutoWakeTimeout                         = time.Second
+	maxAutoWakeTimeout                         = 300 * time.Second
+	maxFailToBanMaxFailures              int32 = 1000
 	maxProxyReadHeaderTimeout                  = 30 * time.Second
 	defaultAuditEmptyDirSize                   = "256Mi"
 	minNodePort                          int32 = 30000
@@ -146,6 +153,9 @@ const (
 	prefixKubectl              = "kubectl.kubernetes.io/"
 	prefixKubernetes           = "kubernetes.io/"
 	prefixK8s                  = "k8s.io/"
+	schemeHTTP                 = "http"
+	schemeHTTPS                = "https"
+	kubeAPIServiceName         = "kubernetes"
 )
 
 var (
@@ -297,6 +307,9 @@ func (r *SSHGatewayReconciler) validateGatewaySpec(
 
 	extraPub, extraKeyName, reason, msg, err := r.validateExtraHostKey(ctx, gw)
 	if err != nil || reason != "" {
+		return validatedGatewayConfig{}, reason, msg, err
+	}
+	if reason, msg, err := r.validateAutoWake(ctx, gw); err != nil || reason != "" {
 		return validatedGatewayConfig{}, reason, msg, err
 	}
 
@@ -582,6 +595,9 @@ func validateFailToBan(ftb *v1.SSHGatewayFailToBanSpec) ([]string, string, strin
 	if ftb == nil || !ftb.Enabled {
 		return nil, "", ""
 	}
+	if ftb.MaxFailures < 0 || ftb.MaxFailures > maxFailToBanMaxFailures {
+		return nil, v1.SSHReasonInvalid, "failToBan.maxFailures must be between 1 and 1000"
+	}
 	if ftb.BanDuration != nil && ftb.BanDuration.Duration <= 0 {
 		return nil, v1.SSHReasonInvalid, "failToBan.banDuration must be positive"
 	}
@@ -590,6 +606,116 @@ func validateFailToBan(ftb *v1.SSHGatewayFailToBanSpec) ([]string, string, strin
 		return nil, v1.SSHReasonInvalidCIDR, fmt.Sprintf("invalid failToBan.ignoreIPs: %s", err)
 	}
 	return ignores, "", ""
+}
+
+func (r *SSHGatewayReconciler) validateAutoWake(ctx context.Context, gw *v1.SSHGateway) (string, string, error) {
+	aw := gw.Spec.AutoWake
+	if aw == nil {
+		return "", "", nil
+	}
+	if aw.Timeout != nil {
+		d := aw.Timeout.Duration
+		if d < minAutoWakeTimeout || d > maxAutoWakeTimeout {
+			return v1.SSHReasonInvalid, "autoWake.timeout must be between 1s and 300s", nil
+		}
+	}
+	if !aw.Enabled {
+		return "", "", nil
+	}
+	rawURL := strings.TrimSpace(aw.URL)
+	if rawURL == "" {
+		return v1.SSHReasonInvalid, "autoWake.url must be non-empty when autoWake is enabled", nil
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) || u.Hostname() == "" ||
+		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return v1.SSHReasonInvalid, "autoWake.url must be a valid http or https base URL without userinfo, query, or fragment", nil
+	}
+	if rawPort := u.Port(); rawPort != "" {
+		if p, pErr := strconv.Atoi(rawPort); pErr != nil || p < 1 || p > 65535 {
+			return v1.SSHReasonInvalid, "autoWake.url port must be between 1 and 65535", nil
+		}
+	}
+	if reason, msg := validateAutoWakeTargetHost(u.Hostname()); reason != "" {
+		return reason, msg, nil
+	}
+	return r.validateAutoWakeSecret(ctx, gw, aw)
+}
+
+func (r *SSHGatewayReconciler) validateAutoWakeSecret(
+	ctx context.Context,
+	gw *v1.SSHGateway,
+	aw *v1.SSHGatewayAutoWakeSpec,
+) (string, string, error) {
+	secName := strings.TrimSpace(aw.AuthTokenSecretName)
+	if secName == "" {
+		return "", "", nil
+	}
+	if isProtectedGatewaySecretName(secName) {
+		return v1.SSHReasonInvalid, "autoWake.authTokenSecretName must not reference a protected gateway Secret", nil
+	}
+	if r == nil || (r.Client == nil && r.APIReader == nil) {
+		return "", "", nil
+	}
+	secKey := strings.TrimSpace(aw.AuthTokenSecretKey)
+	if secKey == "" {
+		secKey = proxyAutoWakeTokenFile
+	}
+	sec, found, fetchErr := r.fetchGatewaySecret(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: secName})
+	if fetchErr != nil {
+		return "", "", fetchErr
+	}
+	const notFoundOrForbiddenMsg = "autoWake.authTokenSecretName Secret not found or not authorized for this SSHGateway"
+	if !found {
+		return v1.SSHReasonInvalid, notFoundOrForbiddenMsg, nil
+	}
+	if sec.Type != "" && sec.Type != corev1.SecretTypeOpaque {
+		return v1.SSHReasonInvalid, notFoundOrForbiddenMsg, nil
+	}
+	if sec.Labels[naming.LabelManagedBy] == naming.ManagedBy {
+		return v1.SSHReasonInvalid, notFoundOrForbiddenMsg, nil
+	}
+	if ctrlRef := metav1.GetControllerOf(sec); ctrlRef != nil &&
+		(ctrlRef.Kind != kindSSHGateway || ctrlRef.UID != gw.UID) {
+		return v1.SSHReasonInvalid, notFoundOrForbiddenMsg, nil
+	}
+	if ownerGW := sec.Labels[naming.LabelSSHGateway]; ownerGW != "" && ownerGW != gw.Name {
+		return v1.SSHReasonInvalid, notFoundOrForbiddenMsg, nil
+	}
+	rawTok := sec.Data[secKey]
+	if len(rawTok) == 0 {
+		return v1.SSHReasonInvalid, fmt.Sprintf("autoWake.authTokenSecretName Secret %q is missing non-empty key %q", secName, secKey), nil
+	}
+	if hasPrivateKeyPEMBytes(rawTok) {
+		return v1.SSHReasonInvalid, "autoWake.authTokenSecretName must not contain a private key", nil
+	}
+	if strings.ContainsAny(strings.TrimSpace(string(rawTok)), "\r\n") {
+		return v1.SSHReasonInvalid, "autoWake.authTokenSecretName token must be single-line", nil
+	}
+	return "", "", nil
+}
+
+func validateAutoWakeTargetHost(host string) (string, string) {
+	lower := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	if lower == "localhost" || lower == kubeAPIServiceName || strings.HasPrefix(lower, "kubernetes.default") {
+		return v1.SSHReasonInvalid, fmt.Sprintf("autoWake.url host %q is forbidden", host)
+	}
+	ip, err := netip.ParseAddr(lower)
+	if err != nil {
+		return "", ""
+	}
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.IsLoopback() || ip.IsUnspecified() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() ||
+		ip == netip.MustParseAddr("100.100.100.200") || ip == netip.MustParseAddr("fd00:ec2::254") {
+		return v1.SSHReasonInvalid, fmt.Sprintf("autoWake.url IP %q is forbidden", host)
+	}
+	if k8sHost := strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_HOST")); k8sHost != "" {
+		if k8sIP, kErr := netip.ParseAddr(k8sHost); kErr == nil && k8sIP.Unmap() == ip {
+			return v1.SSHReasonInvalid, fmt.Sprintf("autoWake.url IP %q is forbidden", host)
+		}
+	}
+	return "", ""
 }
 
 func validateAuditAndPDB(gw *v1.SSHGateway) (string, string) {
@@ -1765,6 +1891,9 @@ func proxyArgs(gw *v1.SSHGateway, cfg validatedGatewayConfig, gracePeriod int64,
 	}
 	if gw.Spec.AutoWake != nil && gw.Spec.AutoWake.Enabled && strings.TrimSpace(gw.Spec.AutoWake.URL) != "" {
 		args = append(args, "--auto-wake-url", strings.TrimSpace(gw.Spec.AutoWake.URL))
+		if strings.TrimSpace(gw.Spec.AutoWake.AuthTokenSecretName) != "" {
+			args = append(args, "--auto-wake-token-file", proxyAutoWakeTokenDir+"/"+proxyAutoWakeTokenFile)
+		}
 		if gw.Spec.AutoWake.Timeout != nil && gw.Spec.AutoWake.Timeout.Duration > 0 {
 			args = append(args, "--auto-wake-timeout", gw.Spec.AutoWake.Timeout.Duration.String())
 		}
@@ -1809,27 +1938,24 @@ func proxyArgs(gw *v1.SSHGateway, cfg validatedGatewayConfig, gracePeriod int64,
 	return args
 }
 
-func proxyEnv(gw *v1.SSHGateway) []corev1.EnvVar {
-	if gw == nil || gw.Spec.AutoWake == nil || !gw.Spec.AutoWake.Enabled {
-		return nil
+func autoWakeTokenSecretRef(gw *v1.SSHGateway) (secretName, secretKey string, ok bool) {
+	if gw == nil || gw.Spec.AutoWake == nil || !gw.Spec.AutoWake.Enabled ||
+		strings.TrimSpace(gw.Spec.AutoWake.URL) == "" {
+		return "", "", false
 	}
-	secName := strings.TrimSpace(gw.Spec.AutoWake.AuthTokenSecretName)
-	if secName == "" {
-		return nil
+	secretName = strings.TrimSpace(gw.Spec.AutoWake.AuthTokenSecretName)
+	if secretName == "" {
+		return "", "", false
 	}
-	secKey := strings.TrimSpace(gw.Spec.AutoWake.AuthTokenSecretKey)
-	if secKey == "" {
-		secKey = "token"
+	secretKey = strings.TrimSpace(gw.Spec.AutoWake.AuthTokenSecretKey)
+	if secretKey == "" {
+		secretKey = proxyAutoWakeTokenFile
 	}
-	return []corev1.EnvVar{{
-		Name: "SSHGW_AUTO_WAKE_TOKEN",
-		ValueFrom: &corev1.EnvVarSource{
-			SecretKeyRef: &corev1.SecretKeySelector{
-				LocalObjectReference: corev1.LocalObjectReference{Name: secName},
-				Key:                  secKey,
-			},
-		},
-	}}
+	return secretName, secretKey, true
+}
+
+func proxyEnv(_ *v1.SSHGateway) []corev1.EnvVar {
+	return nil
 }
 
 func appendFailToBanArgs(args []string, ftb *v1.SSHGatewayFailToBanSpec, ignoreIPs []string) []string {
@@ -1866,6 +1992,13 @@ func proxyVolumeMounts(gw *v1.SSHGateway, cfg validatedGatewayConfig) []corev1.V
 		mounts = append(mounts, corev1.VolumeMount{
 			Name:      proxySnapshotCacheVolume,
 			MountPath: proxySnapshotCacheDir,
+		})
+	}
+	if _, _, hasAutoWakeTok := autoWakeTokenSecretRef(gw); hasAutoWakeTok {
+		mounts = append(mounts, corev1.VolumeMount{
+			Name:      proxyAutoWakeVolume,
+			MountPath: proxyAutoWakeTokenDir,
+			ReadOnly:  true,
 		})
 	}
 	if auditEnabled(gw) {
@@ -1907,6 +2040,19 @@ func proxyVolumes(gw *v1.SSHGateway, hostKeySecret string, cfg validatedGatewayC
 			Name: proxySnapshotCacheVolume,
 			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
 				SizeLimit: &snapshotLimit,
+			}},
+		})
+	}
+	if secName, secKey, hasAutoWakeTok := autoWakeTokenSecretRef(gw); hasAutoWakeTok {
+		vols = append(vols, corev1.Volume{
+			Name: proxyAutoWakeVolume,
+			VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+				SecretName:  secName,
+				DefaultMode: new(int32(0o440)),
+				Items: []corev1.KeyToPath{{
+					Key:  secKey,
+					Path: proxyAutoWakeTokenFile,
+				}},
 			}},
 		})
 	}
@@ -2124,6 +2270,11 @@ func proxyNetworkPolicyWithSnapshot(
 		if snapRule, ok := snapshotEgressRule(gw.Namespace, snapshotURL); ok {
 			egress = append(egress, snapRule)
 		}
+		if gw.Spec.AutoWake != nil && gw.Spec.AutoWake.Enabled {
+			if wakeRule, ok := snapshotEgressRule(gw.Namespace, strings.TrimSpace(gw.Spec.AutoWake.URL)); ok {
+				egress = append(egress, wakeRule)
+			}
+		}
 	}
 
 	objMeta := proxyMeta(gw, name)
@@ -2211,7 +2362,7 @@ func snapshotEgressRule(gwNamespace, snapshotURL string) (networkingv1.NetworkPo
 			return networkingv1.NetworkPolicyEgressRule{}, false
 		}
 		port = int32(p)
-	} else if u.Scheme == "https" {
+	} else if u.Scheme == schemeHTTPS {
 		port = 443
 	} else {
 		port = 80

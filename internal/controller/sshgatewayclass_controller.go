@@ -51,7 +51,18 @@ func (r *SSHGatewayClassReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if err := r.Get(ctx, req.NamespacedName, orig); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if !orig.DeletionTimestamp.IsZero() || orig.Spec.ControllerName != v1.SSHGatewayControllerName {
+	if !orig.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+	if orig.Spec.ControllerName != v1.SSHGatewayControllerName {
+		if cond := meta.FindStatusCondition(orig.Status.Conditions, v1.SSHConditionAccepted); cond != nil &&
+			cond.Message == acceptedGatewayClassMessage {
+			class := orig.DeepCopy()
+			meta.RemoveStatusCondition(&class.Status.Conditions, v1.SSHConditionAccepted)
+			if err := r.Status().Patch(ctx, class, client.MergeFrom(orig)); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		return ctrl.Result{}, nil
 	}
 	if cond := meta.FindStatusCondition(orig.Status.Conditions, v1.SSHConditionAccepted); cond != nil &&

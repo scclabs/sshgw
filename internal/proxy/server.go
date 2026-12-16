@@ -119,7 +119,9 @@ type ServerConfig struct {
 	UpstreamDialTimeout          time.Duration
 	AutoWakeURL                  string
 	AutoWakeToken                string
+	AutoWakeTokenFile            string
 	AutoWakeTimeout              time.Duration
+	AutoWakeMaxConcurrent        int
 	ShutdownDrainTimeout         time.Duration
 	IdleTimeout                  time.Duration
 	MaxSessionDuration           time.Duration
@@ -227,13 +229,29 @@ func (t *activeSessionTracker) setUpConn(id uint64, upConn ssh.Conn) bool {
 	return ok
 }
 
-func (t *activeSessionTracker) setTimerCallback(id uint64, cb wheelCallback) {
+func (t *activeSessionTracker) bindTimerCallback(id uint64, cb wheelCallback) (int64, bool) {
 	sh := &t.shards[id&(activeSessionShards-1)]
 	sh.mu.Lock()
-	if sess, ok := sh.sessions[id]; ok {
+	var exp int64
+	sess, ok := sh.sessions[id]
+	if ok {
 		sess.onTimerFire = cb
+		exp = sess.expiresAtUnix
 	}
 	sh.mu.Unlock()
+	return exp, ok
+}
+
+func (t *activeSessionTracker) routeExpiresAt(id uint64) (int64, bool) {
+	sh := &t.shards[id&(activeSessionShards-1)]
+	sh.mu.Lock()
+	var exp int64
+	sess, ok := sh.sessions[id]
+	if ok {
+		exp = sess.expiresAtUnix
+	}
+	sh.mu.Unlock()
+	return exp, ok
 }
 
 func (t *activeSessionTracker) remove(id uint64) bool {
@@ -376,15 +394,18 @@ type Server struct {
 	banner             string
 	dialer             net.Dialer
 
-	connSem        chan struct{}
-	unauthSem      chan struct{}
-	wakeSem        chan struct{}
-	wakeEndpoint   string
-	wakeAuthToken  string
-	wakeClient     *http.Client
-	conns          *connTracker
-	activeSessions *activeSessionTracker
-	nextConnID     atomic.Uint64
+	connSem         chan struct{}
+	unauthSem       chan struct{}
+	wakeSem         chan struct{}
+	wakeEndpoint    string
+	wakeAuthToken   string
+	wakeClient      *http.Client
+	autoWakeSem     chan struct{}
+	autoWakeClient  *http.Client
+	autoWakeFlights autoWakeFlightGroup
+	conns           *connTracker
+	activeSessions  *activeSessionTracker
+	nextConnID      atomic.Uint64
 
 	draining   atomic.Bool
 	hardCtx    context.Context
@@ -405,8 +426,7 @@ type Server struct {
 	shutdownOnce sync.Once
 }
 
-// NewServer constructs a native SSH proxy Server from cfg.
-func NewServer(cfg ServerConfig) (*Server, error) {
+func applyServerConfigDefaults(cfg *ServerConfig) {
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = defaultListenAddr
 	}
@@ -418,8 +438,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	if cfg.AutoWakeTimeout <= 0 {
 		cfg.AutoWakeTimeout = 120 * time.Second
-	} else if cfg.AutoWakeTimeout > 300*time.Second {
-		cfg.AutoWakeTimeout = 300 * time.Second
+	} else if cfg.AutoWakeTimeout > maxAutoWakeTimeout {
+		cfg.AutoWakeTimeout = maxAutoWakeTimeout
+	}
+	if cfg.AutoWakeMaxConcurrent <= 0 {
+		cfg.AutoWakeMaxConcurrent = DefaultAutoWakeMaxConcurrent
 	}
 	if cfg.ShutdownDrainTimeout <= 0 {
 		cfg.ShutdownDrainTimeout = defaultShutdownDrainTimeout
@@ -439,6 +462,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+}
+
+// NewServer constructs a native SSH proxy Server from cfg.
+func NewServer(cfg ServerConfig) (*Server, error) {
+	applyServerConfigDefaults(&cfg)
 
 	auditMgr, err := NewAuditManager(cfg.Audit)
 	if err != nil {
@@ -543,9 +571,37 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		wakeSem = make(chan struct{}, wakeMax)
 		wakeClient = &http.Client{
 			Timeout: wakeTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("wake client: HTTP redirects are not permitted")
+			},
 			Transport: &http.Transport{
 				Proxy:               nil,
+				DialContext:         (&net.Dialer{Timeout: cfg.UpstreamDialTimeout, KeepAlive: defaultTCPKeepAlivePeriod, Control: upstreamDialControlWithGuard(cfg.AllowLoopbackUpstream, blockedSet, localSet)}).DialContext,
 				MaxIdleConnsPerHost: 8,
+				IdleConnTimeout:     30 * time.Second,
+			},
+		}
+	}
+
+	upstreamDialer := net.Dialer{
+		Timeout:   cfg.UpstreamDialTimeout,
+		KeepAlive: defaultTCPKeepAlivePeriod,
+		Control:   upstreamDialControlWithGuard(cfg.AllowLoopbackUpstream, blockedSet, localSet),
+	}
+	var (
+		autoWakeSem    chan struct{}
+		autoWakeClient *http.Client
+	)
+	if strings.TrimSpace(cfg.AutoWakeURL) != "" {
+		autoWakeSem = make(chan struct{}, cfg.AutoWakeMaxConcurrent)
+		autoWakeClient = &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("auto-wake HTTP redirects are not permitted")
+			},
+			Transport: &http.Transport{
+				Proxy:               nil,
+				DialContext:         upstreamDialer.DialContext,
+				MaxIdleConnsPerHost: 16,
 				IdleConnTimeout:     30 * time.Second,
 			},
 		}
@@ -557,7 +613,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		metrics:            metrics,
 		rateLimiter:        rateLimiter,
 		failToBan:          failToBan,
-		unauthPerIP:        NewUnauthLimiter(cfg.MaxUnauthPerIP),
+		unauthPerIP:        NewUnauthLimiterWithCap(cfg.MaxUnauthPerIP, max(defaultUnauthMaxTrackedIPs, cfg.MaxUnauthConnections*guardShards)),
 		audit:              auditMgr,
 		store:              store,
 		snapshotClient:     snapClient,
@@ -566,21 +622,19 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		wakeEndpoint:       wakeEndpoint,
 		wakeAuthToken:      strings.TrimSpace(cfg.WakeAuthToken),
 		wakeClient:         wakeClient,
+		autoWakeSem:        autoWakeSem,
+		autoWakeClient:     autoWakeClient,
 		proxyProto:         compileProxyProtocol(cfg.ProxyProtocol),
 		blockedUpstreamSet: blockedSet,
 		localIPSet:         localSet,
 		banner:             banner,
-		dialer: net.Dialer{
-			Timeout:   cfg.UpstreamDialTimeout,
-			KeepAlive: defaultTCPKeepAlivePeriod,
-			Control:   upstreamDialControlWithGuard(cfg.AllowLoopbackUpstream, blockedSet, localSet),
-		},
-		connSem:        make(chan struct{}, cfg.MaxConnections),
-		unauthSem:      make(chan struct{}, cfg.MaxUnauthConnections),
-		conns:          newConnTracker(),
-		activeSessions: newActiveSessionTracker(),
-		hardCtx:        hardCtx,
-		hardCancel:     hardCancel,
+		dialer:             upstreamDialer,
+		connSem:            make(chan struct{}, cfg.MaxConnections),
+		unauthSem:          make(chan struct{}, cfg.MaxUnauthConnections),
+		conns:              newConnTracker(),
+		activeSessions:     newActiveSessionTracker(),
+		hardCtx:            hardCtx,
+		hardCancel:         hardCancel,
 	}
 	if cfg.UpstreamMux.Enabled {
 		s.upstreams = newUpstreamPool(s, cfg.UpstreamMux)
@@ -994,13 +1048,15 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 	}
 	defer func() { _ = downConn.Close() }()
 
-	// Clear login grace deadline once authenticated.
+	s.failToBan.RecordSuccess(clientIP)
+	s.metrics.authSuccess.Inc()
+
+	// Clear login grace deadline once authenticated (after recording auth success
+	// so short-lived clients closing immediately after USERAUTH_SUCCESS are
+	// always counted accurately).
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return
 	}
-
-	s.failToBan.RecordSuccess(clientIP)
-	s.metrics.authSuccess.Inc()
 
 	// A handshake that completes after Shutdown began must not open a new
 	// upstream session that would only stretch the drain window.
@@ -1094,11 +1150,15 @@ func (s *Server) serveDedicatedUpstream(
 	shardIdx uint64,
 	authCtx sessionAuthContext,
 ) {
-	var preSess *preAcceptedSession
-	upConn, rawUpConn, upChans, upReqs, err := s.dialUpstreamWithWake(target, shardIdx, downConn.User())
+	var (
+		preSess        *preAcceptedSession
+		noMoreSessions bool
+	)
+	canAutoWake := s.cfg.AutoWakeURL != "" && target.wakeTarget != ""
+	upConn, rawUpConn, upChans, upReqs, err := s.dialUpstreamWithWake(target, shardIdx, downConn.User(), canAutoWake)
 	if err != nil && s.shouldAttemptAutoWake(target, err) {
-		upConn, rawUpConn, upChans, upReqs, preSess, err = s.handleAutoWakeSession(
-			downConn, downChans, downReqs, target, shardIdx,
+		upConn, rawUpConn, upChans, upReqs, preSess, noMoreSessions, err = s.handleAutoWakeSession(
+			downChans, downReqs, target, shardIdx,
 		)
 	}
 	if err != nil {
@@ -1137,7 +1197,7 @@ func (s *Server) serveDedicatedUpstream(
 		serveUpstreamControl(upChans, upReqs)
 		_ = downConn.Close()
 	}()
-	s.bridgeConnectionsWithInitialSession(downConn, downChans, downReqs, dedicatedUpstream{conn: upConn}, upConn, authCtx, preSess)
+	s.bridgeConnectionsWithInitialState(downConn, downChans, downReqs, dedicatedUpstream{conn: upConn}, upConn, authCtx, preSess, noMoreSessions)
 	_ = upConn.Close()
 	<-upCtrlDone
 }
@@ -1753,6 +1813,14 @@ func (s *Server) dialUpstream(
 	target resolvedRouteTarget,
 	shardIdx uint64,
 ) (ssh.Conn, net.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
+	return s.dialUpstreamOpt(target, shardIdx, false)
+}
+
+func (s *Server) dialUpstreamOpt(
+	target resolvedRouteTarget,
+	shardIdx uint64,
+	suppressTCPDialMetric bool,
+) (ssh.Conn, net.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
 	identity, dialAddr, err := s.prepareUpstreamDial(target)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -1762,7 +1830,9 @@ func (s *Server) dialUpstream(
 	rawUpConn, err := s.dialer.DialContext(dialCtx, "tcp", dialAddr)
 	dialCancel()
 	if err != nil {
-		s.metrics.incUpstreamError(upstreamReasonDialFailed)
+		if !suppressTCPDialMetric {
+			s.metrics.incUpstreamError(upstreamReasonDialFailed)
+		}
 		return nil, nil, nil, nil, fmt.Errorf("%w %s: %w", errUpstreamTCPDial, dialAddr, err)
 	}
 	return s.completeUpstreamSSHHandshake(rawUpConn, dialAddr, target, identity, shardIdx)
@@ -1803,8 +1873,14 @@ func (s *Server) registerConnTimer(
 				"idleTimeout", s.cfg.IdleTimeout)
 			s.metrics.IdleTimeouts.Inc()
 		case wheelReasonExpired:
+			curRouteExp := routeExpiresAtUnix
+			if s.activeSessions != nil {
+				if liveExp, ok := s.activeSessions.routeExpiresAt(shardIdx); ok {
+					curRouteExp = liveExp
+				}
+			}
 			maxDurFired := maxDurationExpiresAtUnix > 0 && time.Now().Unix() >= maxDurationExpiresAtUnix &&
-				(routeExpiresAtUnix <= 0 || maxDurationExpiresAtUnix <= routeExpiresAtUnix)
+				(curRouteExp <= 0 || maxDurationExpiresAtUnix <= curRouteExp)
 			if maxDurFired {
 				s.logger.Info("Closing active SSH connection after reaching maximum session duration",
 					"user", user,
@@ -1837,10 +1913,13 @@ func (s *Server) registerConnTimer(
 			_ = upConn.Close()
 		}
 	}
+	curRouteExp := routeExpiresAtUnix
 	if s.activeSessions != nil {
-		s.activeSessions.setTimerCallback(shardIdx, onFire)
+		if liveExp, ok := s.activeSessions.bindTimerCallback(shardIdx, onFire); ok {
+			curRouteExp = liveExp
+		}
 	}
-	effectiveExp := effectiveExpiresAtUnix(routeExpiresAtUnix, maxDurationExpiresAtUnix)
+	effectiveExp := effectiveExpiresAtUnix(curRouteExp, maxDurationExpiresAtUnix)
 	entry := s.wheel.Register(shardIdx, s.cfg.IdleTimeout, effectiveExp, onFire)
 	if entry != nil {
 		touch = entry.Touch
@@ -1887,7 +1966,26 @@ func (s *Server) bridgeConnectionsWithInitialSession(
 	authCtx sessionAuthContext,
 	initialSess *preAcceptedSession,
 ) {
+	s.bridgeConnectionsWithInitialState(downConn, downChans, downReqs, up, upConn, authCtx, initialSess, false)
+}
+
+func (s *Server) bridgeConnectionsWithInitialState(
+	downConn *ssh.ServerConn,
+	downChans <-chan ssh.NewChannel,
+	downReqs <-chan *ssh.Request,
+	up upstreamSessionOpener,
+	upConn ssh.Conn,
+	authCtx sessionAuthContext,
+	initialSess *preAcceptedSession,
+	initialNoMoreSessions bool,
+) {
 	var noMoreSessions atomic.Bool
+	if initialNoMoreSessions {
+		noMoreSessions.Store(true)
+		if upConn != nil {
+			_, _, _ = upConn.SendRequest(sshReqNoMoreSessions, false, nil)
+		}
+	}
 
 	touch, stopConnTimer := s.registerConnTimer(
 		authCtx.shardIdx,
@@ -2481,7 +2579,7 @@ func auditSessionChannelReq(
 		} else {
 			logger.Info(msgAuditedSSHReq,
 				"type", req.Type,
-				logKey, detail,
+				logKey, sanitizeAuditLogDetail(detail),
 				"user", meta.User,
 				"clientIP", meta.ClientIP,
 				"backend", meta.Backend,
@@ -2502,6 +2600,31 @@ func auditSessionChannelReq(
 		return rec.RecordEvent(req.Type, recDetail)
 	}
 	return nil
+}
+
+func sanitizeAuditLogDetail(s string) string {
+	const maxLogDetailLen = 512
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(s), maxLogDetailLen))
+	truncated := false
+	for _, r := range s {
+		if b.Len() >= maxLogDetailLen {
+			truncated = true
+			break
+		}
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	if truncated {
+		b.WriteString("...")
+	}
+	return b.String()
 }
 
 func forwardUpstreamSessionReqs(

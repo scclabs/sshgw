@@ -1,4 +1,6 @@
-{{- if and (include "sshgw.managerEnabled" .) .Values.metrics.enabled .Values.metrics.secure }}
+{{- $needMetricsAuth := and .Values.metrics.enabled .Values.metrics.secure -}}
+{{- $needSnapshotTokenReview := and .Values.snapshot .Values.snapshot.enabled .Values.snapshot.tokenReviewAuth -}}
+{{- if and (include "sshgw.managerEnabled" .) (or $needMetricsAuth $needSnapshotTokenReview) }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:

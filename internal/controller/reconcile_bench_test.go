@@ -787,7 +787,7 @@ func BenchmarkCacheTransform_RawVsStripped(b *testing.B) {
 				ManagedFields: managedFields,
 			},
 			Type: corev1.SecretTypeOpaque,
-			Data: map[string][]byte{"token": hugePayload},
+			Data: map[string][]byte{proxyAutoWakeTokenFile: hugePayload},
 		}
 		rawSvcs[i] = &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{

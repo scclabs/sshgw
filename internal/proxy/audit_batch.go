@@ -106,17 +106,17 @@ type coalescingPipe struct {
 	stopped bool
 }
 
-func newCoalescingPipe() (*coalescingPipe, *[]byte) {
+func newCoalescingPipe() *coalescingPipe {
 	bufPtr := mediumIOBufPool.Get().(*[]byte)
 	p := &coalescingPipe{buf: (*bufPtr)[:0]}
 	p.cond.L = &p.mu
-	return p, bufPtr
+	return p
 }
 
-func returnMediumPoolBuf(b []byte, origPtr *[]byte) {
-	if cap(b) == mediumIOBufSize && origPtr != nil {
-		*origPtr = b[:mediumIOBufSize]
-		mediumIOBufPool.Put(origPtr)
+func returnMediumPoolSlice(b []byte) {
+	if cap(b) == mediumIOBufSize {
+		full := b[:mediumIOBufSize]
+		mediumIOBufPool.Put(&full)
 	}
 }
 
@@ -178,7 +178,7 @@ func (p *coalescingPipe) stop() []byte {
 }
 
 func copyAuditedCoalescedWithTouch(dst io.Writer, src io.Reader, rec *SessionRecorder, onData func()) error {
-	p, pipeBufPtr := newCoalescingPipe()
+	p := newCoalescingPipe()
 	sparePtr := mediumIOBufPool.Get().(*[]byte)
 	spare := (*sparePtr)[:0]
 
@@ -203,19 +203,24 @@ func copyAuditedCoalescedWithTouch(dst io.Writer, src io.Reader, rec *SessionRec
 	}()
 	defer func() {
 		rem := p.stop()
-		returnMediumPoolBuf(rem, pipeBufPtr)
-		returnMediumPoolBuf(spare, sparePtr)
+		returnMediumPoolSlice(rem)
+		returnMediumPoolSlice(spare)
 	}()
 
 	for {
-		batch, err := p.take(spare)
+		nextSpare := spare
+		spare = nil
+		batch, err := p.take(nextSpare)
 		if batch == nil {
+			spare = nextSpare
 			return err
 		}
 		if _, werr := rec.Write(batch); werr != nil {
+			returnMediumPoolSlice(batch)
 			return werr
 		}
 		if werr := writeAll(dst, batch); werr != nil {
+			returnMediumPoolSlice(batch)
 			return werr
 		}
 		if onData != nil {

@@ -42,11 +42,15 @@ spec:
           protocol: TCP
     {{- end }}
   egress:
-    # Allow DNS resolution (UDP/TCP 53).
+    # Allow DNS resolution (UDP/TCP 53 and 5353 for CoreDNS & NodeLocal DNSCache).
     - ports:
         - port: 53
           protocol: UDP
         - port: 53
+          protocol: TCP
+        - port: 5353
+          protocol: UDP
+        - port: 5353
           protocol: TCP
     # Restrict Kubernetes API Server egress strictly to 443/TCP and 6443/TCP.
     - ports:

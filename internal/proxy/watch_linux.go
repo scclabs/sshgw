@@ -73,6 +73,11 @@ func newDirWatcher(targets []watchTarget) (*dirWatcher, error) {
 }
 
 func (w *dirWatcher) syncWatches() {
+	type desiredWatch struct {
+		evMask uint32
+		mask   watchMask
+	}
+	desired := make(map[string]desiredWatch, len(w.targets))
 	for _, tgt := range w.targets {
 		watchDir := tgt.dir
 		evMask := uint32(inotifyDirMask)
@@ -83,17 +88,33 @@ func (w *dirWatcher) syncWatches() {
 		if watchDir == "" {
 			continue
 		}
-		if wd, exists := w.pathToWD[watchDir]; exists {
-			w.wdToMask[wd] |= tgt.mask
+		prev := desired[watchDir]
+		prev.evMask |= evMask
+		prev.mask |= tgt.mask
+		desired[watchDir] = prev
+	}
+
+	for pathKey, wd := range w.pathToWD {
+		if want, keep := desired[pathKey]; keep {
+			w.wdToMask[wd] = want.mask
 			continue
 		}
-		wdInt, err := unix.InotifyAddWatch(w.inotifyFD, watchDir, evMask)
+		_, _ = unix.InotifyRmWatch(w.inotifyFD, uint32(wd))
+		delete(w.pathToWD, pathKey)
+		delete(w.wdToMask, wd)
+	}
+
+	for watchDir, want := range desired {
+		if _, exists := w.pathToWD[watchDir]; exists {
+			continue
+		}
+		wdInt, err := unix.InotifyAddWatch(w.inotifyFD, watchDir, want.evMask)
 		if err != nil {
 			continue
 		}
 		wd := int32(wdInt)
 		w.pathToWD[watchDir] = wd
-		w.wdToMask[wd] |= tgt.mask
+		w.wdToMask[wd] = want.mask
 	}
 }
 

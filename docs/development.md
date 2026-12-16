@@ -16,7 +16,7 @@ make helm-lint                                         # helm lint + 覆盖默�
 make build                                             # 编译 bin/manager 与独立 bin/sshgw-proxy（注入 DefaultGatewayImage）
 make docker-build IMG=... BASE_IMAGE=... RUNTIME_IMAGE=... GATEWAY_IMG=...  # 构建完整镜像（含 --target proxy 极简数据面目标）
 make install KUBECONTEXT=<ctx>                         # 可通过 KUBECONTEXT 显式指定目标集群上下文
-make helm-package CHART_VERSION=0.6.4
+make helm-package CHART_VERSION=0.7.0
 ```
 
 ## 目录结构
@@ -41,7 +41,7 @@ test/e2e/                       Kind 端到端测试（标准 testing，强校�
 
 ## CI 与发布
 
-- **PR / `main` 分支 CI**（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)）：自动运行 `make test TEST_ARGS="-race"`、校验 `git diff --exit-code`（确保生成物与格式化无脏改动）、`make verify-crd-sync`、`make verify-proxy-deps`、`make verify-doc-consistency`、`go test -run=^$ -bench=. -benchtime=1x ./pkg/sshgateway ./internal/proxy ./internal/controller`、标准 `make lint` 与 `make helm-lint`。
-- **版本发布**（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）：推送 `v<major>.<minor>.<patch>` 标签（或在 `main` 分支手动触发并传入 `version`）前先运行单元测试、静态检查、依赖/文档一致性与 Helm 校验，通过后由 `.ko.yaml` 自动注入对应版本的 `DefaultGatewayImage`（`GATEWAY_IMG=ghcr.io/scclabs/sshgw:<version>`），经 `ko` 与 Helm 发布：
-  - `ghcr.io/scclabs/sshgw:<version>`（`linux/amd64`、`linux/arm64`；`Dockerfile` 默认产出含 `/manager` 与 `/sshgw-proxy` 的运行镜像，亦支持 `--target proxy` 产出独立极简数据面镜像）
+- **PR / `main` 分支 CI**（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)）：自动运行 `make test TEST_ARGS="-race"`、校验 `git diff --exit-code`（确保生成物与格式化无脏改动）、`make verify-crd-sync`、`make verify-proxy-deps`、`make verify-doc-consistency`、`go test -run=^$ -bench=. -benchtime=1x ./pkg/sshgateway ./internal/proxy ./internal/controller`、`make build`、`docker build`（含 `--target proxy`）、标准 `make lint` 与 `make helm-lint`。
+- **版本发布**（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）：推送 `v<major>.<minor>.<patch>` 标签（或在 `main` 分支手动触发并传入 `version`）前先运行单元测试、静态检查、依赖/文档一致性与 Helm 校验，通过后由 `Dockerfile`（`docker buildx`）自动注入对应版本的 `DefaultGatewayImage`（`GATEWAY_IMG=ghcr.io/scclabs/sshgw:<version>`）并与 Helm 一并发布：
+  - `ghcr.io/scclabs/sshgw:<version>`（`linux/amd64`、`linux/arm64`；默认产出同时内置 `/manager` 与独立零 `k8s.io/*` 依赖 `/sshgw-proxy` 的运行镜像，亦支持 `--target proxy` 产出独立极简数据面镜像）
   - `oci://ghcr.io/scclabs/charts/sshgw:<version>`

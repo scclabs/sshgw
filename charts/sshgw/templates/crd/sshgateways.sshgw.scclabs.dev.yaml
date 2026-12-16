@@ -1094,6 +1094,14 @@ spec:
                     maxLength: 512
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - message: url must be a non-empty http:// or https:// URL when autoWake
+                    is enabled
+                  rule: '!(has(self.enabled) && self.enabled) || (has(self.url) &&
+                    size(self.url) > 0 && (self.url.startsWith(''http://'') || self.url.startsWith(''https://'')))'
+                - message: autoWake.timeout must be between 1s and 300s
+                  rule: '!has(self.timeout) || (duration(self.timeout) >= duration(''1s'')
+                    && duration(self.timeout) <= duration(''300s''))'
               bannerText:
                 description: bannerText sets the SSH pre-authentication banner sent
                   by the sshgw proxy.
@@ -1140,11 +1148,12 @@ spec:
                 type: object
                 x-kubernetes-validations:
                 - message: maxUnauthConnections must not exceed maxConnections
-                  rule: '!has(self.maxUnauthConnections) || !has(self.maxConnections)
-                    || self.maxUnauthConnections <= self.maxConnections'
+                  rule: '!has(self.maxUnauthConnections) || self.maxUnauthConnections
+                    <= (has(self.maxConnections) ? self.maxConnections : 4096)'
                 - message: maxUnauthPerIP must not exceed maxUnauthConnections
-                  rule: '!has(self.maxUnauthPerIP) || !has(self.maxUnauthConnections)
-                    || self.maxUnauthPerIP <= self.maxUnauthConnections'
+                  rule: '!has(self.maxUnauthPerIP) || self.maxUnauthPerIP <= (has(self.maxUnauthConnections)
+                    ? self.maxUnauthConnections : (has(self.maxConnections) && self.maxConnections
+                    < 512 ? self.maxConnections : 512))'
               deniedCIDRs:
                 description: |-
                   deniedCIDRs blocks incoming client source IPv4/IPv6 CIDRs at the gateway
@@ -1179,7 +1188,7 @@ spec:
                 description: |-
                   extraHostKeySecretName names an additional Secret in the gateway namespace
                   holding a private host key (under ssh_host_ecdsa_key, ssh_host_rsa_key, or
-                  fallback ssh_host_ed25519_key) of a different algorithm (e.g. ECDSA or RSA)
+                  fallback ssh_host_key) of a different algorithm (e.g. ECDSA or RSA)
                   to serve alongside the primary Ed25519 host key. Ed25519 keys are rejected
                   to prevent overwriting the primary host key.
                 maxLength: 253

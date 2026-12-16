@@ -139,7 +139,9 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 		wakeMaxConcurrent            int
 		blockedUpstreamIPs           string
 		autoWakeURL                  string
+		autoWakeTokenFile            string
 		autoWakeTimeout              time.Duration
+		autoWakeMaxConcurrent        int
 	)
 
 	fs.StringVar(&listenAddr, "listen-addr", ":2222", "SSH TCP listen address.")
@@ -155,8 +157,12 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 		"Maximum duration allowed for dialing and handshaking with an upstream SSH backend.")
 	fs.StringVar(&autoWakeURL, "auto-wake-url", "",
 		"Optional base HTTP(S) URL of the scale-to-zero wake service (e.g. http://devbox-wake.devbox-system.svc:8082).")
+	fs.StringVar(&autoWakeTokenFile, "auto-wake-token-file", "",
+		"Optional file containing a Bearer token for authenticating auto-wake requests.")
 	fs.DurationVar(&autoWakeTimeout, "auto-wake-timeout", 120*time.Second,
 		"Maximum duration to wait for an auto-wake request to report the backend Ready.")
+	fs.IntVar(&autoWakeMaxConcurrent, "auto-wake-max-concurrent", DefaultAutoWakeMaxConcurrent,
+		"Maximum concurrent distinct in-flight auto-wake requests.")
 	fs.DurationVar(&shutdownDrainTimeout, "shutdown-drain-timeout", 290*time.Second,
 		"Maximum duration to drain active SSH sessions after SIGTERM/SIGINT.")
 	fs.DurationVar(&idleTimeout, "idle-timeout", 0,
@@ -296,6 +302,12 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 			return ServerConfig{}, logger, fmt.Errorf("invalid --wake-endpoint %q", wakeEndpoint)
 		}
 	}
+	trimmedAutoWakeURL, trimmedAutoWakeTokenFile, autoWakeToken, err := parseAutoWakeCLIFlags(
+		autoWakeURL, autoWakeTokenFile, autoWakeTimeout, autoWakeMaxConcurrent,
+	)
+	if err != nil {
+		return ServerConfig{}, logger, err
+	}
 
 	trimmedAuditDir := strings.TrimSpace(auditDir)
 	return ServerConfig{
@@ -307,9 +319,11 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 		IdentityKeyPath:              identityKeyPath,
 		LoginGraceTime:               loginGraceTime,
 		UpstreamDialTimeout:          upstreamDialTimeout,
-		AutoWakeURL:                  strings.TrimRight(strings.TrimSpace(autoWakeURL), "/"),
-		AutoWakeToken:                strings.TrimSpace(os.Getenv("SSHGW_AUTO_WAKE_TOKEN")),
+		AutoWakeURL:                  trimmedAutoWakeURL,
+		AutoWakeToken:                autoWakeToken,
+		AutoWakeTokenFile:            trimmedAutoWakeTokenFile,
 		AutoWakeTimeout:              autoWakeTimeout,
+		AutoWakeMaxConcurrent:        autoWakeMaxConcurrent,
 		ShutdownDrainTimeout:         shutdownDrainTimeout,
 		IdleTimeout:                  idleTimeout,
 		MaxSessionDuration:           maxSessionDuration,
@@ -449,6 +463,40 @@ func parseSnapshotCLIFlags(
 		trimmedCacheDir = DefaultSnapshotCacheDir()
 	}
 	return trimmedURL, trimmedPubKey, trimmedCacheDir, nil
+}
+
+func parseAutoWakeCLIFlags(
+	autoWakeURL, autoWakeTokenFile string,
+	autoWakeTimeout time.Duration,
+	autoWakeMaxConcurrent int,
+) (trimmedURL, trimmedTokenFile, token string, err error) {
+	if autoWakeTimeout <= 0 || autoWakeTimeout > maxAutoWakeTimeout {
+		return "", "", "", fmt.Errorf("--auto-wake-timeout must be within (0s, %s], got %s", maxAutoWakeTimeout, autoWakeTimeout)
+	}
+	if autoWakeMaxConcurrent <= 0 {
+		return "", "", "", fmt.Errorf("--auto-wake-max-concurrent must be positive, got %d", autoWakeMaxConcurrent)
+	}
+	trimmedURL = strings.TrimRight(strings.TrimSpace(autoWakeURL), "/")
+	if trimmedURL != "" {
+		u, parseErr := neturl.Parse(trimmedURL)
+		if parseErr != nil || (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) || u.Host == "" ||
+			u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return "", "", "", fmt.Errorf("invalid --auto-wake-url %q: must be an http or https base URL without userinfo, query, or fragment", autoWakeURL)
+		}
+	}
+	trimmedTokenFile = strings.TrimSpace(autoWakeTokenFile)
+	if trimmedTokenFile != "" {
+		tok, readErr := readBearerTokenFile(trimmedTokenFile)
+		if readErr != nil {
+			return "", "", "", fmt.Errorf("invalid --auto-wake-token-file: %w", readErr)
+		}
+		return trimmedURL, trimmedTokenFile, tok, nil
+	}
+	envTok := strings.TrimSpace(os.Getenv("SSHGW_AUTO_WAKE_TOKEN"))
+	if strings.ContainsAny(envTok, "\r\n") {
+		return "", "", "", errors.New("invalid SSHGW_AUTO_WAKE_TOKEN: token must not contain newline characters")
+	}
+	return trimmedURL, "", envTok, nil
 }
 
 func kubernetesServiceHostPrefix() (netip.Prefix, bool) {
@@ -625,8 +673,8 @@ func configureMemoryLimit(logger *slog.Logger) {
 		logger.Info(
 			"Configured Go soft memory limit from cgroup",
 			"path", cfgPath,
-			"cgroup_bytes", rawLimit,
-			"gomemlimit_bytes", softLimit,
+			"cgroupBytes", rawLimit,
+			"gomemlimitBytes", softLimit,
 		)
 		return
 	}

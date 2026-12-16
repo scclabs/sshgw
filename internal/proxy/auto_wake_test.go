@@ -339,8 +339,8 @@ func TestAutoWakeNonInteractiveExecSilentDuringWake(t *testing.T) {
 	if stderrBuf.Len() != 0 {
 		t.Fatalf("non-interactive exec stderr = %q, want empty during successful wake", stderrBuf.String())
 	}
-	if stdoutBuf.String() != "ok:hello\n" {
-		t.Fatalf("stdout = %q, want %q", stdoutBuf.String(), "ok:hello\n")
+	if stdoutBuf.String() != testExecHelloOutput {
+		t.Fatalf("stdout = %q, want %q", stdoutBuf.String(), testExecHelloOutput)
 	}
 }
 
