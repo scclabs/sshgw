@@ -611,13 +611,19 @@ func verifyAccessPolicyShardAndDeployment(t *testing.T, gwCMKey types.Namespaced
 		return checkAccessPolicyShardACLAndRateLimit(bs)
 	})
 
-	deploy := &appsv1.Deployment{}
-	if err := k8sClient.Get(ctx, gwCMKey, deploy); err != nil {
-		t.Fatal(err)
-	}
-	if len(deploy.Spec.Template.Spec.Containers[0].Env) != 0 || deploy.Spec.Template.Spec.Containers[0].ReadinessProbe.HTTPGet == nil {
-		t.Fatalf("unexpected deployment container config")
-	}
+	eventually(t, func() error {
+		deploy := &appsv1.Deployment{}
+		if err := k8sClient.Get(ctx, gwCMKey, deploy); err != nil {
+			return err
+		}
+		if len(deploy.Spec.Template.Spec.Containers) == 0 ||
+			len(deploy.Spec.Template.Spec.Containers[0].Env) != 0 ||
+			deploy.Spec.Template.Spec.Containers[0].ReadinessProbe == nil ||
+			deploy.Spec.Template.Spec.Containers[0].ReadinessProbe.HTTPGet == nil {
+			return fmt.Errorf("unexpected deployment container config")
+		}
+		return nil
+	})
 }
 
 func checkAccessPolicyShardACLAndRateLimit(bs *sshgateway.BinaryShard) error {

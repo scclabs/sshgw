@@ -332,8 +332,19 @@ spec:
 		if _, err := utils.Run(kubectlCmd("get", "secret", "sshgw-identity", "-n", namespace)); err != nil {
 			t.Fatalf("sshgw-identity missing: %v", err)
 		}
+		if _, err := utils.Run(kubectlCmd("get", "configmap", "sshgw-trusted-keys", "-n", namespace)); err != nil {
+			t.Fatalf("sshgw-trusted-keys ConfigMap missing: %v", err)
+		}
 		if _, err := utils.Run(kubectlCmd("get", "secret", "sshgw-main-hostkey", "-n", namespace)); err != nil {
 			t.Fatalf("sshgw-main-hostkey missing: %v", err)
+		}
+		if envOut, err := utils.Run(kubectlCmd("get", "deploy", "sshgw-main", "-n", namespace,
+			"-o", "jsonpath={.spec.template.spec.containers[0].env}")); err != nil || strings.TrimSpace(envOut) != "" {
+			t.Fatalf("sshgw-main Deployment container Env must be empty, got %q err=%v", envOut, err)
+		}
+		if saOut, err := utils.Run(kubectlCmd("get", "deploy", "sshgw-main", "-n", namespace,
+			"-o", "jsonpath={.spec.template.spec.automountServiceAccountToken}")); err != nil || strings.TrimSpace(saOut) != "false" {
+			t.Fatalf("sshgw-main automountServiceAccountToken = %q err=%v, want false", saOut, err)
 		}
 
 		eventuallyE2E(t, 2*time.Minute, time.Second, func() error {

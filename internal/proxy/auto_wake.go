@@ -372,7 +372,7 @@ func (s *Server) dialUpstreamWithRetryCtx(parentCtx context.Context, dialAddr st
 	for {
 		attemptTimeout := min(2*time.Second, max(500*time.Millisecond, time.Until(deadline)))
 		ctx, cancel := context.WithTimeout(parentCtx, attemptTimeout)
-		conn, err := s.dialer.DialContext(ctx, "tcp", dialAddr)
+		conn, err := s.dialUpstreamTCP(ctx, dialAddr)
 		cancel()
 		if err == nil {
 			return conn, nil

@@ -87,6 +87,14 @@ setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
 		$(KIND) create cluster --name "$(KIND_CLUSTER)"; \
 	fi
 
+.PHONY: test-e2e-fullstack
+test-e2e-fullstack: manifests generate fmt vet setup-envtest ## Run full-stack control-plane + real sshgw-proxy E2E tests.
+	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test -v $(TEST_ARGS) ./test/fullstack
+
+.PHONY: test-e2e-cluster
+test-e2e-cluster: ## Run non-destructive live-cluster E2E tests in ephemeral namespaces (set KUBECONTEXT=bz1-dev1).
+	E2E_KUBECONTEXT="$(KUBECONTEXT)" go test -tags=cluster_e2e -v $(TEST_ARGS) -timeout 15m ./test/e2e/ -run TestClusterE2E
+
 .PHONY: test-e2e
 test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
 	@status=0; \
