@@ -69,7 +69,7 @@ import (
 
 const (
 	fsGatewayNS       = "sshgw-system"
-	fsGatewayImage    = "ghcr.io/scclabs/sshgw:0.7.0"
+	fsGatewayImage    = "ghcr.io/scclabs/sshgw:0.7.1"
 	fsDefaultTimeout  = 25 * time.Second
 	fsDefaultInterval = 100 * time.Millisecond
 	fsBackendUser     = "dev"
