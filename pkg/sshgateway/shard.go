@@ -84,6 +84,7 @@ type RouteEntry struct {
 	ResolvedClusterIP  bool
 	RequireHardwareKey bool
 	WakeTarget         string
+	Forwarding         ForwardingPolicy
 }
 
 // ShardOptions holds shard-0 gateway-level CIDR ACLs and optional per-IP
@@ -135,6 +136,7 @@ type shardRouteRow struct {
 	denyCSV            string
 	policyIDsCSV       string
 	requireHardwareKey bool
+	forwarding         ForwardingPolicy
 }
 
 type preparedShardTables struct {
@@ -273,16 +275,67 @@ func appendShardTables(out []byte, t *preparedShardTables) []byte {
 		out = append(out, r.allowCSV...)
 		out = append(out, '\t')
 		out = append(out, r.denyCSV...)
-		if r.policyIDsCSV != "" || r.requireHardwareKey {
+		flagsToken := formatRouteFlagsTSV(r.requireHardwareKey, r.forwarding)
+		if r.policyIDsCSV != "" || flagsToken != "" {
 			out = append(out, '\t')
 			out = append(out, r.policyIDsCSV...)
 		}
-		if r.requireHardwareKey {
-			out = append(out, "\thw"...)
+		if flagsToken != "" {
+			out = append(out, '\t')
+			out = append(out, flagsToken...)
 		}
 		out = append(out, '\n')
 	}
 	return out
+}
+
+func formatRouteFlagsTSV(requireHW bool, fwd ForwardingPolicy) string {
+	if !requireHW && !fwd.Any() {
+		return ""
+	}
+	var parts [4]string
+	n := 0
+	if requireHW {
+		parts[n] = "hw"
+		n++
+	}
+	if fwd.LocalLoopback {
+		parts[n] = "fl"
+		n++
+	}
+	if fwd.RemoteLoopback {
+		parts[n] = "fr"
+		n++
+	}
+	if fwd.Agent {
+		parts[n] = "fa"
+		n++
+	}
+	if n == 1 {
+		return parts[0]
+	}
+	return strings.Join(parts[:n], ",")
+}
+
+func parseRouteFlagsTSV(raw []byte) (requireHW bool, fwd ForwardingPolicy, err error) {
+	if len(raw) == 0 {
+		return false, ForwardingPolicy{}, nil
+	}
+	for tok := range strings.SplitSeq(string(raw), ",") {
+		switch tok {
+		case "hw":
+			requireHW = true
+		case "fl":
+			fwd.LocalLoopback = true
+		case "fr":
+			fwd.RemoteLoopback = true
+		case "fa":
+			fwd.Agent = true
+		default:
+			return false, ForwardingPolicy{}, fmt.Errorf("unknown route flag %q", tok)
+		}
+	}
+	return requireHW, fwd, nil
 }
 
 func formatRateLimitLine(rl *RateLimit) (string, error) {
@@ -397,6 +450,7 @@ func prepareShardRecords(entries []RouteEntry) (preparedShardTables, error) {
 			denyCSV:            denyCSV,
 			policyIDsCSV:       policyIDsCSV,
 			requireHardwareKey: e.RequireHardwareKey,
+			forwarding:         e.Forwarding,
 		})
 	}
 
@@ -726,6 +780,9 @@ func EstimateRouteEntriesBytes(entries []RouteEntry, opts ShardOptions) int {
 		if e.RequireHardwareKey {
 			total += 3
 		}
+		if e.Forwarding.Any() {
+			total += 9
+		}
 		if len(e.Backend) < dedupMinLen {
 			total += len(e.Backend)
 		} else {
@@ -834,6 +891,9 @@ func (est *entriesEstimator) apply(e *RouteEntry, delta int) {
 	n := 14 + len(e.BackendUser) + len(e.WakeTarget) + 4*len(e.AccessPolicies)
 	if e.RequireHardwareKey {
 		n += 3
+	}
+	if e.Forwarding.Any() {
+		n += 9
 	}
 	for _, u := range e.Usernames {
 		n += len(u) + 1
@@ -961,6 +1021,7 @@ type CompiledRoute struct {
 	DenyAll            bool
 	RequireHardwareKey bool
 	WakeTarget         string
+	Forwarding         ForwardingPolicy
 }
 
 // CompiledShard is the validated, zero-retention compiled form of one
@@ -1500,12 +1561,14 @@ func (p *shardParser) parseCompactRouteRecord(cols [][]byte, backend, backendUse
 			}
 		}
 	}
-	requireHW := false
+	var (
+		requireHW bool
+		fwd       ForwardingPolicy
+	)
 	if len(cols) == 10 && len(cols[9]) > 0 {
-		if string(cols[9]) == "hw" {
-			requireHW = true
-		} else {
-			return fmt.Errorf("unknown route flag %q", string(cols[9]))
+		requireHW, fwd, err = parseRouteFlagsTSV(cols[9])
+		if err != nil {
+			return err
 		}
 	}
 
@@ -1527,6 +1590,7 @@ func (p *shardParser) parseCompactRouteRecord(cols [][]byte, backend, backendUse
 		AccessPolicies:     pols,
 		DenyAll:            denyAll,
 		RequireHardwareKey: requireHW,
+		Forwarding:         fwd,
 	}
 
 	uStr := p.consumeUsersCol(cols[1])

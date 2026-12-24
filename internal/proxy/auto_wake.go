@@ -17,6 +17,8 @@ import (
 	"unicode"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/scclabs/sshgw/pkg/sshgateway"
 )
 
 const (
@@ -438,7 +440,8 @@ func handleWakeDownstreamGlobalReq(req *ssh.Request, noMoreSessions *bool) {
 func (s *Server) acceptInitialWakeSession(
 	downChans <-chan ssh.NewChannel,
 	downReqs <-chan *ssh.Request,
-) (*preAcceptedSession, bool, bool) {
+	effFwd sshgateway.ForwardingPolicy,
+) (*preAcceptedSession, ssh.NewChannel, bool, bool) {
 	timer := time.NewTimer(wakeSessionAcceptTimeout)
 	defer timer.Stop()
 
@@ -447,42 +450,49 @@ func (s *Server) acceptInitialWakeSession(
 		select {
 		case req, ok := <-downReqs:
 			if !ok {
-				return nil, noMoreSessions, false
+				return nil, nil, noMoreSessions, false
 			}
 			handleWakeDownstreamGlobalReq(req, &noMoreSessions)
 		case newCh, ok := <-downChans:
 			if !ok {
-				return nil, noMoreSessions, false
+				return nil, nil, noMoreSessions, false
 			}
-			if noMoreSessions {
-				_ = newCh.Reject(ssh.Prohibited, "no more sessions permitted")
-				continue
+			switch newCh.ChannelType() {
+			case sshChannelSession:
+				if noMoreSessions {
+					_ = newCh.Reject(ssh.Prohibited, "no more sessions permitted")
+					continue
+				}
+				if len(newCh.ExtraData()) != 0 {
+					_ = newCh.Reject(ssh.Prohibited, "session channel extra data is not permitted")
+					continue
+				}
+				downCh, downChReqs, err := newCh.Accept()
+				if err != nil {
+					return nil, nil, noMoreSessions, false
+				}
+				sess := &preAcceptedSession{
+					downCh:     downCh,
+					downChReqs: downChReqs,
+				}
+				collectInitialSessionReqs(sess, effFwd.Agent)
+				return sess, nil, noMoreSessions, true
+			case sshChannelDirectTCPIP:
+				if effFwd.LocalLoopback {
+					return nil, newCh, noMoreSessions, true
+				}
+				s.metrics.fwdLocalRejected.Inc()
+				_ = newCh.Reject(ssh.Prohibited, "local port forwarding is disabled")
+			default:
+				_ = newCh.Reject(ssh.Prohibited, "channel type is not permitted")
 			}
-			if newCh.ChannelType() != sshChannelSession {
-				_ = newCh.Reject(ssh.Prohibited, "only session channels are permitted")
-				continue
-			}
-			if len(newCh.ExtraData()) != 0 {
-				_ = newCh.Reject(ssh.Prohibited, "session channel extra data is not permitted")
-				continue
-			}
-			downCh, downChReqs, err := newCh.Accept()
-			if err != nil {
-				return nil, noMoreSessions, false
-			}
-			sess := &preAcceptedSession{
-				downCh:     downCh,
-				downChReqs: downChReqs,
-			}
-			collectInitialSessionReqs(sess)
-			return sess, noMoreSessions, true
 		case <-timer.C:
-			return nil, noMoreSessions, true
+			return nil, nil, noMoreSessions, true
 		}
 	}
 }
 
-func collectInitialSessionReqs(sess *preAcceptedSession) {
+func collectInitialSessionReqs(sess *preAcceptedSession, allowAgent bool) {
 	timer := time.NewTimer(wakeReqCollectTimeout)
 	defer timer.Stop()
 
@@ -492,7 +502,7 @@ func collectInitialSessionReqs(sess *preAcceptedSession) {
 			if !ok {
 				return
 			}
-			if !isAllowedDownstreamSessionReq(req.Type) {
+			if !isAllowedDownstreamSessionReqFor(req.Type, allowAgent, len(req.Payload)) {
 				if req.WantReply {
 					_ = req.Reply(false, nil)
 				}
@@ -586,17 +596,18 @@ func (s *Server) handleAutoWakeSession(
 	downReqs <-chan *ssh.Request,
 	target resolvedRouteTarget,
 	shardIdx uint64,
-) (ssh.Conn, net.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, *preAcceptedSession, bool, error) {
-	preSess, noMoreSessions, connAlive := s.acceptInitialWakeSession(downChans, downReqs)
+	effFwd sshgateway.ForwardingPolicy,
+) (ssh.Conn, net.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, *preAcceptedSession, ssh.NewChannel, bool, error) {
+	preSess, initialDirectCh, noMoreSessions, connAlive := s.acceptInitialWakeSession(downChans, downReqs, effFwd)
 	if !connAlive {
-		return nil, nil, nil, nil, nil, false, errors.New("downstream connection closed before auto-wake")
+		return nil, nil, nil, nil, nil, nil, false, errors.New("downstream connection closed before auto-wake")
 	}
 
 	showProgress := preSess != nil && (preSess.hasPTY || preSess.isShell)
 	if showProgress {
 		if !writeWakeStatusLine(preSess.downCh, preSess.hasPTY,
 			fmt.Sprintf("Instance %s is stopped, waking up...", sanitizeTerminalMessage(target.wakeTarget))) {
-			return nil, nil, nil, nil, nil, false, errors.New("downstream stderr stalled before auto-wake")
+			return nil, nil, nil, nil, nil, nil, false, errors.New("downstream stderr stalled before auto-wake")
 		}
 	}
 
@@ -632,7 +643,7 @@ func (s *Server) handleAutoWakeSession(
 					s.conns.untrack(shardIdx, r.rawUpConn)
 					_ = r.upConn.Close()
 				}
-				return nil, nil, nil, nil, nil, false, errors.New("downstream connection closed during auto-wake")
+				return nil, nil, nil, nil, nil, nil, false, errors.New("downstream connection closed during auto-wake")
 			}
 			handleWakeDownstreamGlobalReq(req, &noMoreSessions)
 		}
@@ -646,19 +657,25 @@ finished:
 			userMsg = awErr.UserMessage()
 		}
 		failPreAcceptedWakeSession(preSess, userMsg)
-		return nil, nil, nil, nil, nil, false, fmt.Errorf("auto-wake upstream %s (%s): %w", target.backend, target.wakeTarget, res.wakeErr)
+		if initialDirectCh != nil {
+			_ = initialDirectCh.Reject(ssh.ConnectionFailed, userMsg)
+		}
+		return nil, nil, nil, nil, nil, nil, false, fmt.Errorf("auto-wake upstream %s (%s): %w", target.backend, target.wakeTarget, res.wakeErr)
 	}
 	if res.dialErr != nil {
 		failPreAcceptedWakeSession(preSess, "instance woke up, but SSH connection failed; please retry")
-		return nil, nil, nil, nil, nil, false, res.dialErr
+		if initialDirectCh != nil {
+			_ = initialDirectCh.Reject(ssh.ConnectionFailed, "instance woke up, but SSH connection failed")
+		}
+		return nil, nil, nil, nil, nil, nil, false, res.dialErr
 	}
 
 	if showProgress {
 		if !writeWakeStatusLine(preSess.downCh, preSess.hasPTY, "Instance is ready, connecting...") {
 			s.conns.untrack(shardIdx, res.rawUpConn)
 			_ = res.upConn.Close()
-			return nil, nil, nil, nil, nil, false, errors.New("downstream stderr stalled after auto-wake")
+			return nil, nil, nil, nil, nil, nil, false, errors.New("downstream stderr stalled after auto-wake")
 		}
 	}
-	return res.upConn, res.rawUpConn, res.upChans, res.upReqs, preSess, noMoreSessions, nil
+	return res.upConn, res.rawUpConn, res.upChans, res.upReqs, preSess, initialDirectCh, noMoreSessions, nil
 }

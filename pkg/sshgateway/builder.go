@@ -18,6 +18,9 @@ type BuilderOptions struct {
 	// RequireHardwareKey enforces FIDO2/U2F hardware-backed public keys across
 	// every route planned for the gateway.
 	RequireHardwareKey bool
+	// ForwardingCeiling bounds which forwarding capabilities routes on this
+	// gateway may activate (zero value disables all forwarding, fail-closed).
+	ForwardingCeiling ForwardingPolicy
 }
 
 // builderChangeLogLimit bounds the per-revision shard change log retained by a
@@ -490,7 +493,10 @@ func (b *Builder) processQueue() {
 		if bc == nil {
 			bc = newBuildCache()
 		}
-		out := evaluateRoute(e, seen, nsUsed, b.opts.MaxUsernamesPerNamespace, b.opts.RequireHardwareKey, scratch, bc)
+		out := evaluateRoute(
+			e, seen, nsUsed, b.opts.MaxUsernamesPerNamespace,
+			b.opts.RequireHardwareKey, b.opts.ForwardingCeiling, scratch, bc,
+		)
 		e.lastSeen = seen
 		e.lastNSUsed = nsUsed
 		e.stale = false
@@ -507,6 +513,7 @@ func evaluateRoute(
 	seen []bool,
 	nsUsed, maxPerNS int,
 	requireHardwareKey bool,
+	forwardingCeiling ForwardingPolicy,
 	claimed map[string]bool,
 	bc *buildCache,
 ) builderOutcome {
@@ -574,6 +581,7 @@ func evaluateRoute(
 				AccessPolicies:     pr.accessPolicies,
 				RequireHardwareKey: pr.rule.RequireHardwareKey,
 				WakeTarget:         pr.rule.WakeTarget,
+				Forwarding:         pr.rule.Forwarding.Intersect(forwardingCeiling),
 			}
 			bucket := ShardIndexForKey(ShardKey(entry), MaxConfigShards)
 			out.shardBits |= 1 << bucket
@@ -706,6 +714,7 @@ func (b *Builder) assemble() Plan {
 		plan := BuildWithOptions(routes, BuildOptions{
 			MaxUsernamesPerNamespace: b.opts.MaxUsernamesPerNamespace,
 			RequireHardwareKey:       b.opts.RequireHardwareKey,
+			ForwardingCeiling:        b.opts.ForwardingCeiling,
 		})
 		if b.opts.OmitClaimedUsernames {
 			plan.ClaimedUsernames = nil
@@ -797,7 +806,7 @@ func routeEntryEqual(a, b *RouteEntry) bool {
 	if a.RouteKey != b.RouteKey || a.Backend != b.Backend || a.BackendUser != b.BackendUser ||
 		a.ExpiresAtUnix != b.ExpiresAtUnix || a.ResolvedClusterIP != b.ResolvedClusterIP ||
 		a.HostKeyLine != b.HostKeyLine || a.RequireHardwareKey != b.RequireHardwareKey ||
-		a.WakeTarget != b.WakeTarget ||
+		a.WakeTarget != b.WakeTarget || a.Forwarding != b.Forwarding ||
 		!slices.Equal(a.Usernames, b.Usernames) || !slices.Equal(a.WireKeysB64, b.WireKeysB64) ||
 		!slices.Equal(a.AllowedCIDRs, b.AllowedCIDRs) || !slices.Equal(a.DeniedCIDRs, b.DeniedCIDRs) ||
 		len(a.AccessPolicies) != len(b.AccessPolicies) {

@@ -130,6 +130,9 @@ type ServerConfig struct {
 	MaxUnauthConnections         int
 	MaxUnauthPerIP               int
 	MaxSessionsPerConn           int
+	MaxForwardsPerConn           int
+	MaxReverseForwardsPerConn    int
+	Forwarding                   sshgateway.ForwardingPolicy
 	UpstreamMux                  UpstreamMuxConfig
 	BannerText                   string
 	ProxyProtocol                ProxyProtocolConfig
@@ -170,6 +173,7 @@ type activeSession struct {
 	hostKeyDigest            [32]byte
 	expiresAtUnix            int64
 	maxDurationExpiresAtUnix int64
+	forwarding               sshgateway.ForwardingPolicy
 	downConn                 *ssh.ServerConn
 	upConn                   ssh.Conn
 	onTimerFire              wheelCallback
@@ -462,6 +466,12 @@ func applyServerConfigDefaults(cfg *ServerConfig) {
 	}
 	if cfg.MaxSessionsPerConn <= 0 {
 		cfg.MaxSessionsPerConn = defaultMaxSessionsPerConn
+	}
+	if cfg.MaxForwardsPerConn <= 0 {
+		cfg.MaxForwardsPerConn = defaultMaxForwardsPerConn
+	}
+	if cfg.MaxReverseForwardsPerConn <= 0 {
+		cfg.MaxReverseForwardsPerConn = defaultMaxReverseForwardsPerConn
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -1086,6 +1096,7 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 		hostKeyDigest:            target.hostKeyDigest,
 		expiresAtUnix:            target.expiresAtUnix,
 		maxDurationExpiresAtUnix: maxDurExpUnix,
+		forwarding:               target.forwarding,
 		downConn:                 downConn,
 	}
 	if !s.admitActiveSession(sess) {
@@ -1126,9 +1137,12 @@ func (s *Server) handleConn(rawConn net.Conn, shardIdx uint64) {
 		initialTarget:            target,
 	}
 
-	if s.upstreams != nil {
-		// Multiplexed mode: upstream session channels are opened lazily on
-		// shared pooled connections; downstream teardown never closes them.
+	effFwd := s.effectiveForwarding(target.forwarding)
+	if s.upstreams != nil && !effFwd.RequiresDedicatedUpstream() {
+		// Multiplexed mode: upstream session and local direct-tcpip channels are
+		// opened lazily on shared pooled connections; downstream teardown never
+		// closes them. Routes using reverse forwarding (-R) or agent forwarding
+		// (-A) bypass pooling to preserve strict 1:1 client isolation.
 		s.metrics.ActiveSessions.Inc()
 		defer s.metrics.ActiveSessions.Dec()
 		s.logger.Info("Established proxied SSH session",
@@ -1155,14 +1169,16 @@ func (s *Server) serveDedicatedUpstream(
 	authCtx sessionAuthContext,
 ) {
 	var (
-		preSess        *preAcceptedSession
-		noMoreSessions bool
+		preSess         *preAcceptedSession
+		initialDirectCh ssh.NewChannel
+		noMoreSessions  bool
 	)
+	effFwd := s.effectiveForwarding(target.forwarding)
 	canAutoWake := s.cfg.AutoWakeURL != "" && target.wakeTarget != ""
 	upConn, rawUpConn, upChans, upReqs, err := s.dialUpstreamWithWake(target, shardIdx, downConn.User(), canAutoWake)
 	if err != nil && s.shouldAttemptAutoWake(target, err) {
-		upConn, rawUpConn, upChans, upReqs, preSess, noMoreSessions, err = s.handleAutoWakeSession(
-			downChans, downReqs, target, shardIdx,
+		upConn, rawUpConn, upChans, upReqs, preSess, initialDirectCh, noMoreSessions, err = s.handleAutoWakeSession(
+			downChans, downReqs, target, shardIdx, effFwd,
 		)
 	}
 	if err != nil {
@@ -1179,6 +1195,9 @@ func (s *Server) serveDedicatedUpstream(
 		if preSess != nil && preSess.downCh != nil {
 			_ = preSess.downCh.Close()
 		}
+		if initialDirectCh != nil {
+			_ = initialDirectCh.Reject(ssh.Prohibited, "session authorization revoked")
+		}
 		return
 	}
 
@@ -1193,17 +1212,11 @@ func (s *Server) serveDedicatedUpstream(
 		"backend", target.backend,
 		"backendUser", target.backendUser)
 
-	// One goroutine serves upstream control traffic (channel rejects + global
-	// requests); when the upstream transport closes, tear down the downstream.
-	upCtrlDone := make(chan struct{})
-	go func() {
-		defer close(upCtrlDone)
-		serveUpstreamControl(upChans, upReqs)
-		_ = downConn.Close()
-	}()
-	s.bridgeConnectionsWithInitialState(downConn, downChans, downReqs, dedicatedUpstream{conn: upConn}, upConn, authCtx, preSess, noMoreSessions)
-	_ = upConn.Close()
-	<-upCtrlDone
+	s.bridgeConnectionsWithUpstreamControl(
+		downConn, downChans, downReqs,
+		dedicatedUpstream{conn: upConn}, upConn, upChans, upReqs,
+		authCtx, preSess, initialDirectCh, noMoreSessions,
+	)
 }
 
 type revokedSessionClose struct {
@@ -1273,6 +1286,16 @@ func (s *Server) reconcileActiveSessions(snap *RouteSnapshot) {
 				})
 				continue
 			}
+			if s.effectiveForwarding(sess.forwarding).RevokedRelativeTo(s.effectiveForwarding(curTarget.forwarding)) {
+				delete(sh.sessions, id)
+				toClose = append(toClose, revokedSessionClose{
+					sess:   sess,
+					upConn: sess.upConn,
+					reason: revokedReasonForwardingRevoked,
+				})
+				continue
+			}
+			sess.forwarding = curTarget.forwarding
 			if curTarget.expiresAtUnix != sess.expiresAtUnix {
 				sess.expiresAtUnix = curTarget.expiresAtUnix
 				if sess.onTimerFire != nil {
@@ -1990,6 +2013,26 @@ func (s *Server) bridgeConnectionsWithInitialState(
 	initialSess *preAcceptedSession,
 	initialNoMoreSessions bool,
 ) {
+	s.bridgeConnectionsWithUpstreamControl(
+		downConn, downChans, downReqs,
+		up, upConn, nil, nil,
+		authCtx, initialSess, nil, initialNoMoreSessions,
+	)
+}
+
+func (s *Server) bridgeConnectionsWithUpstreamControl(
+	downConn *ssh.ServerConn,
+	downChans <-chan ssh.NewChannel,
+	downReqs <-chan *ssh.Request,
+	up upstreamSessionOpener,
+	upConn ssh.Conn,
+	upChans <-chan ssh.NewChannel,
+	upReqs <-chan *ssh.Request,
+	authCtx sessionAuthContext,
+	initialSess *preAcceptedSession,
+	initialDirectCh ssh.NewChannel,
+	initialNoMoreSessions bool,
+) {
 	var noMoreSessions atomic.Bool
 	if initialNoMoreSessions {
 		noMoreSessions.Store(true)
@@ -2012,8 +2055,24 @@ func (s *Server) bridgeConnectionsWithInitialState(
 	)
 	defer stopConnTimer()
 
-	// Handle downstream global requests: allow keepalive and no-more-sessions
-	// (empty payload only); reject tcpip-forward and everything else.
+	fwdState := newConnForwardState(s.cfg.MaxForwardsPerConn, s.cfg.MaxReverseForwardsPerConn)
+	var sessWG sync.WaitGroup
+
+	var upCtrlDone chan struct{}
+	if upConn != nil && (upChans != nil || upReqs != nil) {
+		upCtrlDone = make(chan struct{})
+		go func() {
+			defer close(upCtrlDone)
+			serveUpstreamControlWithHandler(upChans, upReqs, func(newCh ssh.NewChannel) {
+				s.handleUpstreamForwardChannel(downConn, upConn, newCh, touch, authCtx, fwdState, &sessWG)
+			})
+			_ = downConn.Close()
+		}()
+	}
+
+	// Handle downstream global requests: allow keepalive, no-more-sessions
+	// (empty payload only), and policy-permitted loopback tcpip-forward /
+	// cancel-tcpip-forward; reject everything else.
 	downReqsDone := make(chan struct{})
 	go func() {
 		defer close(downReqsDone)
@@ -2036,6 +2095,8 @@ func (s *Server) bridgeConnectionsWithInitialState(
 				if req.WantReply {
 					_ = req.Reply(true, nil)
 				}
+			case sshReqTCPIPForward, sshReqCancelTCPIPForward:
+				s.handleReverseForwardGlobalReq(downConn, upConn, req, touch, authCtx, fwdState)
 			default:
 				if req.WantReply {
 					_ = req.Reply(false, nil)
@@ -2045,45 +2106,62 @@ func (s *Server) bridgeConnectionsWithInitialState(
 	}()
 
 	sessionSem := make(chan struct{}, s.cfg.MaxSessionsPerConn)
-	var sessWG sync.WaitGroup
 	if initialSess != nil {
 		sessionSem <- struct{}{}
 		sessWG.Go(func() {
 			defer func() { <-sessionSem }()
-			s.handlePreAcceptedSessionChannel(downConn, upConn, initialSess, up, touch, authCtx)
+			s.handlePreAcceptedSessionChannel(downConn, upConn, initialSess, up, touch, authCtx, fwdState)
+		})
+	}
+	if initialDirectCh != nil {
+		sessWG.Go(func() {
+			s.handleDirectTCPIPChannel(downConn, upConn, initialDirectCh, up, touch, authCtx, fwdState)
 		})
 	}
 	for newCh := range downChans {
-		if noMoreSessions.Load() {
-			_ = newCh.Reject(ssh.Prohibited, "no more sessions permitted")
-			continue
-		}
-		if newCh.ChannelType() != sshChannelSession {
-			_ = newCh.Reject(ssh.Prohibited, "only session channels are permitted")
-			continue
-		}
-		if len(newCh.ExtraData()) != 0 {
-			_ = newCh.Reject(ssh.Prohibited, "session channel extra data is not permitted")
-			continue
-		}
-		select {
-		case sessionSem <- struct{}{}:
+		switch newCh.ChannelType() {
+		case sshChannelSession:
+			if noMoreSessions.Load() {
+				_ = newCh.Reject(ssh.Prohibited, "no more sessions permitted")
+				continue
+			}
+			if len(newCh.ExtraData()) != 0 {
+				_ = newCh.Reject(ssh.Prohibited, "session channel extra data is not permitted")
+				continue
+			}
+			select {
+			case sessionSem <- struct{}{}:
+			default:
+				_ = newCh.Reject(ssh.ResourceShortage, "maximum concurrent sessions per connection exceeded")
+				continue
+			}
+			sessWG.Go(func() {
+				defer func() { <-sessionSem }()
+				s.handleSessionChannel(downConn, upConn, newCh, up, touch, authCtx, fwdState)
+			})
+		case sshChannelDirectTCPIP:
+			if !s.cfg.Forwarding.LocalLoopback {
+				s.metrics.fwdLocalRejected.Inc()
+				_ = newCh.Reject(ssh.Prohibited, "local port forwarding is disabled")
+				continue
+			}
+			sessWG.Go(func() {
+				s.handleDirectTCPIPChannel(downConn, upConn, newCh, up, touch, authCtx, fwdState)
+			})
 		default:
-			_ = newCh.Reject(ssh.ResourceShortage, "maximum concurrent sessions per connection exceeded")
-			continue
+			_ = newCh.Reject(ssh.Prohibited, "channel type is not permitted")
 		}
-		sessWG.Go(func() {
-			defer func() { <-sessionSem }()
-			s.handleSessionChannel(downConn, upConn, newCh, up, touch, authCtx)
-		})
 	}
 
 	stopConnTimer()
 	// Downstream transport closed: close a dedicated upstream immediately to
-	// unblock active sessions. Shared upstream channels are closed per session
-	// as their downstream halves fail.
+	// unblock active sessions and upstream control loops. Shared upstream
+	// channels are closed per session as their downstream halves fail.
 	if upConn != nil {
 		_ = upConn.Close()
+	}
+	if upCtrlDone != nil {
+		<-upCtrlDone
 	}
 	sessWG.Wait()
 	_ = downConn.Close()
@@ -2132,6 +2210,7 @@ func (s *Server) handleSessionChannel(
 	up upstreamSessionOpener,
 	touch func(),
 	authCtx sessionAuthContext,
+	fwdState *connForwardState,
 ) {
 	username := downConn.User()
 	curTarget, reason, evalErr := s.authorizeAuthAttemptTarget(username, authCtx.clientIP, authCtx.keyDigest, authCtx.keyWire)
@@ -2193,7 +2272,16 @@ func (s *Server) handleSessionChannel(
 		touch()
 	}
 
-	bridgeSession(downCh, downChReqs, upCh, upChReqs, rec, s.logger, meta, &abortFn, touch)
+	allowAgent := upConn != nil && s.effectiveForwarding(curTarget.forwarding).Agent
+	var onAgentAccepted func()
+	if allowAgent && fwdState != nil {
+		onAgentAccepted = func() { fwdState.agentEnabled.Store(true) }
+	}
+	bridgeSessionWithBufferedReqs(
+		downCh, downChReqs, nil,
+		upCh, upChReqs, rec, s.logger, meta, &abortFn, touch,
+		allowAgent, onAgentAccepted, s.metrics.fwdAgentRejected.Inc,
+	)
 }
 
 func (s *Server) handlePreAcceptedSessionChannel(
@@ -2203,6 +2291,7 @@ func (s *Server) handlePreAcceptedSessionChannel(
 	up upstreamSessionOpener,
 	touch func(),
 	authCtx sessionAuthContext,
+	fwdState *connForwardState,
 ) {
 	username := downConn.User()
 	curTarget, reason, evalErr := s.authorizeAuthAttemptTarget(username, authCtx.clientIP, authCtx.keyDigest, authCtx.keyWire)
@@ -2268,9 +2357,15 @@ func (s *Server) handlePreAcceptedSessionChannel(
 		touch()
 	}
 
+	allowAgent := upConn != nil && s.effectiveForwarding(curTarget.forwarding).Agent
+	var onAgentAccepted func()
+	if allowAgent && fwdState != nil {
+		onAgentAccepted = func() { fwdState.agentEnabled.Store(true) }
+	}
 	bridgeSessionWithBufferedReqs(
 		preSess.downCh, preSess.downChReqs, preSess.bufferedReqs,
 		upCh, upChReqs, rec, s.logger, meta, &abortFn, touch,
+		allowAgent, onAgentAccepted, s.metrics.fwdAgentRejected.Inc,
 	)
 }
 
@@ -2330,20 +2425,6 @@ func (w auditFirstWriter) Write(p []byte) (int, error) {
 	return w.dst.Write(p)
 }
 
-func bridgeSession(
-	downCh ssh.Channel,
-	downChReqs <-chan *ssh.Request,
-	upCh ssh.Channel,
-	upChReqs <-chan *ssh.Request,
-	rec *SessionRecorder,
-	logger *slog.Logger,
-	meta SessionMetadata,
-	abortFn *atomic.Pointer[func()],
-	touch func(),
-) {
-	bridgeSessionWithBufferedReqs(downCh, downChReqs, nil, upCh, upChReqs, rec, logger, meta, abortFn, touch)
-}
-
 func bridgeSessionWithBufferedReqs(
 	downCh ssh.Channel,
 	downChReqs <-chan *ssh.Request,
@@ -2355,6 +2436,9 @@ func bridgeSessionWithBufferedReqs(
 	meta SessionMetadata,
 	abortFn *atomic.Pointer[func()],
 	touch func(),
+	allowAgent bool,
+	onAgentAccepted func(),
+	onAgentRejected func(),
 ) {
 	var closeDownOnce, closeUpOnce sync.Once
 	closeDown := func() { closeDownOnce.Do(func() { _ = downCh.Close() }) }
@@ -2389,13 +2473,13 @@ func bridgeSessionWithBufferedReqs(
 		}
 	})
 
-	// 3. Downstream -> Upstream channel requests (strict allowlist; blocks x11-req & agent forwarding).
+	// 3. Downstream -> Upstream channel requests (strict allowlist; blocks x11-req and gates agent forwarding).
 	downReqsDone := make(chan struct{})
 	go func() {
 		defer close(downReqsDone)
 		defer startGate.end()
-		if replayBufferedSessionReqs(bufferedReqs, upCh, rec, logger, meta, &startGate, touch, abort) {
-			forwardDownstreamSessionReqs(downChReqs, upCh, rec, logger, meta, &startGate, touch, abort)
+		if replayBufferedSessionReqs(bufferedReqs, upCh, rec, logger, meta, &startGate, touch, abort, allowAgent, onAgentAccepted, onAgentRejected) {
+			forwardDownstreamSessionReqs(downChReqs, upCh, rec, logger, meta, &startGate, touch, abort, allowAgent, onAgentAccepted, onAgentRejected)
 		}
 		// Client closed downstream channel; close upstream to unblock any stuck reads.
 		closeUp()
@@ -2441,10 +2525,16 @@ func replayBufferedSessionReqs(
 	startGate *sessionStartGate,
 	touch func(),
 	abort func(),
+	allowAgent bool,
+	onAgentAccepted func(),
+	onAgentRejected func(),
 ) bool {
 	for _, br := range buffered {
 		req := br.req
-		if !isAllowedDownstreamSessionReq(req.Type) {
+		if !isAllowedDownstreamSessionReqFor(req.Type, allowAgent, len(req.Payload)) {
+			if req.Type == sshSessionReqAuthAgent && onAgentRejected != nil {
+				onAgentRejected()
+			}
 			if !br.replied && req.WantReply {
 				_ = req.Reply(false, nil)
 			}
@@ -2459,6 +2549,13 @@ func replayBufferedSessionReqs(
 		}
 		ok, err := upCh.SendRequest(req.Type, req.WantReply, req.Payload)
 		accepted := err == nil && (!req.WantReply || ok)
+		if req.Type == sshSessionReqAuthAgent {
+			if accepted && onAgentAccepted != nil {
+				onAgentAccepted()
+			} else if !accepted && onAgentRejected != nil {
+				onAgentRejected()
+			}
+		}
 		if recErr := auditSessionChannelReq(logger, rec, meta, req, accepted); recErr != nil {
 			if isStartReq {
 				startGate.end()
@@ -2493,9 +2590,15 @@ func forwardDownstreamSessionReqs(
 	startGate *sessionStartGate,
 	touch func(),
 	abort func(),
+	allowAgent bool,
+	onAgentAccepted func(),
+	onAgentRejected func(),
 ) {
 	for req := range downChReqs {
-		if !isAllowedDownstreamSessionReq(req.Type) {
+		if !isAllowedDownstreamSessionReqFor(req.Type, allowAgent, len(req.Payload)) {
+			if req.Type == sshSessionReqAuthAgent && onAgentRejected != nil {
+				onAgentRejected()
+			}
 			if req.WantReply {
 				_ = req.Reply(false, nil)
 			}
@@ -2510,6 +2613,13 @@ func forwardDownstreamSessionReqs(
 		}
 		ok, err := upCh.SendRequest(req.Type, req.WantReply, req.Payload)
 		accepted := err == nil && (!req.WantReply || ok)
+		if req.Type == sshSessionReqAuthAgent {
+			if accepted && onAgentAccepted != nil {
+				onAgentAccepted()
+			} else if !accepted && onAgentRejected != nil {
+				onAgentRejected()
+			}
+		}
 		if recErr := auditSessionChannelReq(logger, rec, meta, req, accepted); recErr != nil {
 			if isStartReq {
 				startGate.end()
@@ -2560,8 +2670,8 @@ func auditSessionChannelReq(
 		} else {
 			detail = malformedAuditReqDetail
 		}
-	case sshSessionReqShell:
-		// Shell requests carry no payload parameters.
+	case sshSessionReqShell, sshSessionReqAuthAgent:
+		// Shell and auth-agent requests carry no payload parameters.
 	case sshSessionReqEnv:
 		var payload struct {
 			Name  string
@@ -2671,13 +2781,16 @@ func isSessionStartReq(reqType string) bool {
 	return reqType == sshSessionReqExec || reqType == sshSessionReqShell || reqType == sshSessionReqSubsys
 }
 
-func isAllowedDownstreamSessionReq(reqType string) bool {
+func isAllowedDownstreamSessionReqFor(reqType string, allowAgent bool, payloadLen int) bool {
+	if reqType == sshSessionReqAuthAgent {
+		return allowAgent && payloadLen == 0
+	}
 	switch reqType {
 	case sshSessionReqPtyReq, sshSessionReqShell, sshSessionReqExec, sshSessionReqSubsys,
 		sshSessionReqWinChg, sshSessionReqEnv, "signal", "break", "xon-xoff":
 		return true
 	default:
-		// Explicitly blocks x11-req, auth-agent-req@openssh.com, and any unknown request.
+		// Explicitly blocks x11-req and any unknown request.
 		return false
 	}
 }

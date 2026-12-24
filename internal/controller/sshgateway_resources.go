@@ -126,6 +126,8 @@ const (
 	defaultProxyMaxUnauthPerIP                 = 32
 	maxProxyConnections                        = 262144
 	maxProxySessionsPerConn                    = 256
+	maxProxyForwardsPerConn                    = 256
+	maxProxyReverseForwardsPerConn             = 64
 	maxUpstreamMuxSessions                     = 64
 	minUpstreamMuxIdleTimeout                  = time.Second
 	maxUpstreamMuxIdleTimeout                  = time.Hour
@@ -455,7 +457,29 @@ func validateGatewayOptions(gw *v1.SSHGateway, listener v1.SSHListener) ([]strin
 	if reason, msg := validateConnectionLimits(gw); reason != "" {
 		return nil, nil, nil, reason, msg
 	}
+	if reason, msg := validateGatewayForwarding(gw.Spec.Forwarding); reason != "" {
+		return nil, nil, nil, reason, msg
+	}
 	return proxyAddrs, ftbIgnores, rateLimit, "", ""
+}
+
+func validateForwardingMode(field string, mode v1.SSHPortForwardingMode) (string, string) {
+	switch mode {
+	case "", v1.SSHPortForwardingDisabled, v1.SSHPortForwardingLoopbackOnly:
+		return "", ""
+	default:
+		return v1.SSHReasonInvalid, fmt.Sprintf("%s must be Disabled or LoopbackOnly", field)
+	}
+}
+
+func validateGatewayForwarding(fwd *v1.SSHForwardingSpec) (string, string) {
+	if fwd == nil {
+		return "", ""
+	}
+	if reason, msg := validateForwardingMode("forwarding.local", fwd.Local); reason != "" {
+		return reason, msg
+	}
+	return validateForwardingMode("forwarding.remote", fwd.Remote)
 }
 
 // validateConnectionLimits mirrors the CRD bounds so objects admitted without
@@ -474,6 +498,10 @@ func validateConnectionLimits(gw *v1.SSHGateway) (string, string) {
 			return v1.SSHReasonInvalid, "connectionLimits.maxUnauthPerIP must be between 1 and maxUnauthConnections"
 		case cl.MaxSessionsPerConnection < 0 || cl.MaxSessionsPerConnection > maxProxySessionsPerConn:
 			return v1.SSHReasonInvalid, "connectionLimits.maxSessionsPerConnection must be between 1 and 256"
+		case cl.MaxForwardsPerConnection < 0 || cl.MaxForwardsPerConnection > maxProxyForwardsPerConn:
+			return v1.SSHReasonInvalid, "connectionLimits.maxForwardsPerConnection must be between 1 and 256"
+		case cl.MaxReverseForwardsPerConnection < 0 || cl.MaxReverseForwardsPerConnection > maxProxyReverseForwardsPerConn:
+			return v1.SSHReasonInvalid, "connectionLimits.maxReverseForwardsPerConnection must be between 1 and 64"
 		}
 	}
 	if um := gw.Spec.UpstreamMultiplexing; um != nil {
@@ -507,6 +535,8 @@ func appendConnectionLimitArgs(args []string, gw *v1.SSHGateway) []string {
 			{"--max-unauth-connections", cl.MaxUnauthConnections},
 			{"--max-unauth-per-ip", cl.MaxUnauthPerIP},
 			{"--max-sessions-per-connection", cl.MaxSessionsPerConnection},
+			{"--max-forwards-per-connection", cl.MaxForwardsPerConnection},
+			{"--max-reverse-forwards-per-connection", cl.MaxReverseForwardsPerConnection},
 		} {
 			if f.val > 0 {
 				args = append(args, f.flag, strconv.Itoa(int(f.val)))
@@ -1922,6 +1952,17 @@ func proxyArgs(gw *v1.SSHGateway, cfg validatedGatewayConfig, gracePeriod int64,
 		args = appendFailToBanArgs(args, gw.Spec.FailToBan, cfg.failToBanIgnores)
 	}
 	args = appendConnectionLimitArgs(args, gw)
+	if fwd := gw.Spec.Forwarding; fwd != nil {
+		if fwd.Local == v1.SSHPortForwardingLoopbackOnly {
+			args = append(args, "--forwarding-local", "loopback-only")
+		}
+		if fwd.Remote == v1.SSHPortForwardingLoopbackOnly {
+			args = append(args, "--forwarding-remote", "loopback-only")
+		}
+		if fwd.Agent {
+			args = append(args, "--forwarding-agent")
+		}
+	}
 	if auditEnabled(gw) {
 		args = append(args,
 			"--audit-dir", proxyRecordingsDir,

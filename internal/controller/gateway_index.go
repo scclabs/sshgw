@@ -1088,6 +1088,7 @@ func hashShard(
 		} else {
 			writeHashUint64(hasher, &numBuf, 0)
 		}
+		writeHashUint64(hasher, &numBuf, uint64(e.Forwarding.Bits()))
 		writeHashString(hasher, &numBuf, e.WakeTarget)
 		writeHashStringSlice(hasher, &numBuf, e.WireKeysB64)
 		writeHashString(hasher, &numBuf, e.HostKeyLine)
@@ -1179,8 +1180,17 @@ func isNamespaceWatched(gatewayNamespace, watchNamespace, ns string) bool {
 	return watchNamespace == "" || ns == watchNamespace || ns == gatewayNamespace
 }
 
-func gatewayPlanSignature(gatewayNamespace string, listener v1.SSHListener, maxUsernamesPerNS int, requireHardwareKey bool) string {
-	return listenerSignature(gatewayNamespace, listener) + "|" + strconv.Itoa(maxUsernamesPerNS) + "|" + strconv.FormatBool(requireHardwareKey)
+func gatewayPlanSignature(
+	gatewayNamespace string,
+	listener v1.SSHListener,
+	maxUsernamesPerNS int,
+	requireHardwareKey bool,
+	forwarding sshgateway.ForwardingPolicy,
+) string {
+	return listenerSignature(gatewayNamespace, listener) +
+		"|" + strconv.Itoa(maxUsernamesPerNS) +
+		"|" + strconv.FormatBool(requireHardwareKey) +
+		"|" + strconv.Itoa(int(forwarding.Bits()))
 }
 
 func listenerSignature(gatewayNamespace string, listener v1.SSHListener) string {

@@ -106,6 +106,8 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | --- | --- | --- | --- |
 | `sshgw_proxy_active_connections` | Gauge | — | 当前打开的下游 TCP 连接数。 |
 | `sshgw_proxy_active_sessions` | Gauge | — | 当前已认证的活跃 SSH 会话数。 |
+| `sshgw_proxy_active_forwards` | Gauge | — | 当前活跃的转发通道数（本地 `direct-tcpip`、反向 `forwarded-tcpip` 与 `auth-agent@openssh.com` 合计）。 |
+| `sshgw_proxy_forwards_total` | Counter | `result` | 按结果分类的转发通道与全局请求总数（`local_accepted`/`local_rejected`/`remote_accepted`/`remote_rejected`/`agent_accepted`/`agent_rejected`/`limit_exceeded`）。 |
 | `sshgw_proxy_connections_total` | Counter | `result` | 按准入结果分类的下游 TCP 连接总数（`accepted`/`proxy_protocol_rejected`/`gateway_cidr_denied`/`failtoban_denied`/`rate_limited`/`max_connections`/`max_unauth_connections`/`max_unauth_per_ip`/`not_ready`/`draining`/`invalid_remote_addr`）。 |
 | `sshgw_proxy_auth_total` | Counter | `result` | 按结果分类的 SSH 公钥认证评估总数（`success`/`key_mismatch`/`hardware_key_required`/`route_not_found`/`gateway_cidr_denied`/`policy_denied`/`route_cidr_denied`/`cert_rejected`/`config_not_ready`/`handshake_error`）。 |
 | `sshgw_proxy_upstream_errors_total` | Counter | `reason` | 按原因分类的上游后端连接/握手错误总数（`dial_failed`/`hostkey_mismatch`/`auth_failed`/`handshake_failed`/`identity_missing`/`hostkey_missing`）。 |
@@ -167,6 +169,11 @@ make helm-deploy IMG=ghcr.io/scclabs/sshgw:dev   # 需要先 make docker-build d
 | `--auto-wake-max-concurrent` | `64` | 单代理进程并发上游唤醒请求上限（同目标连接单飞合并）。 |
 | `--shutdown-drain-timeout` | `290s` | `SIGTERM`/`SIGINT` 后存量 SSH 会话优雅排水超时上限。 |
 | `--idle-timeout` | `0`（禁用） | 已认证会话无活动超时时间（来自 `spec.idleTimeout`）。 |
+| `--forwarding-local` | `disabled` | 网关级本地端口转发（`direct-tcpip`）策略上限：`disabled` 或 `loopback-only`（来自 `spec.forwarding.local`）。 |
+| `--forwarding-remote` | `disabled` | 网关级反向端口转发（`tcpip-forward` / `forwarded-tcpip`）策略上限：`disabled` 或 `loopback-only`（来自 `spec.forwarding.remote`）。 |
+| `--forwarding-agent` | `false` | 网关级 SSH Agent 转发（`auth-agent-req@openssh.com` / `auth-agent@openssh.com`）上限开关（来自 `spec.forwarding.agent`）。 |
+| `--max-forwards-per-connection` | `32` | 单条下游 SSH 连接允许的最大并发转发通道数（1–256，来自 `spec.connectionLimits.maxForwardsPerConnection`）。 |
+| `--max-reverse-forwards-per-connection` | `16` | 单条下游 SSH 连接允许的最大并发反向转发监听端口数（1–64，来自 `spec.connectionLimits.maxReverseForwardsPerConnection`）。 |
 | `--failtoban-max-tracked-ips` | `16384` | `FailToBan` 追踪源 IP 的最大有界桶数。 |
 | `--log-format` | `json` | 结构化日志输出格式（`json` 或 `text`，基于标准库 `log/slog`）。 |
 

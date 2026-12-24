@@ -123,6 +123,9 @@ spec:
 | `spec.maxSessionDuration` | 空（不限制） | 已认证 SSH 连接硬性最长存活时长（`1m`–`168h`），无论是否有持续终端 I/O，到达上限后均强制断连并递增 `sshgw_proxy_max_session_duration_timeouts_total` 与 `sshgw_proxy_revoked_sessions_total`。 |
 | `spec.maxConcurrentSessionsPerUser` | 空（不限制） | 单网关 Pod 上每个登录用户名的并发活跃 SSH 连接上限（`1`–`4096`）；超限时拒绝新建连接、记录含 `keyFingerprint` 的告警日志并递增 `sshgw_proxy_user_session_limit_rejects_total`。 |
 | `spec.requireHardwareKey` | `false` | 为 `true` 时，挂载到本网关的所有路由均仅允许 FIDO2/U2F 硬件驻留公钥（`sk-ssh-ed25519@openssh.com`、`sk-ecdsa-sha2-nistp256@openssh.com`），包含普通软件公钥的路由将被控制面与数据面双重 fail-closed 拒绝（`InvalidAuthorizedKeys`）。 |
+| `spec.forwarding.local` | `Disabled` | 网关级本地端口转发（`direct-tcpip`、`ssh -L`）策略上限：`Disabled` 或 `LoopbackOnly`（仅允许 `localhost`、`127.0.0.0/8`、`::1`，严格拒绝任意非回环 IP/域名，防 SSRF）。最终生效策略取**网关上限 ∧ 路由规则 `forwarding`** 交集。 |
+| `spec.forwarding.remote` | `Disabled` | 网关级反向端口转发（`tcpip-forward` / `forwarded-tcpip`、`ssh -R`）策略上限：`Disabled` 或 `LoopbackOnly`（仅允许回环绑定，拒绝 `0.0.0.0`/`::`/非回环地址，上游统一规范化为 `127.0.0.1` 或 `::1`）。开启的路由自动使用独立上游连接（不共享 `upstreamMultiplexing`）。 |
+| `spec.forwarding.agent` | `false` | 网关级 SSH Agent 转发（`auth-agent-req@openssh.com` / `auth-agent@openssh.com`、`ssh -A`）上限开关；与路由规则取交集生效，开启的路由自动使用独立上游连接。X11 转发始终禁用。 |
 | `spec.upstreamDialTimeout` | `10s` | 拨号并与上游后端 `sshd` 完成 SSH 握手的超时上限（`1s`–`60s`，CEL 校验），渲染为数据面 `--upstream-dial-timeout`。 |
 | `spec.autoWake.enabled` | `false` | 是否启用按需自动唤醒：当带有注解 `sshgw.scclabs.dev/auto-wake: "true"`（或兼容 `devbox.scclabs.dev/auto-wake: "true"`）的 `SSHRoute` 上游后端处于缩容挂起（首次 TCP 拨号失败）时，由 `sshgw-proxy` 调用 `spec.autoWake.url`（`POST /v1/wake/{namespace}/{name}`）唤醒工作负载并在就绪后无感完成 SSH 建连（唤醒期间通过会话 `stderr` 输出状态提示并响应客户端 `keepalive@openssh.com` 保活，同目标并发连接自动单飞合并）。 |
 | `spec.autoWake.url` | 空 | 自动唤醒服务基础 URL（`http://` 或 `https://`，最长 512 字符，禁止 userinfo/query/fragment 及回环、链路本地、元数据 IP、`kubernetes.default` 等 SSRF 目标；**CEL 校验**：启用时必填）。开启 `spec.networkPolicy.enabled=true` 且未自定义 `egressTo` 时自动放行对目标服务命名空间与端口的 TCP 出站。 |
@@ -162,6 +165,8 @@ spec:
 | `spec.connectionLimits.maxUnauthConnections` | `512` | 单 Pod 并发未认证握手上限（1–65536，不得超过 `maxConnections`）。 |
 | `spec.connectionLimits.maxUnauthPerIP` | `32` | 单来源 IP（IPv4 `/32`、IPv6 `/64`）并发未认证握手上限（1–4096，不得超过 `maxUnauthConnections`）。 |
 | `spec.connectionLimits.maxSessionsPerConnection` | `16` | 单条下游 SSH 连接上的并发 `session` 通道上限（1–256）。 |
+| `spec.connectionLimits.maxForwardsPerConnection` | `32` | 单条下游 SSH 连接上的并发转发通道上限（1–256，涵盖本地/反向端口转发与 Agent 转发通道），渲染为 `--max-forwards-per-connection`。 |
+| `spec.connectionLimits.maxReverseForwardsPerConnection` | `16` | 单条下游 SSH 连接上同时注册的反向端口转发监听上限（1–64），渲染为 `--max-reverse-forwards-per-connection`。 |
 | `spec.upstreamMultiplexing.enabled` | `false` | 开启后，解析到相同后端地址、后端用户、固定主机公钥与网关身份密钥的会话共享已认证的上游 SSH 连接（只开 `session` 通道，上游主动通道一律拒绝，`hostkeys-00@openssh.com` 照常丢弃），适合 Git over SSH / Ansible 等高频短连接场景，可省去每次的上游 TCP + SSH 握手并避开后端 `sshd` 的 `MaxStartups` 限制。默认关闭以保持“每个客户端独占一条后端连接”的隔离语义（开启后后端日志中多个客户端会话共享同一条连接，`no-more-sessions@openssh.com` 仅在网关本地生效）。 |
 | `spec.upstreamMultiplexing.maxSessionsPerConnection` | `8` | 单条共享上游连接承载的并发会话上限（1–64），需小于后端 `sshd` 的 `MaxSessions`（OpenSSH 默认 `10`）。 |
 | `spec.upstreamMultiplexing.idleTimeout` | `60s` | 共享上游连接无会话持续该时长后关闭（`1s`–`1h`）。 |
@@ -182,6 +187,7 @@ spec:
 | `spec.rules[].matches` | 是（1–16） | `username` 为客户端登录名，匹配 `^[a-z_][a-z0-9_-]{0,31}$`，在同一网关内全局唯一（同一路由跨规则重复亦报 `UsernameConflict`）。 |
 | `spec.rules[].disabled` | 否（默认 `false`） | 停用单条规则；若所有规则均停用则整条路由报 `Disabled`。 |
 | `spec.rules[].requireHardwareKey` | 否（默认 `false`） | 为 `true` 时，该规则仅允许 FIDO2/U2F 硬件驻留公钥（`sk-ssh-ed25519@openssh.com`、`sk-ecdsa-sha2-nistp256@openssh.com`，底层默认强制校验 `flagUserPresence` 物理触摸位）；若包含普通软公钥则控制面置 `InvalidAuthorizedKeys` 且数据面双重 fail-closed 拒绝。 |
+| `spec.rules[].forwarding` | 否（默认全部禁用） | 可选声明该路由规则请求的转发能力：`local`（`Disabled`\|`LoopbackOnly`）、`remote`（`Disabled`\|`LoopbackOnly`）、`agent`（`bool`）。实际生效策略始终与父 `SSHGateway.spec.forwarding` 取交集；热更新收紧权限时数据面自动吊销受影响的活跃转发连接。 |
 | `spec.rules[].authorizedKeys` | 条件必填（≤64） | 内联 OpenSSH 公钥行（OpenAPI 模式校验每条不含 `\n`/`\r`；CEL 校验与 `authorizedKeysFrom` 至少设置一项）。禁止 options、证书、DSA 与不在 **2048–8192 位**范围内的 RSA。 |
 | `spec.rules[].authorizedKeysFrom` | 条件必填（≤16） | 从**同命名空间** `ConfigMap`（推荐，配合默认零集群级 `Secret` RBAC 模式）或启用 `rbac.legacyClusterSecretRead=true`（`--legacy-cluster-secret-read`）时的 `type: Opaque` `Secret` 加载公钥（每项通过 `configMapRef` 或 `secretRef` **二选一**指定 `name`（DNS 子域名 ≤253）与可选 `key`，默认 `key: authorized_keys`；单键大小上限 `256 KiB`）。支持多行、`#` 注释与空行，同样严格校验公钥；单规则内联与外部去重后上限 `256` 把。**`secretRef` 禁止引用 `sshgw-identity` 或 `sshgw-*-hostkey`，且需要启用 `--legacy-cluster-secret-read` 并为 Secret 打上标签 `sshgw.scclabs.dev/authorized-keys: "true"`**（未启用该标志、未标注、缺失或无键均返回统一的 `AuthorizedKeysSourceNotFound` 错误以防 Secret Oracle）；`configMapRef` 未标注 `sshgw.scclabs.dev/authorized-keys: "true"` 时，缺失 ConfigMap、缺键及解析错误亦统一报 `AuthorizedKeysSourceNotFound`，**标注 `sshgw.scclabs.dev/authorized-keys: "true"` 的 `ConfigMap` 才在格式错误时报告详细 `InvalidAuthorizedKeys`**。 |
 | `spec.rules[].allowedCIDRs` | 否（≤64，单项 ≤64 字符） | 允许的客户端源 IPv4/IPv6 CIDR，由原生 `sshgw-proxy`（`routes-00..31.dat`）在认证阶段实时 fail-closed 强制执行；为空表示不限制（受 `deniedCIDRs` 约束）。 |

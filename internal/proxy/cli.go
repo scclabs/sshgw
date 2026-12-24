@@ -108,6 +108,11 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 		maxUnauthConnections         int
 		maxUnauthPerIP               int
 		maxSessionsPerConn           int
+		maxForwardsPerConn           int
+		maxReverseForwardsPerConn    int
+		forwardingLocal              string
+		forwardingRemote             string
+		forwardingAgent              bool
 		upstreamMux                  bool
 		upstreamMuxMaxSessions       int
 		upstreamMuxIdle              time.Duration
@@ -178,6 +183,16 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 		"Maximum concurrent unauthenticated SSH handshakes per source IP (/32 IPv4, /64 IPv6).")
 	fs.IntVar(&maxSessionsPerConn, "max-sessions-per-connection", 16,
 		"Maximum concurrent session channels per downstream SSH connection.")
+	fs.IntVar(&maxForwardsPerConn, "max-forwards-per-connection", defaultMaxForwardsPerConn,
+		"Maximum concurrent forwarded channels (direct-tcpip, forwarded-tcpip, agent) per downstream SSH connection.")
+	fs.IntVar(&maxReverseForwardsPerConn, "max-reverse-forwards-per-connection", defaultMaxReverseForwardsPerConn,
+		"Maximum active tcpip-forward reverse listeners per downstream SSH connection.")
+	fs.StringVar(&forwardingLocal, "forwarding-local", "disabled",
+		"Gateway-level ceiling for local TCP port forwarding (disabled or loopback-only).")
+	fs.StringVar(&forwardingRemote, "forwarding-remote", "disabled",
+		"Gateway-level ceiling for reverse TCP port forwarding (disabled or loopback-only).")
+	fs.BoolVar(&forwardingAgent, "forwarding-agent", false,
+		"Gateway-level ceiling permitting SSH agent forwarding on routes that opt in.")
 	fs.BoolVar(&upstreamMux, "upstream-mux", false,
 		"Share authenticated upstream SSH connections across downstream sessions to the same backend, "+
 			"user, pinned host key, and gateway identity.")
@@ -255,8 +270,12 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 		return ServerConfig{}, logger, err
 	}
 	if err := validateSessionLimits(
-		maxSessionsPerConn, upstreamMuxMaxSessions, upstreamMuxIdle,
+		maxSessionsPerConn, maxForwardsPerConn, maxReverseForwardsPerConn, upstreamMuxMaxSessions, upstreamMuxIdle,
 	); err != nil {
+		return ServerConfig{}, logger, err
+	}
+	fwdPolicy, err := parseForwardingCLIFlags(forwardingLocal, forwardingRemote, forwardingAgent)
+	if err != nil {
 		return ServerConfig{}, logger, err
 	}
 
@@ -332,6 +351,9 @@ func ParseCLIArgsWithOutput(args []string, errOut, logOut io.Writer) (ServerConf
 		MaxUnauthConnections:         maxUnauthConnections,
 		MaxUnauthPerIP:               maxUnauthPerIP,
 		MaxSessionsPerConn:           maxSessionsPerConn,
+		MaxForwardsPerConn:           maxForwardsPerConn,
+		MaxReverseForwardsPerConn:    maxReverseForwardsPerConn,
+		Forwarding:                   fwdPolicy,
 		UpstreamMux: UpstreamMuxConfig{
 			Enabled:            upstreamMux,
 			MaxSessionsPerConn: upstreamMuxMaxSessions,
@@ -551,9 +573,45 @@ func validateProxyLimits(
 	return nil
 }
 
-func validateSessionLimits(maxSessionsPerConn, muxMaxSessions int, muxIdle time.Duration) error {
+func parseForwardingCLIFlags(localRaw, remoteRaw string, agent bool) (sshgateway.ForwardingPolicy, error) {
+	localLoopback, err := parseForwardingModeFlag("--forwarding-local", localRaw)
+	if err != nil {
+		return sshgateway.ForwardingPolicy{}, err
+	}
+	remoteLoopback, err := parseForwardingModeFlag("--forwarding-remote", remoteRaw)
+	if err != nil {
+		return sshgateway.ForwardingPolicy{}, err
+	}
+	return sshgateway.ForwardingPolicy{
+		LocalLoopback:  localLoopback,
+		RemoteLoopback: remoteLoopback,
+		Agent:          agent,
+	}, nil
+}
+
+func parseForwardingModeFlag(flagName, raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "disabled":
+		return false, nil
+	case "loopback-only", "loopbackonly":
+		return true, nil
+	default:
+		return false, fmt.Errorf("invalid %s %q (want disabled or loopback-only)", flagName, raw)
+	}
+}
+
+func validateSessionLimits(
+	maxSessionsPerConn, maxForwardsPerConn, maxReverseForwardsPerConn, muxMaxSessions int,
+	muxIdle time.Duration,
+) error {
 	if maxSessionsPerConn < 1 || maxSessionsPerConn > 256 {
 		return fmt.Errorf("--max-sessions-per-connection must be within [1, 256], got %d", maxSessionsPerConn)
+	}
+	if maxForwardsPerConn < 1 || maxForwardsPerConn > maxForwardsPerConnLimit {
+		return fmt.Errorf("--max-forwards-per-connection must be within [1, %d], got %d", maxForwardsPerConnLimit, maxForwardsPerConn)
+	}
+	if maxReverseForwardsPerConn < 1 || maxReverseForwardsPerConn > maxReverseForwardsPerConnLimit {
+		return fmt.Errorf("--max-reverse-forwards-per-connection must be within [1, %d], got %d", maxReverseForwardsPerConnLimit, maxReverseForwardsPerConn)
 	}
 	if muxMaxSessions < 1 || muxMaxSessions > 64 {
 		return fmt.Errorf("--upstream-mux-max-sessions must be within [1, 64], got %d", muxMaxSessions)

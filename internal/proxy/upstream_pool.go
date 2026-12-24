@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
@@ -54,23 +55,15 @@ type resolvedRouteTarget struct {
 	resolvedClusterIP bool
 	expiresAtUnix     int64
 	wakeTarget        string
-
-	binShard *sshgateway.BinaryShard
-	binRef   sshgateway.BinaryRouteRef
+	forwarding        sshgateway.ForwardingPolicy
 }
 
 func (t resolvedRouteTarget) valid() bool {
-	return t.backend != "" && t.backendUser != "" && (len(t.hostKeyWire) > 0 || t.binShard != nil)
+	return t.backend != "" && t.backendUser != "" && len(t.hostKeyWire) > 0
 }
 
 func (t resolvedRouteTarget) matchHostKey(wire []byte) bool {
-	if len(t.hostKeyWire) > 0 {
-		return subtle.ConstantTimeCompare(t.hostKeyWire, wire) == 1
-	}
-	if t.binShard != nil {
-		return t.binShard.MatchHostKey(t.binRef, wire)
-	}
-	return false
+	return len(t.hostKeyWire) > 0 && subtle.ConstantTimeCompare(t.hostKeyWire, wire) == 1
 }
 
 func (t resolvedRouteTarget) matches(other resolvedRouteTarget) bool {
@@ -101,6 +94,7 @@ func targetFromCompiledRoute(r *sshgateway.CompiledRoute) resolvedRouteTarget {
 		hostKeyDigest: dig,
 		hostKeyAlgos:  r.HostKeyAlgos,
 		wakeTarget:    r.WakeTarget,
+		forwarding:    r.Forwarding,
 	}
 }
 
@@ -110,24 +104,26 @@ func targetFromBinaryShard(sh *sshgateway.BinaryShard, ref sshgateway.BinaryRout
 	}
 	wire, dig, _ := binaryShardHostKeyWireForUser(sh, username)
 	return resolvedRouteTarget{
-		backend:           sh.Backend(ref),
-		backendUser:       sh.BackendUser(ref),
-		hostKeyWire:       wire,
+		backend:     sh.Backend(ref),
+		backendUser: sh.BackendUser(ref),
+		// Clone hostKeyWire out of the mmap-backed BinaryShard so the target
+		// remains memory-safe after a concurrent hot-reload unmaps the old shard.
+		hostKeyWire:       bytes.Clone(wire),
 		hostKeyDigest:     dig,
 		hostKeyAlgos:      sh.HostKeyAlgorithms(ref),
 		resolvedClusterIP: sh.ResolvedClusterIP(ref),
 		expiresAtUnix:     sh.ExpiresAtUnix(ref),
 		wakeTarget:        sh.WakeTarget(ref),
-		binShard:          sh,
-		binRef:            ref,
+		forwarding:        sh.Forwarding(ref),
 	}
 }
 
-// upstreamSessionOpener opens one upstream "session" channel on behalf of a
-// downstream session channel. release must be called exactly once after the
-// returned channel is no longer used.
+// upstreamSessionOpener opens one upstream SSH channel ("session" or permitted
+// "direct-tcpip") on behalf of a downstream channel. release must be called
+// exactly once after the returned channel is no longer used.
 type upstreamSessionOpener interface {
 	openSession(target resolvedRouteTarget) (ssh.Channel, <-chan *ssh.Request, func(), error)
+	openChannel(target resolvedRouteTarget, chanType string, extraData []byte) (ssh.Channel, <-chan *ssh.Request, func(), error)
 }
 
 // dedicatedUpstream is the default 1:1 downstream-to-upstream connection mode.
@@ -137,6 +133,11 @@ type dedicatedUpstream struct {
 
 func (d dedicatedUpstream) openSession(_ resolvedRouteTarget) (ssh.Channel, <-chan *ssh.Request, func(), error) {
 	ch, reqs, err := d.conn.OpenChannel(sshChannelSession, nil)
+	return ch, reqs, func() {}, err
+}
+
+func (d dedicatedUpstream) openChannel(_ resolvedRouteTarget, chanType string, extraData []byte) (ssh.Channel, <-chan *ssh.Request, func(), error) {
+	ch, reqs, err := d.conn.OpenChannel(chanType, extraData)
 	return ch, reqs, func() {}, err
 }
 
@@ -185,10 +186,14 @@ type routeOpener struct {
 }
 
 func (r routeOpener) openSession(target resolvedRouteTarget) (ssh.Channel, <-chan *ssh.Request, func(), error) {
+	return r.openChannel(target, sshChannelSession, nil)
+}
+
+func (r routeOpener) openChannel(target resolvedRouteTarget, chanType string, extraData []byte) (ssh.Channel, <-chan *ssh.Request, func(), error) {
 	if !target.valid() {
 		return nil, nil, nil, errors.New("upstream route unavailable")
 	}
-	return r.pool.openSession(target)
+	return r.pool.openChannel(target, chanType, extraData)
 }
 
 func (p *upstreamPool) keyFor(target resolvedRouteTarget) (upstreamKey, bool) {
@@ -219,6 +224,10 @@ func (p *upstreamPool) Len() int {
 }
 
 func (p *upstreamPool) openSession(target resolvedRouteTarget) (ssh.Channel, <-chan *ssh.Request, func(), error) {
+	return p.openChannel(target, sshChannelSession, nil)
+}
+
+func (p *upstreamPool) openChannel(target resolvedRouteTarget, chanType string, extraData []byte) (ssh.Channel, <-chan *ssh.Request, func(), error) {
 	key, ok := p.keyFor(target)
 	if !ok {
 		p.s.metrics.incUpstreamError(upstreamReasonIdentityMissing)
@@ -229,12 +238,14 @@ func (p *upstreamPool) openSession(target resolvedRouteTarget) (ssh.Channel, <-c
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		ch, reqs, err := pu.conn.OpenChannel(sshChannelSession, nil)
+		ch, reqs, err := pu.conn.OpenChannel(chanType, extraData)
 		if err == nil {
-			if reused {
-				p.s.metrics.upstreamOpenReused.Inc()
-			} else {
-				p.s.metrics.upstreamOpenDialed.Inc()
+			if chanType == sshChannelSession {
+				if reused {
+					p.s.metrics.upstreamOpenReused.Inc()
+				} else {
+					p.s.metrics.upstreamOpenDialed.Inc()
+				}
 			}
 			var once sync.Once
 			return ch, reqs, func() { once.Do(func() { p.release(pu) }) }, nil
@@ -491,17 +502,33 @@ func (p *upstreamPool) closeAll() {
 	}
 }
 
-// serveUpstreamControl rejects all upstream-initiated channels (disabling
-// remote forwarding, X11, and agent forwarding), drops hostkeys-00@openssh.com
-// and hostkeys-prove-00@openssh.com so backend host keys never leak to clients,
-// answers keepalives, and rejects every other upstream global request. It
-// returns once the upstream connection has closed both streams.
+// serveUpstreamControl rejects all upstream-initiated channels, drops
+// hostkeys-00@openssh.com and hostkeys-prove-00@openssh.com so backend host
+// keys never leak to clients, answers keepalives, and rejects every other
+// upstream global request. It returns once the upstream connection has closed
+// both streams.
 func serveUpstreamControl(upChans <-chan ssh.NewChannel, upReqs <-chan *ssh.Request) {
+	serveUpstreamControlWithHandler(upChans, upReqs, nil)
+}
+
+// serveUpstreamControlWithHandler behaves identically to serveUpstreamControl
+// except that when onChannel is non-nil it delegates upstream-initiated channel
+// opens (such as forwarded-tcpip or auth-agent@openssh.com on dedicated
+// connections with forwarding explicitly enabled) to onChannel.
+func serveUpstreamControlWithHandler(
+	upChans <-chan ssh.NewChannel,
+	upReqs <-chan *ssh.Request,
+	onChannel func(ssh.NewChannel),
+) {
 	for upChans != nil || upReqs != nil {
 		select {
 		case newCh, ok := <-upChans:
 			if !ok {
 				upChans = nil
+				continue
+			}
+			if onChannel != nil {
+				onChannel(newCh)
 				continue
 			}
 			_ = newCh.Reject(ssh.Prohibited, "upstream-initiated channels are disabled")

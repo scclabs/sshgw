@@ -53,6 +53,10 @@ spec:
   # maxSessionDuration: 8h
   # maxConcurrentSessionsPerUser: 16
   # requireHardwareKey: false       # Require FIDO2/U2F sk-ssh-ed25519 / sk-ecdsa keys
+  # forwarding:                     # Opt-in forwarding ceiling (intersected with SSHRoute rules[].forwarding; default all disabled)
+  #   local: LoopbackOnly           # Disabled | LoopbackOnly (direct-tcpip to localhost/127.0.0.0/8/::1 only)
+  #   remote: Disabled              # Disabled | LoopbackOnly (tcpip-forward on loopback only)
+  #   agent: false                  # auth-agent-req@openssh.com / auth-agent@openssh.com
   # upstreamDialTimeout: 10s        # 1s..60s (default 10s)
   # autoWake:                       # Optional on-demand wakeup for suspended backends
   #   enabled: true
