@@ -83,6 +83,63 @@ type AccessPolicy struct {
 	DeniedCIDRs   []string
 }
 
+// ForwardingPolicy represents effective per-route SSH forwarding permissions.
+// The zero value disables all forwarding (fail-closed).
+type ForwardingPolicy struct {
+	// LocalLoopback permits direct-tcpip (-L) forwarding strictly to loopback
+	// destinations (localhost, 127.0.0.0/8, ::1) proxied through upstream SSH.
+	LocalLoopback bool
+	// RemoteLoopback permits tcpip-forward (-R) reverse port forwarding strictly
+	// bound to loopback addresses ("", localhost, 127.0.0.1, ::1).
+	RemoteLoopback bool
+	// Agent permits SSH agent forwarding (auth-agent-req@openssh.com, -A).
+	Agent bool
+}
+
+// Any reports whether at least one forwarding capability is enabled.
+func (f ForwardingPolicy) Any() bool {
+	return f.LocalLoopback || f.RemoteLoopback || f.Agent
+}
+
+// RequiresDedicatedUpstream reports whether the forwarding policy requires a
+// dedicated 1:1 upstream SSH connection (cannot share a multiplexed upstream
+// connection because the backend initiates reverse channels back to the client).
+func (f ForwardingPolicy) RequiresDedicatedUpstream() bool {
+	return f.RemoteLoopback || f.Agent
+}
+
+// Intersect returns the fail-closed intersection of f and ceiling.
+func (f ForwardingPolicy) Intersect(ceiling ForwardingPolicy) ForwardingPolicy {
+	return ForwardingPolicy{
+		LocalLoopback:  f.LocalLoopback && ceiling.LocalLoopback,
+		RemoteLoopback: f.RemoteLoopback && ceiling.RemoteLoopback,
+		Agent:          f.Agent && ceiling.Agent,
+	}
+}
+
+// RevokedRelativeTo reports whether any capability enabled in f is no longer
+// permitted in next.
+func (f ForwardingPolicy) RevokedRelativeTo(next ForwardingPolicy) bool {
+	return (f.LocalLoopback && !next.LocalLoopback) ||
+		(f.RemoteLoopback && !next.RemoteLoopback) ||
+		(f.Agent && !next.Agent)
+}
+
+// Bits returns a stable bitmask representation for hashing and binary encoding.
+func (f ForwardingPolicy) Bits() uint8 {
+	var b uint8
+	if f.LocalLoopback {
+		b |= 1 << 0
+	}
+	if f.RemoteLoopback {
+		b |= 1 << 1
+	}
+	if f.Agent {
+		b |= 1 << 2
+	}
+	return b
+}
+
 // RateLimit configures bounded-memory per-IP connection rate limiting enforced
 // by the native sshgw proxy engine at connection accept time.
 type RateLimit struct {
@@ -148,6 +205,9 @@ type Rule struct {
 	// WakeTarget optionally holds "<namespace>/<backendName>" when the route
 	// opts into scale-to-zero auto-wake.
 	WakeTarget string
+	// Forwarding requests optional SSH forwarding capabilities for this rule.
+	// Intersected with BuildOptions.ForwardingCeiling during planning.
+	Forwarding ForwardingPolicy
 }
 
 // Problem explains why a route cannot be served.
@@ -171,6 +231,9 @@ type BuildOptions struct {
 	// RequireHardwareKey enforces FIDO2/U2F hardware-backed public keys across
 	// every route planned for the gateway.
 	RequireHardwareKey bool
+	// ForwardingCeiling bounds which forwarding capabilities routes on this
+	// gateway may activate (zero value disables all forwarding, fail-closed).
+	ForwardingCeiling ForwardingPolicy
 }
 
 // Plan is the desired routing state of one gateway: its accepted RouteEntries,
@@ -1160,6 +1223,7 @@ func buildPlan(routes []Route, opts BuildOptions) (Plan, map[string]int) {
 			AccessPolicies:     pr.accessPolicies,
 			RequireHardwareKey: pr.rule.RequireHardwareKey,
 			WakeTarget:         pr.rule.WakeTarget,
+			Forwarding:         pr.rule.Forwarding.Intersect(opts.ForwardingCeiling),
 		})
 		return len(pr.rule.Usernames)
 	}
@@ -1280,6 +1344,9 @@ func estimateRouteDeltaBytes(
 	n := 20 + len(pr.rule.Backend) + len(pr.rule.BackendUser) + len(pr.rule.WakeTarget)
 	if pr.rule.RequireHardwareKey {
 		n += 3
+	}
+	if pr.rule.Forwarding.Any() {
+		n += 9
 	}
 	for _, u := range pr.rule.Usernames {
 		n += len(u) + 1

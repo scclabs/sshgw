@@ -42,10 +42,13 @@ const (
 	maxBinaryShardBytes = 64 << 20
 	binInvalidIdx       = ^uint32(0)
 
-	binFlagHasRateLimit            uint16 = 1 << 0
-	binRouteFlagResolvedClusterIP  uint32 = 1 << 0
-	binRouteFlagRequireHardwareKey uint32 = 1 << 1
-	binPolicyFlagDenyAll           uint32 = 1 << 0
+	binFlagHasRateLimit                    uint16 = 1 << 0
+	binRouteFlagResolvedClusterIP          uint32 = 1 << 0
+	binRouteFlagRequireHardwareKey         uint32 = 1 << 1
+	binRouteFlagAllowLocalForwardLoopback  uint32 = 1 << 2
+	binRouteFlagAllowRemoteForwardLoopback uint32 = 1 << 3
+	binRouteFlagAllowAgentForward          uint32 = 1 << 4
+	binPolicyFlagDenyAll                   uint32 = 1 << 0
 )
 
 const (
@@ -569,6 +572,20 @@ func (b *BinaryShard) RequireHardwareKey(ref BinaryRouteRef) bool {
 	}
 	flags := binary.LittleEndian.Uint32(b.buf[ro : ro+4])
 	return (flags & binRouteFlagRequireHardwareKey) != 0
+}
+
+// Forwarding returns the effective SSH forwarding policy encoded for ref.
+func (b *BinaryShard) Forwarding(ref BinaryRouteRef) ForwardingPolicy {
+	ro, ok := b.routeOffset(ref)
+	if !ok {
+		return ForwardingPolicy{}
+	}
+	flags := binary.LittleEndian.Uint32(b.buf[ro : ro+4])
+	return ForwardingPolicy{
+		LocalLoopback:  (flags & binRouteFlagAllowLocalForwardLoopback) != 0,
+		RemoteLoopback: (flags & binRouteFlagAllowRemoteForwardLoopback) != 0,
+		Agent:          (flags & binRouteFlagAllowAgentForward) != 0,
+	}
 }
 
 // ExpiresAtUnix returns the route expiration timestamp in UNIX seconds (0 means none).
@@ -1614,6 +1631,15 @@ func (e *binEncoder) addRoute(entry RouteEntry) error {
 	}
 	if entry.RequireHardwareKey {
 		rFlags |= binRouteFlagRequireHardwareKey
+	}
+	if entry.Forwarding.LocalLoopback {
+		rFlags |= binRouteFlagAllowLocalForwardLoopback
+	}
+	if entry.Forwarding.RemoteLoopback {
+		rFlags |= binRouteFlagAllowRemoteForwardLoopback
+	}
+	if entry.Forwarding.Agent {
+		rFlags |= binRouteFlagAllowAgentForward
 	}
 	beOff, beLen := e.internString(entry.Backend)
 	buOff, buLen := e.internString(entry.BackendUser)

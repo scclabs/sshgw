@@ -40,6 +40,14 @@ const (
 	upstreamReasonHandshakeFailed = "handshake_failed"
 	upstreamReasonHostKeyMismatch = "hostkey_mismatch"
 	upstreamReasonAuthFailed      = "auth_failed"
+
+	fwdResultLocalAccepted  = "local_accepted"
+	fwdResultRemoteAccepted = "remote_accepted"
+	fwdResultAgentAccepted  = "agent_accepted"
+	fwdResultLocalRejected  = "local_rejected"
+	fwdResultRemoteRejected = "remote_rejected"
+	fwdResultAgentRejected  = "agent_rejected"
+	fwdResultLimitExceeded  = "limit_exceeded"
 )
 
 var handshakeBuckets = [11]float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
@@ -165,9 +173,11 @@ func (h *AtomicHistogram) Observe(val float64) {
 // Text Exposition Format 0.0.4 (never labeling by client IP or ephemeral port).
 type Metrics struct {
 	ActiveConnections          *AtomicGauge
+	ActiveForwards             *AtomicGauge
 	ActiveSessions             *AtomicGauge
 	ConnectionsTotal           *AtomicCounterVec
 	AuthTotal                  *AtomicCounterVec
+	ForwardsTotal              *AtomicCounterVec
 	UpstreamErrors             *AtomicCounterVec
 	ConfigReady                *AtomicGauge
 	ConfigRoutes               *AtomicGauge
@@ -215,12 +225,21 @@ type Metrics struct {
 	upstreamHandshakeFailed *AtomicCounter
 	upstreamHostKeyMismatch *AtomicCounter
 	upstreamAuthFailed      *AtomicCounter
+
+	fwdLocalAccepted  *AtomicCounter
+	fwdRemoteAccepted *AtomicCounter
+	fwdAgentAccepted  *AtomicCounter
+	fwdLocalRejected  *AtomicCounter
+	fwdRemoteRejected *AtomicCounter
+	fwdAgentRejected  *AtomicCounter
+	fwdLimitExceeded  *AtomicCounter
 }
 
 // NewMetrics creates a lock-free proxy metrics collector set.
 func NewMetrics() *Metrics {
 	m := &Metrics{
 		ActiveConnections: &AtomicGauge{},
+		ActiveForwards:    &AtomicGauge{},
 		ActiveSessions:    &AtomicGauge{},
 		ConnectionsTotal: newAtomicCounterVec(
 			"sshgw_proxy_connections_total",
@@ -252,6 +271,18 @@ func NewMetrics() *Metrics {
 			authResultRouteCIDRDenied,
 			authResultRouteNotFound,
 			authResultSuccess,
+		),
+		ForwardsTotal: newAtomicCounterVec(
+			"sshgw_proxy_forwards_total",
+			"Total SSH port and agent forwarding evaluations partitioned by result.",
+			"result",
+			fwdResultAgentAccepted,
+			fwdResultAgentRejected,
+			fwdResultLimitExceeded,
+			fwdResultLocalAccepted,
+			fwdResultLocalRejected,
+			fwdResultRemoteAccepted,
+			fwdResultRemoteRejected,
 		),
 		UpstreamErrors: newAtomicCounterVec(
 			"sshgw_proxy_upstream_errors_total",
@@ -316,6 +347,14 @@ func NewMetrics() *Metrics {
 	m.upstreamHandshakeFailed = m.UpstreamErrors.WithLabelValues(upstreamReasonHandshakeFailed)
 	m.upstreamHostKeyMismatch = m.UpstreamErrors.WithLabelValues(upstreamReasonHostKeyMismatch)
 	m.upstreamAuthFailed = m.UpstreamErrors.WithLabelValues(upstreamReasonAuthFailed)
+
+	m.fwdLocalAccepted = m.ForwardsTotal.WithLabelValues(fwdResultLocalAccepted)
+	m.fwdRemoteAccepted = m.ForwardsTotal.WithLabelValues(fwdResultRemoteAccepted)
+	m.fwdAgentAccepted = m.ForwardsTotal.WithLabelValues(fwdResultAgentAccepted)
+	m.fwdLocalRejected = m.ForwardsTotal.WithLabelValues(fwdResultLocalRejected)
+	m.fwdRemoteRejected = m.ForwardsTotal.WithLabelValues(fwdResultRemoteRejected)
+	m.fwdAgentRejected = m.ForwardsTotal.WithLabelValues(fwdResultAgentRejected)
+	m.fwdLimitExceeded = m.ForwardsTotal.WithLabelValues(fwdResultLimitExceeded)
 
 	return m
 }
@@ -387,6 +426,8 @@ func (m *Metrics) Handler() http.Handler {
 func (m *Metrics) writePrometheusText(bw *bufio.Writer) {
 	writeIntGauge(bw, "sshgw_proxy_active_connections",
 		"Number of currently open downstream TCP connections.", m.ActiveConnections.v.Load())
+	writeIntGauge(bw, "sshgw_proxy_active_forwards",
+		"Number of currently open forwarded SSH channels.", m.ActiveForwards.v.Load())
 	writeIntGauge(bw, "sshgw_proxy_active_sessions",
 		"Number of currently active authenticated SSH sessions.", m.ActiveSessions.v.Load())
 	writeUintCounter(bw, "sshgw_proxy_audit_write_errors_total",
@@ -402,6 +443,7 @@ func (m *Metrics) writePrometheusText(bw *bufio.Writer) {
 	writeIntGauge(bw, "sshgw_proxy_config_shards",
 		"Number of route config shards in the active routing snapshot.", m.ConfigShards.v.Load())
 	writeCounterVec(bw, m.ConnectionsTotal)
+	writeCounterVec(bw, m.ForwardsTotal)
 	writeHistogram(bw, "sshgw_proxy_handshake_duration_seconds",
 		"Duration in seconds of downstream SSH handshake and public-key authentication.", m.HandshakeDuration)
 	writeUintCounter(bw, "sshgw_proxy_idle_timeouts_total",

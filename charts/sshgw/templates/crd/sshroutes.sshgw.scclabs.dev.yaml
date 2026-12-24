@@ -255,6 +255,38 @@ spec:
                         disabled temporarily excludes this rule from the gateway routing table
                         without deleting it.
                       type: boolean
+                    forwarding:
+                      description: |-
+                        forwarding requests optional SSH port and agent forwarding for connections
+                        matching this rule. Effective permissions are intersected with the parent
+                        SSHGateway's spec.forwarding ceiling (both default to disabled, fail-closed).
+                      properties:
+                        agent:
+                          description: |-
+                            agent permits SSH agent forwarding (auth-agent-req@openssh.com / auth-agent@openssh.com, ssh -A)
+                            over a dedicated (non-multiplexed) upstream SSH connection. Defaults to false.
+                          type: boolean
+                        local:
+                          default: Disabled
+                          description: |-
+                            local controls local TCP port forwarding (direct-tcpip, ssh -L).
+                            When LoopbackOnly, sshgw validates the destination is loopback and proxies
+                            the channel through the upstream SSH connection (never dialing from the proxy pod).
+                          enum:
+                          - Disabled
+                          - LoopbackOnly
+                          type: string
+                        remote:
+                          default: Disabled
+                          description: |-
+                            remote controls reverse TCP port forwarding (tcpip-forward / forwarded-tcpip, ssh -R).
+                            When LoopbackOnly, sshgw validates bind addresses are loopback and uses a
+                            dedicated (non-multiplexed) upstream SSH connection.
+                          enum:
+                          - Disabled
+                          - LoopbackOnly
+                          type: string
+                      type: object
                     matches:
                       description: matches are the usernames the rule answers to.
                       items:

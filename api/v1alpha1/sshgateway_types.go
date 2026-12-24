@@ -67,6 +67,40 @@ const (
 	SSHReasonNotReady                     = "NotReady"
 )
 
+// SSHPortForwardingMode controls TCP port forwarding scope on an SSHGateway or SSHRoute.
+// +kubebuilder:validation:Enum=Disabled;LoopbackOnly
+type SSHPortForwardingMode string
+
+const (
+	// SSHPortForwardingDisabled blocks TCP port forwarding (default, fail-closed).
+	SSHPortForwardingDisabled SSHPortForwardingMode = "Disabled"
+	// SSHPortForwardingLoopbackOnly restricts TCP port forwarding to loopback addresses
+	// (localhost, 127.0.0.0/8, ::1 for local -L; "", localhost, 127.0.0.1, ::1 for remote -R).
+	SSHPortForwardingLoopbackOnly SSHPortForwardingMode = "LoopbackOnly"
+)
+
+// SSHForwardingSpec configures optional SSH forwarding capabilities.
+// All capabilities default to disabled (fail-closed) and are enforced as the
+// intersection of SSHGateway.spec.forwarding (ceiling) and SSHRoute rule forwarding (opt-in).
+type SSHForwardingSpec struct {
+	// local controls local TCP port forwarding (direct-tcpip, ssh -L).
+	// When LoopbackOnly, sshgw validates the destination is loopback and proxies
+	// the channel through the upstream SSH connection (never dialing from the proxy pod).
+	// +kubebuilder:default=Disabled
+	// +optional
+	Local SSHPortForwardingMode `json:"local,omitempty"`
+	// remote controls reverse TCP port forwarding (tcpip-forward / forwarded-tcpip, ssh -R).
+	// When LoopbackOnly, sshgw validates bind addresses are loopback and uses a
+	// dedicated (non-multiplexed) upstream SSH connection.
+	// +kubebuilder:default=Disabled
+	// +optional
+	Remote SSHPortForwardingMode `json:"remote,omitempty"`
+	// agent permits SSH agent forwarding (auth-agent-req@openssh.com / auth-agent@openssh.com, ssh -A)
+	// over a dedicated (non-multiplexed) upstream SSH connection. Defaults to false.
+	// +optional
+	Agent bool `json:"agent,omitempty"`
+}
+
 // SSHListenerProtocol is the protocol a listener accepts.
 // +kubebuilder:validation:Enum=SSH
 type SSHListenerProtocol string
@@ -588,6 +622,12 @@ type SSHGatewaySpec struct {
 	// with devbox.scclabs.dev/auto-wake="true" or sshgw.scclabs.dev/auto-wake="true".
 	// +optional
 	AutoWake *SSHGatewayAutoWakeSpec `json:"autoWake,omitempty"`
+	// forwarding sets the gateway-level upper bound for SSH port and agent
+	// forwarding. All forwarding defaults to disabled (fail-closed); a route
+	// can only use forwarding capabilities permitted by both this gateway
+	// ceiling and the route rule's forwarding spec.
+	// +optional
+	Forwarding *SSHForwardingSpec `json:"forwarding,omitempty"`
 }
 
 // SSHGatewayAutoWakeSpec configures scale-to-zero auto-wake integration for
@@ -667,6 +707,19 @@ type SSHGatewayConnectionLimitsSpec struct {
 	// +kubebuilder:validation:Maximum=256
 	// +optional
 	MaxSessionsPerConnection int32 `json:"maxSessionsPerConnection,omitempty"`
+	// maxForwardsPerConnection caps concurrent forwarded channels (direct-tcpip,
+	// forwarded-tcpip, and auth-agent@openssh.com) per downstream SSH connection.
+	// Defaults to 32.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=256
+	// +optional
+	MaxForwardsPerConnection int32 `json:"maxForwardsPerConnection,omitempty"`
+	// maxReverseForwardsPerConnection caps active tcpip-forward reverse port
+	// listeners per downstream SSH connection. Defaults to 16.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=64
+	// +optional
+	MaxReverseForwardsPerConnection int32 `json:"maxReverseForwardsPerConnection,omitempty"`
 }
 
 // SSHGatewayUpstreamMultiplexingSpec configures shared upstream SSH connections.

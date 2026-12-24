@@ -385,6 +385,7 @@ func planSSHGatewayWithCache(
 	}
 
 	maxUsers := maxUsernamesPerNamespace(gw)
+	gwForwarding := forwardingPolicyFromSpec(gw.Spec.Forwarding)
 	var gwState *gatewayCachedState
 	var depCache *depLookupCache
 	var scanGen uint64
@@ -400,7 +401,7 @@ func planSSHGatewayWithCache(
 		// concurrent watch event that bumps an epoch after this point is
 		// guaranteed to be observed on the follow-up reconcile.
 		snapEpochs = stateCache.snapshotEpochs()
-		sig := gatewayPlanSignature(gatewayNamespace, listener, maxUsers, gw.Spec.RequireHardwareKey)
+		sig := gatewayPlanSignature(gatewayNamespace, listener, maxUsers, gw.Spec.RequireHardwareKey, gwForwarding)
 		if gwState.listenerSig != sig {
 			gwState.listenerSig = sig
 			clear(gwState.routes)
@@ -413,6 +414,7 @@ func planSSHGatewayWithCache(
 				OmitClaimedUsernames:     true,
 				MaxUsernamesPerNamespace: maxUsers,
 				RequireHardwareKey:       gw.Spec.RequireHardwareKey,
+				ForwardingCeiling:        gwForwarding,
 			})
 			gwState.backendNSCounts = nil
 		}
@@ -507,6 +509,7 @@ func planSSHGatewayWithCache(
 		plan := sshgateway.BuildWithOptions(attached, sshgateway.BuildOptions{
 			MaxUsernamesPerNamespace: maxUsers,
 			RequireHardwareKey:       gw.Spec.RequireHardwareKey,
+			ForwardingCeiling:        gwForwarding,
 		})
 		return gatewayPlanResult{
 			plan:              plan,
@@ -1047,6 +1050,17 @@ func evaluateRuleRefProblem(rule *sshgateway.Rule) sshgateway.Problem {
 	return sshgateway.Problem{}
 }
 
+func forwardingPolicyFromSpec(spec *v1.SSHForwardingSpec) sshgateway.ForwardingPolicy {
+	if spec == nil {
+		return sshgateway.ForwardingPolicy{}
+	}
+	return sshgateway.ForwardingPolicy{
+		LocalLoopback:  spec.Local == v1.SSHPortForwardingLoopbackOnly,
+		RemoteLoopback: spec.Remote == v1.SSHPortForwardingLoopbackOnly,
+		Agent:          spec.Agent,
+	}
+}
+
 func maxUsernamesPerNamespace(gw *v1.SSHGateway) int {
 	if gw == nil || gw.Spec.MaxUsernamesPerNamespace == nil || *gw.Spec.MaxUsernamesPerNamespace <= 0 {
 		return 0
@@ -1345,6 +1359,7 @@ func resolveRulesDetailed(
 			AllowedCIDRs:       r.AllowedCIDRs,
 			DeniedCIDRs:        r.DeniedCIDRs,
 			RequireHardwareKey: r.RequireHardwareKey,
+			Forwarding:         forwardingPolicyFromSpec(r.Forwarding),
 		}
 		if len(r.Matches) > 0 {
 			rule.Usernames = make([]string, 0, len(r.Matches))

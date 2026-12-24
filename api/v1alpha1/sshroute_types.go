@@ -160,6 +160,11 @@ type SSHRouteRule struct {
 	// sk-ecdsa-sha2-nistp256@openssh.com) with mandatory user-presence touch.
 	// +optional
 	RequireHardwareKey bool `json:"requireHardwareKey,omitempty"`
+	// forwarding requests optional SSH port and agent forwarding for connections
+	// matching this rule. Effective permissions are intersected with the parent
+	// SSHGateway's spec.forwarding ceiling (both default to disabled, fail-closed).
+	// +optional
+	Forwarding *SSHForwardingSpec `json:"forwarding,omitempty"`
 }
 
 // SSHRouteSpec defines the desired state of SSHRoute.
