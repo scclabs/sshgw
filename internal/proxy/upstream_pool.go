@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
@@ -55,23 +56,14 @@ type resolvedRouteTarget struct {
 	expiresAtUnix     int64
 	wakeTarget        string
 	forwarding        sshgateway.ForwardingPolicy
-
-	binShard *sshgateway.BinaryShard
-	binRef   sshgateway.BinaryRouteRef
 }
 
 func (t resolvedRouteTarget) valid() bool {
-	return t.backend != "" && t.backendUser != "" && (len(t.hostKeyWire) > 0 || t.binShard != nil)
+	return t.backend != "" && t.backendUser != "" && len(t.hostKeyWire) > 0
 }
 
 func (t resolvedRouteTarget) matchHostKey(wire []byte) bool {
-	if len(t.hostKeyWire) > 0 {
-		return subtle.ConstantTimeCompare(t.hostKeyWire, wire) == 1
-	}
-	if t.binShard != nil {
-		return t.binShard.MatchHostKey(t.binRef, wire)
-	}
-	return false
+	return len(t.hostKeyWire) > 0 && subtle.ConstantTimeCompare(t.hostKeyWire, wire) == 1
 }
 
 func (t resolvedRouteTarget) matches(other resolvedRouteTarget) bool {
@@ -112,17 +104,17 @@ func targetFromBinaryShard(sh *sshgateway.BinaryShard, ref sshgateway.BinaryRout
 	}
 	wire, dig, _ := binaryShardHostKeyWireForUser(sh, username)
 	return resolvedRouteTarget{
-		backend:           sh.Backend(ref),
-		backendUser:       sh.BackendUser(ref),
-		hostKeyWire:       wire,
+		backend:     sh.Backend(ref),
+		backendUser: sh.BackendUser(ref),
+		// Clone hostKeyWire out of the mmap-backed BinaryShard so the target
+		// remains memory-safe after a concurrent hot-reload unmaps the old shard.
+		hostKeyWire:       bytes.Clone(wire),
 		hostKeyDigest:     dig,
 		hostKeyAlgos:      sh.HostKeyAlgorithms(ref),
 		resolvedClusterIP: sh.ResolvedClusterIP(ref),
 		expiresAtUnix:     sh.ExpiresAtUnix(ref),
 		wakeTarget:        sh.WakeTarget(ref),
 		forwarding:        sh.Forwarding(ref),
-		binShard:          sh,
-		binRef:            ref,
 	}
 }
 
